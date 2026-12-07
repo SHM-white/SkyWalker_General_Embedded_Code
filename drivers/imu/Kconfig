@@ -4,7 +4,7 @@ config SKYWALKER_IMU
 
 config SKYWALKER_IMU_BMI088
     bool "BMI088 sensor source"
-    depends on SKYWALKER_IMU && SENSOR && BMI08X
+    depends on SKYWALKER_IMU && SENSOR && (BMI08X || SKYWALKER_SIM_IMU)
 
 config SKYWALKER_IMU_HEATER
     bool "Independent IMU PWM heater"

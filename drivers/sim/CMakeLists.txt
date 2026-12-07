@@ -1,0 +1,5 @@
+if(CONFIG_SKYWALKER_SIM_MUJOCO)
+  zephyr_library_sources_ifdef(CONFIG_SKYWALKER_SIM_CAN sim_can.c)
+  zephyr_library_sources_ifdef(CONFIG_SKYWALKER_SIM_IMU sim_imu.c)
+  target_sources(native_simulator INTERFACE sim_udp_bottom.c)
+endif()

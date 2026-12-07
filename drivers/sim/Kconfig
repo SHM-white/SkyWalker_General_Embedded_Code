@@ -1,0 +1,23 @@
+config SKYWALKER_SIM_MUJOCO
+    bool "Enable Skywalker MuJoCo HIL simulation drivers"
+    depends on BOARD_NATIVE_SIM
+    select SKYWALKER_SIM_CAN if CAN
+    select SKYWALKER_SIM_IMU if SENSOR
+    help
+      Enable UDP-backed simulated CAN and IMU drivers for MuJoCo HIL on native_sim.
+
+config SKYWALKER_SIM_CAN
+    bool "Skywalker simulated UDP CAN controller driver"
+    depends on SKYWALKER_SIM_MUJOCO && CAN
+    default y if SKYWALKER_SIM_MUJOCO && CAN
+
+config SKYWALKER_SIM_CAN_MAX_FILTERS
+    int "Maximum RX filters per simulated CAN controller"
+    depends on SKYWALKER_SIM_CAN
+    default 16
+    range 4 32
+
+config SKYWALKER_SIM_IMU
+    bool "Skywalker simulated UDP IMU sensor driver"
+    depends on SKYWALKER_SIM_MUJOCO && SENSOR
+    default y if SKYWALKER_SIM_MUJOCO && SENSOR
