@@ -8,7 +8,7 @@
 };
 
 &usart1 {
-    current-speed = <460800>;
+    current-speed = <2000000>;
 };
 
 /* Spare native TTL UART, not either onboard RS485 transceiver. */

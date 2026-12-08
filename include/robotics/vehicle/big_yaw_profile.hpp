@@ -42,13 +42,12 @@ inline control::VelocityMotor::Config bigYawMotorConfig() {
                                  .output_min = -big_yaw.effort_limit,
                                  .output_max = big_yaw.effort_limit,
                                  .deadband = 0,
-                                 .dt_min_s = 0.001f,
+                                 .dt_min_s = 0.0002f,
                                  .dt_max_s = 0.020f};
-    // 速度参考升/降斜率（电机轴 rad/s²）：底层再兜一次加速度，避免阶跃。
-    // 与 big_yaw_native_acceleration_rad_s2 同量级；0.5 会让 MIT 后端慢 40 倍。
-    c.loop.reference_slew = {20.0f, 20.0f};
+    // 速度参考升/降斜率（电机轴 rad/s²）：与 big_yaw_native_acceleration_rad_s2 同量级。
+    c.loop.reference_slew = {30.0f, 30.0f};
     // 速度反馈滤波时间常数（s）：抑制 CAN 反馈量化噪声，过大会拖慢响应。
-    c.loop.measurement_filter_tau_s = 0.02f;
+    c.loop.measurement_filter_tau_s = 0.005f;
     // 速度软死区（电机轴 rad/s）：小速度不输出力矩，避免静止时来回顶。
     c.loop.soft_deadband_rad_s = 0.02f;
     // 速度指令绝对上限（电机轴 rad/s）= 关节标定上限 × 传动比。

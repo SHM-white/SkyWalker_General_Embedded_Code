@@ -548,6 +548,13 @@ int Motor::setMit(const dm::MitCommand &mit) {
     return stage(command);
 }
 
+int Motor::setMitFrom(const void *producer, const dm::MitCommand &mit, std::uint64_t generation) {
+    Command command{};
+    command.kind = CommandKind::Mit;
+    command.mit = mit;
+    return stage(command, producer, true, generation);
+}
+
 int Motor::setVelocity(float velocity) {
     Command command{};
     command.kind = CommandKind::Velocity;

@@ -36,6 +36,9 @@ public:
         bool has_external_velocity = false;
         control_motor_velocity_config external_velocity{};
         float external_acceleration_effort_gain = 0.0f;
+        // Optional DM MIT drive-side viscous damping kd (kp=0, v_des=0, t_ff=effort).
+        // Zero keeps pure torque/current staging.
+        float mit_damping_kd = 0.0f;
     };
 
     struct Telemetry {

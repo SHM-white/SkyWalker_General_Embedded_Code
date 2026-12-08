@@ -61,7 +61,9 @@ int main() {
     static communication::ConfiguredInterBoardTransport transport({.kind = communication::InterBoardTransportKind::Uart,
                                                                    .uart = DEVICE_DT_GET(DT_ALIAS(interboard_uart))},
                                                                   &link_dma);
-    static communication::InterBoardEndpoint endpoint(transport, {.role = BoardRole::GimbalController});
+    static communication::InterBoardEndpoint endpoint(transport, {.role = BoardRole::GimbalController,
+                                                                  .control_period_ms = 2,
+                                                                  .imu_period_ms = 2});
     static communication::RemoteReceiver remote(DEVICE_DT_GET(DT_ALIAS(remote_uart)), remote_dma,
                                                 samples::control::receiverConfig());
     static RemoteSource remote_source(remote);
@@ -72,7 +74,7 @@ int main() {
     static communication::vision::AbProtocol vision_protocol(
         {.command_reference = installed::head_reference, .allow_unknown_ballistics = true});
     static communication::vision::VisionReceiver vision(DEVICE_DT_GET(DT_ALIAS(vision_uart)), vision_dma,
-                                                        vision_protocol, {.feedback_period_us = 5000});
+                                                        vision_protocol, {.feedback_period_us = 2000});
     static VisionSource vision_source(vision);
 #endif
 #if DT_HAS_ALIAS(navigation_uart) && IS_ENABLED(CONFIG_SKYWALKER_NAVIGATION_RECEIVER)
@@ -121,16 +123,19 @@ int main() {
     static CommandManager commands(command_config);
     // 板载 BMI088 测量大 Yaw 载体，继续独立发布给底盘；CAN3 IMU 随枪头运动，
     // 负责本地 Yaw/Pitch 姿态外环，不能替换板间载体航向。
-    static control::QuaternionEkf onboard_estimator({.initialization_samples = 800, .adapt_gyro_bias = false});
+    static control::QuaternionEkf onboard_estimator({.initialization_samples = 800,
+                                                     .adapt_gyro_bias = false,
+                                                     .fading_factor = 1.0002f});
     static imu::Bmi088Imu onboard_source(DEVICE_DT_GET(DT_ALIAS(accel0)), DEVICE_DT_GET(DT_ALIAS(gyro0)),
-                                         {.reference = installed::carrier_reference,
+                                         {.sample_period_us = 1000,
+                                          .reference = installed::carrier_reference,
                                           .sensor_to_body = installed::carrier_sensor_to_body,
                                           .correct_gyro_bias = false,
                                           .planar_yaw_enabled = true},
                                          &onboard_estimator);
-    static imu::ImuReceiver onboard(onboard_source, {.poll_interval_us = 500, .priority = 5});
+    static imu::ImuReceiver onboard(onboard_source, {.poll_interval_us = 500, .priority = 2});
     static imu::DmImuCanSource head_source(installed::headSensorConfig());
-    static imu::ImuReceiver head(head_source, {.poll_interval_us = 1000, .priority = 6});
+    static imu::ImuReceiver head(head_source, {.poll_interval_us = 500, .priority = 2});
     static const auto vision_imu_config = installed::sentryVisionImuConfig();
     static HeadImuVisionController vision_control(vision_imu_config);
     // 双 Yaw 分配器是正式链路里唯一的大小 Yaw 分工点：大 Yaw 主动承担持续运动
@@ -218,8 +223,12 @@ int main() {
     std::uint64_t last_peer_boot = 0;
     bool was_peer_online = false;
     core::TimeUs previous_cycle_us = 0;
-    // 视觉外置 IMU 直控会话：进入/退出视觉直控时同步会话切换事件与编码器重建标志。
-    bool vision_direct_session_previous = false;
+    // 头部外置 IMU 陀螺直控会话（视觉及手动/巡航抗小陀螺优先路径）：
+    // 切换或退回编码器时同步重建标志，手动/巡航世界角目标由本地按需重播种。
+    bool head_direct_session_previous = false;
+    bool manual_head_seeded = false;
+    float manual_world_yaw_rad = 0.0f;
+    float manual_world_pitch_rad = 0.0f;
     bool keyboard_spin_latched = false, shift_was_down = false;
     SpinOwner previous_spin_owner = SpinOwner::None;
     bool scan_entry_pending = false, scan_was_selected = false;
@@ -235,11 +244,13 @@ int main() {
     ControlSource response_previous_source = ControlSource::None;
 #endif
     for (;;) {
-        // Snapshot before taking the validation time: higher-priority IMU
-        // or interboard worker updates must not make a new stamp appear in our future.
+        // Snapshot before taking the validation time: higher-priority CAN/IMU
+        // worker updates must not make a new stamp appear in our future.
         const auto carrier_snapshot = onboard.snapshot();
         const auto head_snapshot = head.snapshot();
         const auto peer_state = endpoint.snapshot();
+        const auto ys = yaw.snapshot();
+        const auto ps = pitch.snapshot();
         const auto now_us = core::monotonicTimeUs(), now_ms = now_us / 1000;
         const auto dt_us = previous_cycle_us && now_us > previous_cycle_us ? now_us - previous_cycle_us : 0;
         previous_cycle_us = now_us;
@@ -309,7 +320,7 @@ int main() {
         const float wheel_dial = samples::control::RcControlAdapter::normalize(operator_state.remote.analog.wheel);
         const float keyboard_dial = ((keyboard_bits >> 7) & 1u) ? 1.0f : ((keyboard_bits >> 6) & 1u) ? -1.0f : 0.0f;
         const float manual_dial = keyboard_dial != 0.0f ? keyboard_dial : wheel_dial;
-        // 小陀螺 profile 每 5 ms 只推进一次，并明确归属手动/巡航：Q/E 与拨轮
+        // 小陀螺 profile 每周期只推进一次，并明确归属手动/巡航：Q/E 与拨轮
         // 只在手动档生效，巡航只由当前子模式请求。
         const bool chassis_command_fresh = isFresh(decision.command.chassis.stamp, now_ms,
                                                    command_config.input_timeout_ms);
@@ -408,12 +419,11 @@ int main() {
         }
         const float raw_head_rate_rad_s = input.command.yaw_rate_rad_s;
         const float raw_pitch_rate_rad_s = input.command.pitch_rate_rad_s;
-        if (input.command.source != last_head_source) {
+        const bool head_source_changed = input.command.source != last_head_source;
+        if (head_source_changed) {
             dual_yaw.reset();
             last_head_source = input.command.source;
         }
-        const auto ys = yaw.snapshot();
-        const auto ps = pitch.snapshot();
         const bool pitch_valid = ps.feedback_fresh && ps.position_reference_valid &&
                                  bool(ps.feedback.valid & motor::FeedbackPosition) &&
                                  std::isfinite(ps.feedback.position_rad);
@@ -438,9 +448,10 @@ int main() {
                                    decision.gimbal_behavior == GimbalBehavior::Scan &&
                                    input.command.source == ControlSource::LocalBehavior &&
                                    input.command.mode == GimbalMode::Rate;
+        const bool scan_entered = scan_selected && !scan_was_selected;
         if (!scan_selected)
             scan_entry_pending = false;
-        else if (!scan_was_selected)
+        else if (scan_entered)
             scan_entry_pending = true;
         scan_was_selected = scan_selected;
         if (scan_selected && scan_entry_pending) {
@@ -448,8 +459,10 @@ int main() {
                 dual_yaw.reset();
                 // 两个调用都成功才允许输出扫描速率；丢弃上一视觉会话的积分目标。
                 // Pitch 重播种把摆头起点钉在当前实测角，与仲裁器的播种一致。
-                if (gimbal.reseedYawTarget() == 0 && gimbal.reseedPitchTarget() == 0)
+                if (gimbal.reseedYawTarget() == 0 && gimbal.reseedPitchTarget() == 0) {
                     scan_entry_pending = false;
+                    manual_head_seeded = false;
+                }
             }
             if (scan_entry_pending) {
                 input.command.mode = GimbalMode::Hold;
@@ -539,24 +552,84 @@ int main() {
         const auto allocation = dual_yaw.update(alloc_input, now_us);
         if (allocation.joint_reseed_requested)
             (void)gimbal.reseedYawTarget();
-        const float yaw_world_ref_rad = allocation.head_reference_valid ? allocation.head_angle_rad : vision_angle_rad;
-        const float yaw_world_rate_rad_s =
-            allocation.head_reference_valid ? allocation.head_reference_rate_rad_s : vision_rate_rad_s;
+        // 外置头部 CAN3 IMU 可用时，视觉与手动/巡航/保持统一优先走“世界角外环 +
+        // 头部陀螺仪速度内环”直控路径；编码器退居软限位保护与外置 IMU 失效回退。
+        const bool manual_head_eligible =
+            !vision_active && head_ready && joint_valid && pitch_valid && gimbal_allowed &&
+            (input.command.mode == GimbalMode::Rate || input.command.mode == GimbalMode::Hold);
+        const bool head_direct_active = vision_active || manual_head_eligible;
+        float head_yaw_target_rad = vision_angle_rad;
+        float head_yaw_rate_target_rad_s = vision_rate_rad_s;
+        float head_yaw_acc_target_rad_s2 = allocation.travel_limited ? 0.0f : vision_acceleration_rad_s2;
+        float head_pitch_target_rad = vision_pitch_rad;
+        float head_pitch_rate_target_rad_s = vision_pitch_rate_rad_s;
+        float head_pitch_acc_target_rad_s2 = vision_pitch_acceleration_rad_s2;
+        if (manual_head_eligible) {
+            constexpr float kTwoPi = 6.28318530717958647692f;
+            constexpr float kMaxManualLeadRad = 0.35f;
+            const bool need_seed = !manual_head_seeded || !gimbal_was_active || head_source_changed ||
+                                   head_reference_changed || scan_entered;
+            const float step_dt_s =
+                !need_seed && dt_us > 0 && dt_us <= 20000 ? static_cast<float>(dt_us) * 1e-6f : 0.0f;
+            if (need_seed) {
+                manual_world_yaw_rad = head_euler.yaw;
+                manual_world_pitch_rad = std::clamp(head_euler.pitch, -vision_imu_config.max_inertial_pitch_rad,
+                                                    vision_imu_config.max_inertial_pitch_rad);
+                manual_head_seeded = true;
+            }
+            else if (allocation.joint_reseed_requested) {
+                manual_world_yaw_rad = head_euler.yaw;
+            }
+            const float desired_yaw_world_rate =
+                input.command.mode == GimbalMode::Rate
+                    ? (allocation.enabled
+                           ? allocation.head.rate_rad_s
+                           : std::clamp(raw_head_rate_rad_s, -vision_imu_config.yaw_max_rate_rad_s,
+                                        vision_imu_config.yaw_max_rate_rad_s))
+                    : 0.0f;
+            // 手动/巡航输入正方向为抬头，世界 Pitch 约定低头为正，故取反。
+            const float desired_pitch_world_rate =
+                input.command.mode == GimbalMode::Rate
+                    ? std::clamp(-raw_pitch_rate_rad_s, -vision_imu_config.pitch_max_rate_rad_s,
+                                 vision_imu_config.pitch_max_rate_rad_s)
+                    : 0.0f;
+            manual_world_yaw_rad = std::remainder(manual_world_yaw_rad + desired_yaw_world_rate * step_dt_s, kTwoPi);
+            const float yaw_lead = std::clamp(std::remainder(manual_world_yaw_rad - head_euler.yaw, kTwoPi),
+                                              -kMaxManualLeadRad, kMaxManualLeadRad);
+            manual_world_yaw_rad = std::remainder(head_euler.yaw + yaw_lead, kTwoPi);
+            manual_world_pitch_rad = std::clamp(manual_world_pitch_rad + desired_pitch_world_rate * step_dt_s,
+                                                -vision_imu_config.max_inertial_pitch_rad,
+                                                vision_imu_config.max_inertial_pitch_rad);
+            const float pitch_lead =
+                std::clamp(manual_world_pitch_rad - head_euler.pitch, -kMaxManualLeadRad, kMaxManualLeadRad);
+            manual_world_pitch_rad = std::clamp(head_euler.pitch + pitch_lead,
+                                                -vision_imu_config.max_inertial_pitch_rad,
+                                                vision_imu_config.max_inertial_pitch_rad);
+            head_yaw_target_rad = manual_world_yaw_rad;
+            head_yaw_rate_target_rad_s = desired_yaw_world_rate;
+            head_yaw_acc_target_rad_s2 = 0.0f;
+            head_pitch_target_rad = manual_world_pitch_rad;
+            head_pitch_rate_target_rad_s = desired_pitch_world_rate;
+            head_pitch_acc_target_rad_s2 = 0.0f;
+        }
+        else {
+            manual_head_seeded = false;
+        }
         HeadImuVisionOutput vision_out{};
-        if (vision_active) {
+        if (head_direct_active) {
             HeadImuVisionInputs vision_in{};
             vision_in.head_yaw_rad = head_euler.yaw;
             vision_in.head_pitch_rad = head_euler.pitch;
             vision_in.head_yaw_rate_rad_s = head_yaw_rate_rad_s;
             vision_in.head_pitch_rate_rad_s = head_pitch_rate_rad_s;
             vision_in.head_valid = head_ready;
-            vision_in.yaw_target_rad = yaw_world_ref_rad;
-            vision_in.yaw_target_rate_rad_s = yaw_world_rate_rad_s;
-            vision_in.yaw_target_acc_rad_s2 = allocation.travel_limited ? 0.0f : vision_acceleration_rad_s2;
+            vision_in.yaw_target_rad = head_yaw_target_rad;
+            vision_in.yaw_target_rate_rad_s = head_yaw_rate_target_rad_s;
+            vision_in.yaw_target_acc_rad_s2 = head_yaw_acc_target_rad_s2;
             vision_in.yaw_target_valid = true;
-            vision_in.pitch_target_rad = vision_pitch_rad;
-            vision_in.pitch_target_rate_rad_s = vision_pitch_rate_rad_s;
-            vision_in.pitch_target_acc_rad_s2 = vision_pitch_acceleration_rad_s2;
+            vision_in.pitch_target_rad = head_pitch_target_rad;
+            vision_in.pitch_target_rate_rad_s = head_pitch_rate_target_rad_s;
+            vision_in.pitch_target_acc_rad_s2 = head_pitch_acc_target_rad_s2;
             vision_in.pitch_target_valid = true;
             vision_in.yaw_joint_rad = ys.feedback.position_rad;
             vision_in.yaw_joint_valid = joint_valid;
@@ -568,16 +641,22 @@ int main() {
             vision_in.yaw_outward_budget_neg_rad_s = allocation.outward_budget_neg_rad_s;
             vision_in.yaw_budget_valid = allocation.joint_rate_valid;
             vision_out = vision_control.update(vision_in);
-            input.command.mode = GimbalMode::Rate;
+            if (manual_head_eligible) {
+                if (vision_out.yaw_limit_clamped)
+                    manual_world_yaw_rad = head_euler.yaw;
+                if (vision_out.pitch_limit_clamped)
+                    manual_world_pitch_rad = std::clamp(head_euler.pitch, -vision_imu_config.max_inertial_pitch_rad,
+                                                        vision_imu_config.max_inertial_pitch_rad);
+            }
+            if (vision_active)
+                input.command.mode = GimbalMode::Rate;
             input.yaw_output_valid = vision_out.yaw_valid;
             input.pitch_output_valid = vision_out.pitch_valid;
             input.yaw_direct = {vision_out.yaw_valid, vision_out.yaw_limit_clamped, vision_out.yaw_input};
             input.pitch_direct = {vision_out.pitch_valid, vision_out.pitch_limit_clamped, vision_out.pitch_input};
         }
         else if (input.command.mode == GimbalMode::Rate) {
-            // 小 Yaw 关节速率直接来自分配器：已含实测载体补偿、头部加速度窗和
-            // 行程度包络；退化输出同样带保护。只有分配器完全不可用时才回退到
-            // 旧的“原始头部速率减载体角速度”公式。
+            // 外置头部 IMU 不可用时的编码器安全回退路径。
             input.command.yaw_rate_rad_s = allocation.joint_rate_valid
                                                ? allocation.joint_rate_rad_s
                                                : installed::small_yaw.direction *
@@ -587,15 +666,15 @@ int main() {
             // 摇杆与鼠标已合并，在此统一转换以保留两者现有操控方向。
             input.command.pitch_rate_rad_s = -raw_pitch_rate_rad_s * installed::pitch.direction;
         }
-        if (!vision_active)
+        if (!head_direct_active)
             input.pitch_output_valid = pitch_valid;
-        const bool vision_direct_session = vision_active && input.command.mode == GimbalMode::Rate;
-        const bool rate_session_changed = vision_direct_session != vision_direct_session_previous;
-        vision_direct_session_previous = vision_direct_session;
+        const bool head_direct_session = head_direct_active && input.yaw_direct.valid && input.pitch_direct.valid;
+        const bool rate_session_changed = head_direct_session != head_direct_session_previous;
+        head_direct_session_previous = head_direct_session;
         input.yaw_use_rate_reference = false;
         input.pitch_use_rate_reference = false;
-        input.yaw_restart_rate_session = rate_session_changed && !vision_direct_session;
-        input.pitch_restart_rate_session = rate_session_changed && !vision_direct_session;
+        input.yaw_restart_rate_session = rate_session_changed && !head_direct_session;
+        input.pitch_restart_rate_session = rate_session_changed && !head_direct_session;
         input.transport_ready = setup_ready;
         auto status = control_error == 0 ? gimbal.update(input, now_us)
                                          : gimbal.suspend(now_us, WaitReason::Configuration, control_error, true);
@@ -652,7 +731,7 @@ int main() {
         shooter_input.emergency_stop = !setup_ready;
         (void)shooter.update(shooter_input, now_us);
         if (now_ms >= next_send_ms) {
-            next_send_ms = now_ms + 10;
+            next_send_ms = now_ms + 2;
             BigYawRequest request{};
             request.source_sequence = static_cast<std::uint32_t>(input.source_stamp.sequence);
             request.source_age_ms = age(input.source_stamp, now_us);
@@ -822,7 +901,7 @@ int main() {
                                       yaw_motor_config.loop.velocity.effort_abs_max, 0);
         response_events |= axisEvents(pitch_execution, pitch_target, pitch_executed, !cycle_invalid,
                                       pitch_motor_config.loop.velocity.effort_abs_max, 1);
-        if (allocation.travel_limited || (vision_active && vision_out.yaw_limit_clamped))
+        if (allocation.travel_limited || (head_direct_active && vision_out.yaw_limit_clamped))
             response_events |= 1u << 16;
         if (input.command.source != response_previous_source || head_reference_changed || rate_session_changed)
             response_events |= 1u << 17;
@@ -847,10 +926,10 @@ int main() {
             {.time_ms = now_ms,
              .state = response_state,
              .error = response_error,
-             .signals = {vision_active ? yaw_world_ref_rad : unavailable, // I9 head world yaw reference
-                         head_usable ? head_euler.yaw : unavailable,      // I10 measured world yaw
-                         vision_active ? vision_pitch_rad : unavailable,  // I11 predicted world pitch target
-                         head_usable ? head_euler.pitch : unavailable,    // I12 measured world pitch
+             .signals = {head_direct_active ? head_yaw_target_rad : unavailable,   // I9 head world yaw reference
+                         head_usable ? head_euler.yaw : unavailable,               // I10 measured world yaw
+                         head_direct_active ? head_pitch_target_rad : unavailable, // I11 head world pitch target
+                         head_usable ? head_euler.pitch : unavailable,             // I12 measured world pitch
                          yaw_executed && yaw_target.target_valid ? float(gimbal.yawTargetRad()) : unavailable, // I13
                          joint_valid ? ys.feedback.position_rad : unavailable,                                 // I14
                          yaw_reference_accepted ? yaw_target.reference_velocity_rad_s : unavailable,           // I15

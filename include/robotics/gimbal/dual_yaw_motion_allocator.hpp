@@ -90,6 +90,12 @@ struct DualYawAllocatorConfig {
     core::TimeUs reseed_interval_us = 0;
     // Optional vision-only centering deadband, rad. Negative inherits `center_deadband_rad`.
     float vision_center_deadband_rad = -1.0f;
+    // Optional piecewise centering knee and high-deflection slope.
+    // Below `center_high_threshold_rad` uses `center_kp_rad_s_per_rad`;
+    // beyond it, additional deflection uses `center_high_kp_rad_s_per_rad`
+    // (0 keeps legacy single-slope linear centering).
+    float center_high_threshold_rad = 0.0f;
+    float center_high_kp_rad_s_per_rad = 0.0f;
 };
 
 struct DualYawAllocatorInputs {

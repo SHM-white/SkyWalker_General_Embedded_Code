@@ -24,11 +24,11 @@ int QuaternionEkf::init() {
     const float values[] = {c.dt_min_s,        c.dt_max_s,      c.gravity_m_s2,
                             c.accel_gate_m_s2, c.process_noise, c.measurement_noise,
                             c.innovation_gate, c.accel_tau_s,   c.stationary_gyro_rad_s,
-                            c.bias_tau_s};
+                            c.bias_tau_s,      c.fading_factor};
     for (float v : values)
         if (!std::isfinite(v) || v <= 0)
             return -EINVAL;
-    if (c.dt_min_s > c.dt_max_s || c.initialization_samples < 2)
+    if (c.dt_min_s > c.dt_max_s || c.initialization_samples < 2 || c.fading_factor < 1.0f || c.fading_factor > 1.05f)
         return -EINVAL;
     if (configured_)
         return -EALREADY;
@@ -122,6 +122,7 @@ int QuaternionEkf::update(const Input &in) {
         for (int col = 0; col < 4; ++col) {
             for (int k = 0; k < 4; ++k)
                 pp[r][col] += fp[r][k] * f[col][k];
+            pp[r][col] *= c.fading_factor;
             if (r == col)
                 pp[r][col] += c.process_noise * dt;
         }
@@ -178,6 +179,15 @@ int QuaternionEkf::update(const Input &in) {
                 for (int col = 0; col < 3; ++col)
                     for (int k = 0; k < 3; ++k)
                         gain[r][col] += ph[r][k] * si[k][col];
+            if (c.shield_yaw_correction) {
+                const float u[4] = {-zq, -yq, xq, w};
+                for (int col = 0; col < 3; ++col) {
+                    const float proj = u[0] * gain[0][col] + u[1] * gain[1][col] + u[2] * gain[2][col] +
+                                       u[3] * gain[3][col];
+                    for (int r = 0; r < 4; ++r)
+                        gain[r][col] -= proj * u[r];
+                }
+            }
             for (int r = 0; r < 4; ++r) {
                 for (int k = 0; k < 3; ++k)
                     correction[r] += gain[r][k] * residual[k];

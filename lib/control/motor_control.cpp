@@ -193,6 +193,14 @@ int PositionMotor::configure() {
         if (ret < 0)
             return ret;
     }
+    if (!std::isfinite(config_.mit_damping_kd) || config_.mit_damping_kd < 0.0f || config_.mit_damping_kd > 5.0f)
+        return -EINVAL;
+    if (config_.mit_damping_kd > 0.0f) {
+        if (config_.effort_unit != EffortUnit::NewtonMeter)
+            return -EINVAL;
+        if (!(info.capabilities & motor::CommandMit))
+            return -ENOTSUP;
+    }
     const auto required = motor::FeedbackVelocity |
                           (config_.reference == PositionReference::AbsoluteNearest ? motor::FeedbackAbsolutePosition
                                                                                    : motor::FeedbackPosition);
@@ -269,8 +277,15 @@ PositionMotor::Telemetry PositionMotor::telemetry() const {
     return copy;
 }
 int PositionMotor::stageEffort(float effort, std::uint64_t generation) {
-    return config_.effort_unit == EffortUnit::Ampere ? motor_.setCurrentFrom(producer_, effort, generation)
-                                                     : motor_.setTorqueFrom(producer_, effort, generation);
+    if (config_.effort_unit == EffortUnit::Ampere)
+        return motor_.setCurrentFrom(producer_, effort, generation);
+    if (config_.mit_damping_kd > 0.0f) {
+        motor::dm::MitCommand mit{};
+        mit.kd = config_.mit_damping_kd;
+        mit.torque_ff_nm = effort;
+        return motor_.setMitFrom(producer_, mit, generation);
+    }
+    return motor_.setTorqueFrom(producer_, effort, generation);
 }
 int PositionMotor::fail(int error, const motor::MotorSnapshot &s, ControlIssue issue) {
     history_valid_ = false;

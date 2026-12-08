@@ -10,7 +10,7 @@ int Bmi088Imu::init() {
         return -EALREADY;
     if (!config_.sample_period_us || !config_.temperature_period_us || !config_.max_input_skew_us ||
         (config_.planar_yaw_enabled && config_.correct_gyro_bias) || (config_.correct_gyro_bias && !estimator_) ||
-        !core::normalize(config_.sensor_to_body))
+        !core::normalize(config_.sensor_to_body) || !core::finite(config_.lever_arm_m))
         return -EINVAL;
     if (!accel_ || !gyro_ || !device_is_ready(accel_) || !device_is_ready(gyro_))
         return -ENODEV;
@@ -39,7 +39,10 @@ int Bmi088Imu::service() {
     const auto now = core::monotonicTimeUs();
     if (now < next_sample_)
         return -EAGAIN;
-    next_sample_ = now + config_.sample_period_us;
+    if (next_sample_ == 0 || now - next_sample_ >= config_.sample_period_us)
+        next_sample_ = now + config_.sample_period_us;
+    else
+        next_sample_ += config_.sample_period_us;
     int error = 0;
     auto report = [&](int r) {
         if (r < 0) {
@@ -80,6 +83,21 @@ int Bmi088Imu::service() {
         gyro_update.sample.gyro_rad_s = g;
         gyro_update.sample.gyro_rad_s.value = core::rotate(config_.sensor_to_body, gyro);
         gyro_update.updated_mask |= Gyro;
+    }
+    if (!ar && !gr && (config_.lever_arm_m.x != 0.0f || config_.lever_arm_m.y != 0.0f || config_.lever_arm_m.z != 0.0f)) {
+        const auto w = gyro_update.sample.gyro_rad_s.value;
+        const auto r = config_.lever_arm_m;
+        const core::Vec3 wr{w.y * r.z - w.z * r.y, w.z * r.x - w.x * r.z, w.x * r.y - w.y * r.x};
+        const core::Vec3 ac_body{w.y * wr.z - w.z * wr.y, w.z * wr.x - w.x * wr.z, w.x * wr.y - w.y * wr.x};
+        if (core::finite(ac_body)) {
+            accel_update.sample.accel_m_s2.value.x -= ac_body.x;
+            accel_update.sample.accel_m_s2.value.y -= ac_body.y;
+            accel_update.sample.accel_m_s2.value.z -= ac_body.z;
+            const auto ac_sensor = core::rotate(core::conjugate(config_.sensor_to_body), ac_body);
+            a.value.x -= ac_sensor.x;
+            a.value.y -= ac_sensor.y;
+            a.value.z -= ac_sensor.z;
+        }
     }
     if (config_.planar_yaw_enabled) {
         // Raw gyro is already rotated into the carrier frame. The independent

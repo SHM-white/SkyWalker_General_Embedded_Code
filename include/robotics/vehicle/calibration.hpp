@@ -214,7 +214,7 @@ inline constexpr float big_yaw_heading_rate_kp = 0.15f, big_yaw_heading_rate_ki 
 inline constexpr float big_yaw_heading_integral_max_rad_s = 1.5f;
 inline constexpr float big_yaw_heading_release_epsilon_rad_s = 1e-4f;
 // 调参：大 Yaw 原生速度模式的目标加速度，单位电机轴 rad/s²。
-inline constexpr float big_yaw_native_acceleration_rad_s2 = 20.0f;
+inline constexpr float big_yaw_native_acceleration_rad_s2 = 30.0f;
 static_assert(positive(manual_max_vx_m_s) && positive(manual_max_vy_m_s) && positive(manual_max_wz_rad_s) &&
                   positive(manual_max_gimbal_yaw_rate_rad_s) && positive(manual_max_gimbal_pitch_rate_rad_s),
               "manual speed limits must be positive");

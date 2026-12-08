@@ -49,7 +49,8 @@ int main() {
     static communication::ConfiguredInterBoardTransport transport({.kind = communication::InterBoardTransportKind::Uart,
                                                                    .uart = DEVICE_DT_GET(DT_ALIAS(interboard_uart))},
                                                                   &link_dma);
-    static communication::InterBoardEndpoint endpoint(transport, {BoardRole::ChassisController});
+    static communication::InterBoardEndpoint endpoint(transport, {.role = BoardRole::ChassisController,
+                                                                  .control_period_ms = 2});
     static communication::AsyncUart::DmaBuffers referee_dma __nocache;
     static communication::RefereeReceiver referee(DEVICE_DT_GET(DT_ALIAS(referee_uart)), referee_dma);
     referee.setFrameHandler(
@@ -69,12 +70,13 @@ int main() {
     static SwerveHardware hardware({{&s0, &s1, &s2, &s3, &d0, &d1, &d2, &d3}}, wheels,
                                    installed::swerveHardwareConfig());
     static ChassisExecutor chassis(hardware, installed::swerveConfig(), installed::chassisExecutionConfig());
-    static control::QuaternionEkf estimator({});
+    static control::QuaternionEkf estimator({.fading_factor = 1.0002f});
     static imu::Bmi088Imu body_source(DEVICE_DT_GET(DT_ALIAS(accel0)), DEVICE_DT_GET(DT_ALIAS(gyro0)),
-                                      {.reference = installed::chassis_reference,
+                                      {.sample_period_us = 1000,
+                                       .reference = installed::chassis_reference,
                                        .sensor_to_body = installed::chassis_sensor_to_body},
                                       &estimator);
-    static imu::ImuReceiver body(body_source, {.poll_interval_us = 500, .priority = 5});
+    static imu::ImuReceiver body(body_source, {.poll_interval_us = 500, .priority = 2});
     static ImuHeadingReference body_heading;
     static ChassisMotionAdapter motion(installed::chassisMotionConfig());
     // Reference mode=1 requires BMI088 body yaw-rate compensation.
@@ -126,6 +128,8 @@ int main() {
         const auto rx = endpoint.snapshot();
         const auto referee_snapshot = referee.snapshot();
         const auto &referee_state = referee_snapshot.referee;
+        const auto body_snapshot = body.snapshot();
+        const auto yaw_feedback = big_drive.snapshot();
         const auto now_us = core::monotonicTimeUs(), now_ms = now_us / 1000;
         const auto dt_us = previous_cycle_us && now_us > previous_cycle_us ? now_us - previous_cycle_us : 0;
         const bool cycle_valid = dt_us && dt_us <= big_yaw_config.max_cycle_us;
@@ -143,12 +147,10 @@ int main() {
         if (rx.control.global_action != SafetyAction::Active || !rx.online || !rx.local_boot_id ||
             rx.control.receiver_boot_id != rx.local_boot_id)
             input.command.mode = ChassisMode::Disabled;
-        const auto body_snapshot = body.snapshot();
         const auto body_sample = body_heading.update(body_snapshot, input.command.mode == ChassisMode::Disabled,
                                                      now_us);
         // Unlike our old Body-frame v4 implementation, the reference sends
         // gimbal-relative translation. The absolute encoder zero is fixed.
-        const auto yaw_feedback = big_drive.snapshot();
         // Use the continuous native protocol coordinate, not the raw +-PMAX
         // value: a J4310 wraps every 25 rad, which is not a multiple of 2*pi.
         // It keeps the calibrated forward zero and survives an RX gap.

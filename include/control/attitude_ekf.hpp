@@ -16,6 +16,11 @@ public:
         // A moving carrier must not learn a slow real turn as stationary bias.
         // Initial stationary calibration still runs when adaptation is disabled.
         bool adapt_gyro_bias = true;
+        // Project accelerometer Kalman gain orthogonal to pure world-yaw rotation
+        // so dynamic acceleration cannot corrupt heading (q3).
+        bool shield_yaw_correction = true;
+        // Optional covariance fading factor (>= 1.0, 1.0 disables fading).
+        float fading_factor = 1.0f;
     };
     enum class Quality { Initializing, Tracking, Degraded };
     // Observation only; these values never participate in estimator decisions.

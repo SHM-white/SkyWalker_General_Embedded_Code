@@ -63,7 +63,9 @@ int DualYawMotionAllocator::validate() const {
                         std::isfinite(c.still_rate_epsilon_rad_s) &&
                         std::isfinite(c.still_acceleration_epsilon_rad_s2) &&
                         std::isfinite(c.head_angle_lead_max_rad) && std::isfinite(c.brake_release_scale) &&
-                        std::isfinite(c.vision_center_deadband_rad);
+                        std::isfinite(c.vision_center_deadband_rad) &&
+                        std::isfinite(c.center_high_threshold_rad) &&
+                        std::isfinite(c.center_high_kp_rad_s_per_rad);
     if (!finite || std::fabs(c.joint_direction) != 1 || !(c.joint_margin_rad >= 0) || !(c.joint_tolerance_rad >= 0) ||
         !(c.head_rate_max_rad_s > 0) || !(c.head_acceleration_max_rad_s2 > 0) || !(c.head_jerk_max_rad_s3 >= 0) ||
         !(c.head_steady_rate_max_rad_s > 0) || c.head_steady_rate_max_rad_s > c.head_rate_max_rad_s ||
@@ -71,7 +73,8 @@ int DualYawMotionAllocator::validate() const {
         !(c.big_jerk_max_rad_s3 >= 0) || !(c.big_track_gain_s_inv >= 0) || !(c.slow_tau_s > 0) ||
         !(c.vision_slow_tau_s > 0) || !(c.vision_angle_gain_s_inv > 0) || !(c.joint_acceleration_max_pos_rad_s2 > 0) ||
         !(c.joint_acceleration_max_neg_rad_s2 > 0) || !(c.center_deadband_rad >= 0) ||
-        !(c.center_kp_rad_s_per_rad > 0) || !(c.center_rate_max_rad_s > 0) || !(c.brake_delay_s >= 0) ||
+        !(c.center_kp_rad_s_per_rad > 0) || !(c.center_rate_max_rad_s > 0) || !(c.center_high_threshold_rad >= 0) ||
+        !(c.center_high_kp_rad_s_per_rad >= 0) || !(c.brake_delay_s >= 0) ||
         !(c.brake_outward_acceleration_rad_s2 >= 0) || !(c.brake_deceleration_rad_s2 > 0) ||
         !(c.tracking_error_rad_s > 0) || !(c.tracking_budget_scale_min > 0) || c.tracking_budget_scale_min > 1 ||
         !(c.tracking_budget_slew_per_s > 0) || !(c.still_rate_epsilon_rad_s >= 0) ||
@@ -306,9 +309,13 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
     const float center_deadband = vision && c.vision_center_deadband_rad >= 0.0f
                                       ? c.vision_center_deadband_rad
                                       : c.center_deadband_rad;
-    const float center_rate = std::clamp(c.center_kp_rad_s_per_rad *
-                                             softDeadband(center_error_rad_, center_deadband),
-                                         -c.center_rate_max_rad_s, c.center_rate_max_rad_s);
+    const float centered = softDeadband(center_error_rad_, center_deadband);
+    float center_raw = c.center_kp_rad_s_per_rad * centered;
+    if (c.center_high_kp_rad_s_per_rad > c.center_kp_rad_s_per_rad && c.center_high_threshold_rad > 0.0f) {
+        const float excess = softDeadband(center_error_rad_, std::max(center_deadband, c.center_high_threshold_rad));
+        center_raw += (c.center_high_kp_rad_s_per_rad - c.center_kp_rad_s_per_rad) * excess;
+    }
+    const float center_rate = std::clamp(center_raw, -c.center_rate_max_rad_s, c.center_rate_max_rad_s);
 
     // --- Big-Yaw world intent ------------------------------------------------
     if (!in.big_yaw_available) {

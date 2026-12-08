@@ -174,6 +174,7 @@ private:
     int bindProducer(const void *producer);
     int setCurrentFrom(const void *producer, float ampere, std::uint64_t sampled_enable_generation);
     int setTorqueFrom(const void *producer, float newton_meter, std::uint64_t sampled_enable_generation);
+    int setMitFrom(const void *producer, const dm::MitCommand &command, std::uint64_t sampled_enable_generation);
     int invalidateComputedEffortFrom(const void *producer);
     StagedCommand copyStaged() const;
     int requestDisable();

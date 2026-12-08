@@ -8,7 +8,7 @@ namespace skywalker::imu {
 class Bmi088Imu final : public ImuSource {
 public:
     struct Config {
-        core::TimeUs sample_period_us = 1250, temperature_period_us = 10000, max_input_skew_us = 2000;
+        core::TimeUs sample_period_us = 1000, temperature_period_us = 10000, max_input_skew_us = 2000;
         core::OrientationReference reference{1, 1};
         core::Quaternion sensor_to_body{};
         Freshness freshness{};
@@ -18,6 +18,9 @@ public:
         // Opt-in independent yaw, calibrated/integrated at the gyro acquisition rate.
         // Mutually exclusive with EKF bias correction of the published raw gyro.
         bool planar_yaw_enabled = false;
+        // Sensor offset from the carrier rotation center in body frame (meters).
+        // Non-zero removes centripetal acceleration w x (w x r) before publishing/EKF.
+        core::Vec3 lever_arm_m{};
     };
     Bmi088Imu(const device *accel, const device *gyro, const Config &c, control::QuaternionEkf *estimator = nullptr)
         : accel_(accel), gyro_(gyro), config_(c), estimator_(estimator), state_(c.freshness) {

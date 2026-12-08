@@ -32,7 +32,7 @@
 
 &usart10 {
     status = "okay";
-    current-speed = <460800>;
+    current-speed = <2000000>;
     data-bits = <8>;
     parity = "none";
     stop-bits = "1";

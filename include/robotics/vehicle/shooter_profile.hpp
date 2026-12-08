@@ -43,7 +43,7 @@ inline control::VelocityMotor::Config frictionMotorConfig() {
                                  .output_min = -current_limit,
                                  .output_max = current_limit,
                                  .deadband = 0.0f,
-                                 .dt_min_s = 0.001f,
+                                 .dt_min_s = 0.0002f,
                                  .dt_max_s = 0.020f};
     c.loop.reference_slew = {2000, 2000}; // 调参：升/降速斜率，rad/s²；过小启动慢，过大冲击和电流增加。
     c.loop.requested_velocity_abs_max_rad_s = std::min(friction[0].velocity_limit_rad_s,
@@ -58,7 +58,7 @@ inline control::PositionMotor::Config dialMotorConfig() {
     c.reference = control::PositionReference::DriverContinuous;
     // 调参：拨盘位置外环输入误差 rad、输出速度 rad/s；死区 0.01 rad 应结合分辨率和噪声缩小。
     // 保留原有 PID 标定值；只用于单发/静止保持，连发直接复用下方速度内环。
-    c.loop.position = {10.0, 2.0, 2, 0, -4.0, 4.0, -20, 20, .01f, .001f, .02f};
+    c.loop.position = {10.0, 2.0, 2, 0, -4.0, 4.0, -20, 20, .01f, .0002f, .02f};
     // 调参：拨盘电流软上限，A；与摩擦轮独立，不能放大以掩盖机构卡滞。
     const float current_limit = std::min(3.0f, dial.effort_limit);
     // 调参：速度内环误差 rad/s、输出 A；kp/ki 与积分限幅控制跟随、静摩擦补偿及饱和。
@@ -71,7 +71,7 @@ inline control::PositionMotor::Config dialMotorConfig() {
                                           .output_min = -20,
                                           .output_max = 20,
                                           .deadband = 0.0f,
-                                          .dt_min_s = 0.001f,
+                                          .dt_min_s = 0.0002f,
                                           .dt_max_s = 0.020f};
     // 调参：拨盘速度参考升/降斜率，rad/s²；同时影响连发停止距离和提前热量预留。
     // 必须保留正值并无弹标定实际刹停；执行器只在正常停连发时使用此受控减速。

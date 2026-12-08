@@ -85,19 +85,19 @@ inline HeadImuVisionController::Config sentryVisionImuConfig() {
     c.pitch_min_rad = pitch_min_rad;
     c.pitch_max_rad = pitch_max_rad;
     c.max_inertial_pitch_rad = 0.9f;
-    c.yaw_angle_kp = 15.0f;
-    c.yaw_angle_deadband_rad = 0.0015f;
+    c.yaw_angle_kp = 20.0f;
+    c.yaw_angle_deadband_rad = 0.001f;
     c.yaw_rate_ff_gain = 1.0f;
-    c.yaw_max_rate_rad_s = 5.0f;
-    c.pitch_angle_kp = 14.0f;
-    c.pitch_angle_deadband_rad = 0.0015f;
+    c.yaw_max_rate_rad_s = 8.0f;
+    c.pitch_angle_kp = 18.0f;
+    c.pitch_angle_deadband_rad = 0.001f;
     c.pitch_rate_ff_gain = 1.0f;
-    c.pitch_max_rate_rad_s = 4.0f;
-    c.yaw_brake_decel_rad_s2 = 12.0f;
+    c.pitch_max_rate_rad_s = 6.0f;
+    c.yaw_brake_decel_rad_s2 = 20.0f;
     c.yaw_limit_margin_rad = 0.03f;
-    c.pitch_brake_decel_rad_s2 = 20.0f;
+    c.pitch_brake_decel_rad_s2 = 25.0f;
     c.pitch_limit_margin_rad = 0.02f;
-    c.limit_return_kp = 6.0f;
+    c.limit_return_kp = 8.0f;
     return c;
 }
 // 调参：变速小陀螺。曲线本身在 calibration.hpp 的 spinRateCurveRadS()。
@@ -170,53 +170,52 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     // 小 Yaw 可执行关节速度上限（rad/s，编码器坐标），直接取 GM6020 输出轴标定。
     c.joint_rate_max_rad_s = small_yaw.velocity_limit_rad_s;
     // ---- 头部世界速率预算（大小 Yaw 合计能产生的世界角速度）----
-    // 头部世界速率硬上限（rad/s）：允许视觉短时高带宽修正；持续预算仍限制在 3 rad/s。
-    c.head_rate_max_rad_s = 5.0f;
-    // 头部世界加速度上限（rad/s²）：决定推杆后多久到满速、反向时多久停住。
-    c.head_acceleration_max_rad_s2 = 20.0f;
+    // 头部世界速率硬上限（rad/s）：1 kHz 闭环下允许更高短时修正带宽。
+    c.head_rate_max_rad_s = 8.0f;
+    // 头部世界加速度上限（rad/s²）：放宽头部加速窗，避免拖慢起步与换向。
+    c.head_acceleration_max_rad_s2 = 40.0f;
     // 头部 jerk 上限（rad/s³）：0 = 关闭 jerk 整形，只做每周期加速度钳制。
     c.head_jerk_max_rad_s3 = 0;
     // 持续运动预算（rad/s）：长期可交给大 Yaw 的世界速率，必须 ≤ head_rate_max。
-    // 调小 → 大 Yaw 更保守、小 Yaw 承担更多；调大 → 大 Yaw 更主动。
     c.head_steady_rate_max_rad_s = manual_max_gimbal_yaw_rate_rad_s;
     // ---- 大 Yaw 世界意图（发给底盘的 world rate，不是关节速度）----
-    // 大 Yaw 世界意图上限（rad/s）：与头部速率同量级，不直接使用关节速度上限。
-    c.big_intent_max_rad_s = manual_max_gimbal_yaw_rate_rad_s;
-    // 大 Yaw 世界意图加速度上限（rad/s²）：越大越早跟上意图，越容易过冲。
-    c.big_acceleration_max_rad_s2 = 10.5f;
+    // 大 Yaw 世界意图上限（rad/s）：500 Hz 板间链路下放宽跟随余量，避免小 Yaw 频繁贴边。
+    c.big_intent_max_rad_s = 4.5f;
+    // 大 Yaw 世界意图加速度上限（rad/s²）：配合底盘 30 rad/s² 斜率提高大 Yaw 起步响应。
+    c.big_acceleration_max_rad_s2 = 20.0f;
     // 大 Yaw jerk 上限（rad/s³）：0 = 关闭。
     c.big_jerk_max_rad_s3 = 0;
-    // 大 Yaw 意图收敛增益（1/s）：把“持续分量 + 回中”拉向世界意图的速度，
-    // 越大越硬、越小越柔。
-    c.big_track_gain_s_inv = 4.0f;
+    // 大 Yaw 意图收敛增益（1/s）：把“持续分量 + 回中”拉向世界意图的速度。
+    c.big_track_gain_s_inv = 6.0f;
     // ---- 快慢分离（决定高频由谁承担）----
-    // 手动持续运动提取时间常数（s）：越大 → 大 Yaw 越晚参与，小 Yaw 承担更多快变。
-    c.slow_tau_s = 0.12f;
-    // 视觉持续运动时间常数（s）：加长滤波，让大 Yaw 只跟低频慢变，小幅高频交给小 Yaw。
-    c.vision_slow_tau_s = 0.60f;
-    // 视觉角度误差 → 头部速率增益（1/s）：决定视觉目标收敛快慢。
-    c.vision_angle_gain_s_inv = 15.0f;
+    // 手动持续运动提取时间常数（s）：加快大 Yaw 接管持续转向。
+    c.slow_tau_s = 0.08f;
+    // 视觉持续运动时间常数（s）：低频持续跟靶由大 Yaw 承担，高频抖动由小 Yaw 吸收。
+    c.vision_slow_tau_s = 0.35f;
+    // 视觉角度误差 → 头部速率增益（1/s）：与 HeadImuVisionController 外环对齐。
+    c.vision_angle_gain_s_inv = 20.0f;
     // ---- 小 Yaw 关节加减速能力（用来收紧头部加速度窗）----
-    // 正/负向关节加速度能力（rad/s²）：载体加速度新鲜时，头部加速度窗被夹到
-    // 载体加速度 ± 该值，避免要求小 Yaw 输出它做不到的相对加速度。未实测前保持保守。
-    c.joint_acceleration_max_pos_rad_s2 = 20.0f;
-    c.joint_acceleration_max_neg_rad_s2 = 20.0f;
-    // ---- 回中（附加的慢调节，不替代持续前馈）----
+    c.joint_acceleration_max_pos_rad_s2 = 40.0f;
+    c.joint_acceleration_max_neg_rad_s2 = 40.0f;
+    // ---- 分段非线性回中（小偏角温和不扰动瞄准，大偏角快速拉回留足余量）----
     // 回中死区（rad，约 0.5°）：中心附近不动，避免来回微抖。
     c.center_deadband_rad = 0.0087f;
-    // 视觉专用回中死区（rad，约 5.7°）：在负向 13.2° 余量内吸收小幅自瞄，避免大 Yaw 滞后叠加过冲。
+    // 视觉专用回中死区（rad，约 5.7°）：在余量内吸收小幅自瞄，避免大 Yaw 滞后叠加过冲。
     c.vision_center_deadband_rad = 0.10f;
-    // 回中比例增益（rad/s per rad）：偏角每 1 rad 产生多少大 Yaw 世界速率。
+    // 小偏角回中比例增益（< 15°）：保持温和不干扰精细瞄准。
     c.center_kp_rad_s_per_rad = 2.0f;
-    // 回中速率上限（rad/s）：限制回中这条慢调节自身的速度。
-    c.center_rate_max_rad_s = 0.8f;
+    // 分段拐点（rad，约 15°）与大偏角高增益斜率：偏离增大时迅速拉高大 Yaw 回中速率。
+    c.center_high_threshold_rad = 0.26f;
+    c.center_high_kp_rad_s_per_rad = 7.0f;
+    // 回中速率上限（rad/s）：释放大偏角急转时的回中瓶颈。
+    c.center_rate_max_rad_s = 2.5f;
     // ---- 小 Yaw 外向制动包络（行程保护）----
-    // 制动反应延迟（s）：从发出命令到真正开始减速的整链延迟估计。
-    c.brake_delay_s = 0.03f;
-    // 延迟期间最坏的外向加速度（rad/s²）：越保守，越早开始限制外向速度。
+    // 制动反应延迟（s）：1 kHz 控制 + 500 Hz 板间下整链延迟显著降低。
+    c.brake_delay_s = 0.012f;
+    // 延迟期间最坏的外向加速度（rad/s²）。
     c.brake_outward_acceleration_rad_s2 = 6.0f;
-    // 有保证的制动减速度（rad/s²）：必须是负载下能实现的保守值，不是理想值。
-    c.brake_deceleration_rad_s2 = 12.0f;
+    // 有保证的制动减速度（rad/s²）：1 kHz 内环下的制动能力。
+    c.brake_deceleration_rad_s2 = 20.0f;
     // ---- 大 Yaw 实际跟不上时的预算收缩 ----
     // 判定“大 Yaw 没跟上”的速率误差阈值（rad/s）。
     c.tracking_error_rad_s = 0.35f;
