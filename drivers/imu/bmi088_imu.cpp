@@ -84,7 +84,8 @@ int Bmi088Imu::service() {
         gyro_update.sample.gyro_rad_s.value = core::rotate(config_.sensor_to_body, gyro);
         gyro_update.updated_mask |= Gyro;
     }
-    if (!ar && !gr && (config_.lever_arm_m.x != 0.0f || config_.lever_arm_m.y != 0.0f || config_.lever_arm_m.z != 0.0f)) {
+    if (!ar && !gr &&
+        (config_.lever_arm_m.x != 0.0f || config_.lever_arm_m.y != 0.0f || config_.lever_arm_m.z != 0.0f)) {
         const auto w = gyro_update.sample.gyro_rad_s.value;
         const auto r = config_.lever_arm_m;
         const core::Vec3 wr{w.y * r.z - w.z * r.y, w.z * r.x - w.x * r.z, w.x * r.y - w.y * r.x};

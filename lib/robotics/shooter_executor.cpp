@@ -35,15 +35,15 @@ int ShooterExecutor::begin() {
                        config_.event_timeout_ms && config_.single_spinup_timeout_ms && config_.source_timeout_us &&
                        config_.permission_timeout_ms && config_.heat_timeout_ms && config_.gimbal_timeout_ms &&
                        config_.friction_dwell_ms && config_.dial_settle_ms && config_.jam_timeout_ms &&
-                       config_.dial_brake_timeout_ms &&
-                       std::isfinite(config_.friction_speed_rad_s) && config_.friction_speed_rad_s > 0 &&
-                       std::isfinite(config_.friction_tolerance_rad_s) && config_.friction_tolerance_rad_s > 0 &&
-                       std::isfinite(config_.dial_step_rad) && config_.dial_step_rad > 0 &&
-                       std::isfinite(dial_velocity_limit_rad_s_) && dial_velocity_limit_rad_s_ > 0 &&
-                       std::isfinite(dial_deceleration_rad_s2_) && dial_deceleration_rad_s2_ > 0 &&
-                       std::isfinite(config_.dial_tolerance_rad) && config_.dial_tolerance_rad > 0 &&
-                       std::isfinite(config_.dial_settle_velocity_rad_s) && config_.dial_settle_velocity_rad_s > 0 &&
-                       std::isfinite(config_.dial_phase_tolerance_rad) && config_.dial_phase_tolerance_rad >= 0 &&
+                       config_.dial_brake_timeout_ms && std::isfinite(config_.friction_speed_rad_s) &&
+                       config_.friction_speed_rad_s > 0 && std::isfinite(config_.friction_tolerance_rad_s) &&
+                       config_.friction_tolerance_rad_s > 0 && std::isfinite(config_.dial_step_rad) &&
+                       config_.dial_step_rad > 0 && std::isfinite(dial_velocity_limit_rad_s_) &&
+                       dial_velocity_limit_rad_s_ > 0 && std::isfinite(dial_deceleration_rad_s2_) &&
+                       dial_deceleration_rad_s2_ > 0 && std::isfinite(config_.dial_tolerance_rad) &&
+                       config_.dial_tolerance_rad > 0 && std::isfinite(config_.dial_settle_velocity_rad_s) &&
+                       config_.dial_settle_velocity_rad_s > 0 && std::isfinite(config_.dial_phase_tolerance_rad) &&
+                       config_.dial_phase_tolerance_rad >= 0 &&
                        config_.dial_phase_tolerance_rad < config_.dial_step_rad * 0.5f &&
                        std::isfinite(config_.heat_per_round) && config_.heat_per_round > 0 &&
                        std::isfinite(config_.max_fire_rate_hz) && config_.max_fire_rate_hz > 0 &&

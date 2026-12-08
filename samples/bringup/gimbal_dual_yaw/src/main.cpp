@@ -228,13 +228,13 @@ int main() {
         endpoint.setStatus(run);
         const auto reason = setup_error || link_error || source_error || onboard_error
                                 ? vehicle::DiagnosticReason::InitFailed
-                            : !op.fresh                                  ? vehicle::DiagnosticReason::RemoteStale
-                            : !op.run_allowed                            ? vehicle::DiagnosticReason::Disarmed
-                            : !vehicle::imu_mounting_confirmed           ? vehicle::DiagnosticReason::Configuration
-                            : !heading_fresh                             ? vehicle::DiagnosticReason::ImuStale
-                            : !peer.online || !peer_feedback_valid       ? vehicle::DiagnosticReason::PeerStale
-                            : !joint_valid || !yaw_running               ? vehicle::DiagnosticReason::FeedbackStale
-                                                                         : vehicle::DiagnosticReason::Ready;
+                            : !op.fresh                            ? vehicle::DiagnosticReason::RemoteStale
+                            : !op.run_allowed                      ? vehicle::DiagnosticReason::Disarmed
+                            : !vehicle::imu_mounting_confirmed     ? vehicle::DiagnosticReason::Configuration
+                            : !heading_fresh                       ? vehicle::DiagnosticReason::ImuStale
+                            : !peer.online || !peer_feedback_valid ? vehicle::DiagnosticReason::PeerStale
+                            : !joint_valid || !yaw_running         ? vehicle::DiagnosticReason::FeedbackStale
+                                                                   : vehicle::DiagnosticReason::Ready;
         diagnostics.status({.reason = reason,
                             .valid = heading_fresh && joint_valid && peer_feedback_valid,
                             .enabled = big_channel_ready && allocation.enabled && peer_feedback_valid,

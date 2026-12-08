@@ -9,7 +9,7 @@
 namespace skywalker::communication {
 using namespace robotics;
 BUILD_ASSERT(CONFIG_SKYWALKER_INTERBOARD_PRIORITY >= 0 &&
-             CONFIG_SKYWALKER_INTERBOARD_PRIORITY < CONFIG_NUM_PREEMPT_PRIORITIES,
+                 CONFIG_SKYWALKER_INTERBOARD_PRIORITY < CONFIG_NUM_PREEMPT_PRIORITIES,
              "InterBoard endpoint priority must be a valid preemptive priority");
 namespace {
 std::uint32_t age(const MessageStamp &stamp, std::uint64_t now) {
@@ -83,9 +83,9 @@ int InterBoardEndpoint::readRefereeFrame(RefereeRelayFrame &out) {
         const auto &frame = referee_rx_[referee_rx_head_];
         referee_rx_head_ = (referee_rx_head_ + 1) % referee_rx_.size();
         --referee_rx_count_;
-        const bool link_online =
-            published_.online &&
-            (atomic_get(&owner_) != kOwnerWorker || isFresh(published_.peer.stamp, now, config_.heartbeat_timeout_ms));
+        const bool link_online = published_.online &&
+                                 (atomic_get(&owner_) != kOwnerWorker ||
+                                  isFresh(published_.peer.stamp, now, config_.heartbeat_timeout_ms));
         if (!link_online || frame.sender_boot_id != published_.peer.sender_boot_id ||
             frame.receiver_boot_id != published_.local_boot_id || now < frame.receive_ms || frame.source_age_ms > 300 ||
             now - frame.receive_ms > 300 - frame.source_age_ms)
@@ -541,9 +541,7 @@ void InterBoardEndpoint::serviceOnce(std::uint64_t now, bool live_clock) {
                 error_ = ret;
         }
     }
-    next.state = transport_ready ? State::Running
-                 : error_ < 0    ? State::InitFailed
-                                 : State::Starting;
+    next.state = transport_ready ? State::Running : error_ < 0 ? State::InitFailed : State::Starting;
     next.error = error_;
     next.parser_stats = link_.stats();
     next.rejected_frames = link_.rejectedFrames();

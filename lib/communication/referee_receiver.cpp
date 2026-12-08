@@ -5,7 +5,7 @@
 
 namespace skywalker::communication {
 BUILD_ASSERT(CONFIG_SKYWALKER_REFEREE_RX_PRIORITY >= 0 &&
-             CONFIG_SKYWALKER_REFEREE_RX_PRIORITY < CONFIG_NUM_PREEMPT_PRIORITIES,
+                 CONFIG_SKYWALKER_REFEREE_RX_PRIORITY < CONFIG_NUM_PREEMPT_PRIORITIES,
              "Referee receiver priority must be a valid preemptive priority");
 
 int RefereeReceiver::setFrameHandler(RefereeParser::FrameHandler handler, void *context) {

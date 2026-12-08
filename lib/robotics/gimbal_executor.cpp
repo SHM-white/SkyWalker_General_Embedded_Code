@@ -128,8 +128,7 @@ RunStatus GimbalExecutor::update(const GimbalExecutionInputs &in, core::TimeUs n
     }
     else if (pitch_input_ok) {
         pr = pitch_.update({in.command.mode, in.command.pitch_target_rad, in.command.pitch_rate_rad_s,
-                            in.pitch_use_rate_reference && in.pitch_output_valid,
-                            pitch_rate_restart_pending_},
+                            in.pitch_use_rate_reference && in.pitch_output_valid, pitch_rate_restart_pending_},
                            SafetyAction::Active, in.pitch_output_valid ? dt : 0);
         if (in.command.mode == GimbalMode::Rate && pr == 0 && pitch_.telemetry().output_valid)
             pitch_rate_restart_pending_ = false;

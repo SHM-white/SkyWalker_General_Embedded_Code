@@ -41,8 +41,7 @@ void MouseShooterGesture::output(std::uint64_t now, MouseFireIntent &out) {
     const bool left_active = !require_release_ && left_;
     const bool active_demand = right_ || left_active || kind_ == MouseFeedKind::RapidContinuous ||
                                kind_ == MouseFeedKind::HeldContinuous || pending_event_ != 0;
-    const bool hold_active = have_friction_hold_ && config_.friction_hold_ms > 0 &&
-                             now >= friction_hold_since_ms_ &&
+    const bool hold_active = have_friction_hold_ && config_.friction_hold_ms > 0 && now >= friction_hold_since_ms_ &&
                              now - friction_hold_since_ms_ < config_.friction_hold_ms;
     if (have_friction_hold_ && !hold_active && !active_demand) {
         have_friction_hold_ = false;

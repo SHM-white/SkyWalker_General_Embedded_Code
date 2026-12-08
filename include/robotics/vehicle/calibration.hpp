@@ -67,8 +67,8 @@ inline constexpr MotorCalibration small_yaw{7, 0, 1, 1, 3.0f, 10, 5670};
 inline constexpr MotorCalibration pitch{1, 0x00, 1, -1, 10.0f, 10, 0};
 inline constexpr MotorCalibration big_yaw{2, 0x12, 1, 1, 10.0f, 10, 0};
 inline constexpr std::array<MotorCalibration, 2> friction{{
-    {1, 0, 1, -1, 20, 2000, 0},
-    {2, 0, 1, 1, 20, 2000, 0},
+    {1, 0, 1, -1, 5, 2000, 0},
+    {2, 0, 1, 1, 5, 2000, 0},
 }};
 inline constexpr MotorCalibration dial{4, 0, 36, 1, 10.0, 20, 0};
 // Viewed from above with the robot's front at the top, motor IDs run

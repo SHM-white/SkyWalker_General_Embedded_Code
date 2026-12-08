@@ -13,13 +13,13 @@ inline constexpr float gimbal_response_schema = 113;
 struct GimbalResponseStatus {
     std::uint64_t time_ms = UINT64_MAX;
     std::uint32_t state = 0; // I7: source/mode/output/reference validity bits.
-    int error = 0;          // I8: most recent nonzero error in this window.
+    int error = 0;           // I8: most recent nonzero error in this window.
     std::array<float, 21> signals = [] {
         std::array<float, 21> values{};
         values.fill(std::numeric_limits<float>::quiet_NaN());
         return values;
     }();
-    float max_dt_us = 0;       // I30: maximum control interval in the window.
+    float max_dt_us = 0;      // I30: maximum control interval in the window.
     std::uint32_t events = 0; // I31: OR of all control-cycle events in the window.
 };
 

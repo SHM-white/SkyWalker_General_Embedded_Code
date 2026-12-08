@@ -123,9 +123,8 @@ int main() {
     static CommandManager commands(command_config);
     // 板载 BMI088 测量大 Yaw 载体，继续独立发布给底盘；CAN3 IMU 随枪头运动，
     // 负责本地 Yaw/Pitch 姿态外环，不能替换板间载体航向。
-    static control::QuaternionEkf onboard_estimator({.initialization_samples = 800,
-                                                     .adapt_gyro_bias = false,
-                                                     .fading_factor = 1.0002f});
+    static control::QuaternionEkf onboard_estimator(
+        {.initialization_samples = 800, .adapt_gyro_bias = false, .fading_factor = 1.0002f});
     static imu::Bmi088Imu onboard_source(DEVICE_DT_GET(DT_ALIAS(accel0)), DEVICE_DT_GET(DT_ALIAS(gyro0)),
                                          {.sample_period_us = 1000,
                                           .reference = installed::carrier_reference,
@@ -372,13 +371,13 @@ int main() {
                                                                                                                : 0u;
         const bool head_usable = head_reason == 0;
         const auto head_gyro = head_sample.gyro_rad_s.value;
-        const float head_yaw_rate_rad_s =
-            head_usable
-                ? (std::sin(head_euler.roll) * head_gyro.y + std::cos(head_euler.roll) * head_gyro.z) /
-                      std::cos(head_euler.pitch)
-                : 0.0f;
-        const float head_pitch_rate_rad_s =
-            head_usable ? std::cos(head_euler.roll) * head_gyro.y - std::sin(head_euler.roll) * head_gyro.z : 0.0f;
+        const float head_yaw_rate_rad_s = head_usable ? (std::sin(head_euler.roll) * head_gyro.y +
+                                                         std::cos(head_euler.roll) * head_gyro.z) /
+                                                            std::cos(head_euler.pitch)
+                                                      : 0.0f;
+        const float head_pitch_rate_rad_s = head_usable ? std::cos(head_euler.roll) * head_gyro.y -
+                                                              std::sin(head_euler.roll) * head_gyro.z
+                                                        : 0.0f;
         const bool head_reference_changed = head_usable && head_reference_known &&
                                             last_head_reference != head_sample.reference;
         if (head_usable) {
@@ -401,11 +400,10 @@ int main() {
             (operator_state.run_allowed && input.command.source != expected_manual_source)) {
             // 仅在仍被授权、云台已激活且处于同一次解锁会话时，用本地新鲜 Hold 跨过
             // 命令线程 ~10 ms 版本同步空窗，避免短暂 Disabled 失能 J4310 并清零重力积分。
-            const bool mode_sync_hold =
-                gimbal_allowed && gimbal_was_active && have_decision &&
-                decision.operator_session == operator_session &&
-                (decision.gimbal_reasons & PermissionDenied) == 0 &&
-                isFresh(decision.command.gimbal.stamp, now_ms, command_config.input_timeout_ms);
+            const bool mode_sync_hold = gimbal_allowed && gimbal_was_active && have_decision &&
+                                        decision.operator_session == operator_session &&
+                                        (decision.gimbal_reasons & PermissionDenied) == 0 &&
+                                        isFresh(decision.command.gimbal.stamp, now_ms, command_config.input_timeout_ms);
             if (mode_sync_hold) {
                 input.command = {};
                 input.command.mode = GimbalMode::Hold;
@@ -517,10 +515,11 @@ int main() {
         DualYawAllocatorInputs alloc_input{};
         alloc_input.head_rate_target_rad_s = raw_head_rate_rad_s;
         alloc_input.joint_rad = ys.feedback.position_rad;
-        alloc_input.joint_rate_rad_s =
-            head_usable && heading_fresh
-                ? installed::small_yaw.direction * (head_yaw_rate_rad_s - heading.rate_rad_s)
-                : (bool(ys.feedback.valid & motor::FeedbackVelocity) ? ys.feedback.velocity_rad_s : 0.0f);
+        alloc_input.joint_rate_rad_s = head_usable && heading_fresh
+                                           ? installed::small_yaw.direction * (head_yaw_rate_rad_s - heading.rate_rad_s)
+                                           : (bool(ys.feedback.valid & motor::FeedbackVelocity)
+                                                  ? ys.feedback.velocity_rad_s
+                                                  : 0.0f);
         alloc_input.joint_stamp = {ys.feedback.timestamp_ms * 1000ULL, ys.feedback.timestamp_ms, joint_valid};
         alloc_input.carrier_rate_rad_s = heading_fresh ? heading.rate_rad_s : 0.0f;
         alloc_input.carrier_stamp = heading.stamp;
@@ -554,9 +553,10 @@ int main() {
             (void)gimbal.reseedYawTarget();
         // 外置头部 CAN3 IMU 可用时，视觉与手动/巡航/保持统一优先走“世界角外环 +
         // 头部陀螺仪速度内环”直控路径；编码器退居软限位保护与外置 IMU 失效回退。
-        const bool manual_head_eligible =
-            !vision_active && head_ready && joint_valid && pitch_valid && gimbal_allowed &&
-            (input.command.mode == GimbalMode::Rate || input.command.mode == GimbalMode::Hold);
+        const bool manual_head_eligible = !vision_active && head_ready && joint_valid && pitch_valid &&
+                                          gimbal_allowed &&
+                                          (input.command.mode == GimbalMode::Rate ||
+                                           input.command.mode == GimbalMode::Hold);
         const bool head_direct_active = vision_active || manual_head_eligible;
         float head_yaw_target_rad = vision_angle_rad;
         float head_yaw_rate_target_rad_s = vision_rate_rad_s;
@@ -569,8 +569,8 @@ int main() {
             constexpr float kMaxManualLeadRad = 0.35f;
             const bool need_seed = !manual_head_seeded || !gimbal_was_active || head_source_changed ||
                                    head_reference_changed || scan_entered;
-            const float step_dt_s =
-                !need_seed && dt_us > 0 && dt_us <= 20000 ? static_cast<float>(dt_us) * 1e-6f : 0.0f;
+            const float step_dt_s = !need_seed && dt_us > 0 && dt_us <= 20000 ? static_cast<float>(dt_us) * 1e-6f
+                                                                              : 0.0f;
             if (need_seed) {
                 manual_world_yaw_rad = head_euler.yaw;
                 manual_world_pitch_rad = std::clamp(head_euler.pitch, -vision_imu_config.max_inertial_pitch_rad,
@@ -580,19 +580,19 @@ int main() {
             else if (allocation.joint_reseed_requested) {
                 manual_world_yaw_rad = head_euler.yaw;
             }
-            const float desired_yaw_world_rate =
-                input.command.mode == GimbalMode::Rate
-                    ? (allocation.enabled
-                           ? allocation.head.rate_rad_s
-                           : std::clamp(raw_head_rate_rad_s, -vision_imu_config.yaw_max_rate_rad_s,
-                                        vision_imu_config.yaw_max_rate_rad_s))
-                    : 0.0f;
+            const float desired_yaw_world_rate = input.command.mode == GimbalMode::Rate
+                                                     ? (allocation.enabled
+                                                            ? allocation.head.rate_rad_s
+                                                            : std::clamp(raw_head_rate_rad_s,
+                                                                         -vision_imu_config.yaw_max_rate_rad_s,
+                                                                         vision_imu_config.yaw_max_rate_rad_s))
+                                                     : 0.0f;
             // 手动/巡航输入正方向为抬头，世界 Pitch 约定低头为正，故取反。
-            const float desired_pitch_world_rate =
-                input.command.mode == GimbalMode::Rate
-                    ? std::clamp(-raw_pitch_rate_rad_s, -vision_imu_config.pitch_max_rate_rad_s,
-                                 vision_imu_config.pitch_max_rate_rad_s)
-                    : 0.0f;
+            const float desired_pitch_world_rate = input.command.mode == GimbalMode::Rate
+                                                       ? std::clamp(-raw_pitch_rate_rad_s,
+                                                                    -vision_imu_config.pitch_max_rate_rad_s,
+                                                                    vision_imu_config.pitch_max_rate_rad_s)
+                                                       : 0.0f;
             manual_world_yaw_rad = std::remainder(manual_world_yaw_rad + desired_yaw_world_rate * step_dt_s, kTwoPi);
             const float yaw_lead = std::clamp(std::remainder(manual_world_yaw_rad - head_euler.yaw, kTwoPi),
                                               -kMaxManualLeadRad, kMaxManualLeadRad);
@@ -600,8 +600,8 @@ int main() {
             manual_world_pitch_rad = std::clamp(manual_world_pitch_rad + desired_pitch_world_rate * step_dt_s,
                                                 -vision_imu_config.max_inertial_pitch_rad,
                                                 vision_imu_config.max_inertial_pitch_rad);
-            const float pitch_lead =
-                std::clamp(manual_world_pitch_rad - head_euler.pitch, -kMaxManualLeadRad, kMaxManualLeadRad);
+            const float pitch_lead = std::clamp(manual_world_pitch_rad - head_euler.pitch, -kMaxManualLeadRad,
+                                                kMaxManualLeadRad);
             manual_world_pitch_rad = std::clamp(head_euler.pitch + pitch_lead,
                                                 -vision_imu_config.max_inertial_pitch_rad,
                                                 vision_imu_config.max_inertial_pitch_rad);
@@ -944,8 +944,8 @@ int main() {
                          pitch_executed ? pitch_execution.output.velocity_request_rad_s : unavailable,            // I23
                          pitch_executed ? pitch_execution.output.velocity.velocity_reference_rad_s : unavailable, // I24
                          pitch_velocity_valid ? ps.feedback.velocity_rad_s : unavailable,                         // I25
-                         pitch_executed ? pitch_execution.effort_command : unavailable,                   // I26 Nm
-                         alloc_input.carrier_valid ? alloc_input.carrier_rate_rad_s : unavailable,        // I27
+                         pitch_executed ? pitch_execution.effort_command : unavailable,            // I26 Nm
+                         alloc_input.carrier_valid ? alloc_input.carrier_rate_rad_s : unavailable, // I27
                          head_usable && yaw_velocity_valid
                              ? (head_yaw_rate_rad_s - installed::small_yaw.direction * ys.feedback.velocity_rad_s)
                              : unavailable,      // I28

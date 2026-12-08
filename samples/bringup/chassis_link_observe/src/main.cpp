@@ -25,7 +25,7 @@ int main() {
     for (;;) {
         const auto peer = endpoint.snapshot();
         const auto now = static_cast<std::uint64_t>(k_uptime_get());
-        diagnostics.status({.reason = link_error  ? DiagnosticReason::InitFailed
+        diagnostics.status({.reason = link_error    ? DiagnosticReason::InitFailed
                                       : peer.online ? DiagnosticReason::Ready
                                                     : DiagnosticReason::PeerStale,
                             .valid = peer.online,

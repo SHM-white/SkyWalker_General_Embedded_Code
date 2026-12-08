@@ -251,8 +251,8 @@ int GimbalAxis::update(const AxisCommand &command, SafetyAction action, float dt
     const bool projected = target_status_.mechanical_limited || target_status_.lead_limited;
     // 参考速度必须和本次真正施加的目标增量同源：恢复周期、未积分周期、被限位
     // 投影或超出轴限速时一律不传前馈，而不是用 clamp 掩盖错误的差分。
-    bool reference_accepted = target_status_.reference_requested &&
-                              restart_reason == AxisRestartReason::None && integration_dt > 0.0f && !projected;
+    bool reference_accepted = target_status_.reference_requested && restart_reason == AxisRestartReason::None &&
+                              integration_dt > 0.0f && !projected;
     float reference_velocity = 0.0f;
     if (reference_accepted) {
         const double candidate = executed_delta / static_cast<double>(integration_dt);
@@ -399,9 +399,8 @@ int GimbalAxis::updateExternalVelocity(const control::PositionMotor::ExternalVel
     target_status_.feedback_healthy = true;
     target_status_.last_dt_s = dt;
     target_status_.integration_dt_s = dt;
-    target_status_.measured_rad = config_.topology == AxisTopology::Continuous
-                                      ? snapshot.feedback.absolute_position_rad
-                                      : snapshot.feedback.position_rad;
+    target_status_.measured_rad = config_.topology == AxisTopology::Continuous ? snapshot.feedback.absolute_position_rad
+                                                                               : snapshot.feedback.position_rad;
     target_status_.target_rad = target_angle_rad_;
     target_status_.target_valid = initialized_;
     target_status_.mechanical_limited = limit_clamped;
@@ -409,8 +408,7 @@ int GimbalAxis::updateExternalVelocity(const control::PositionMotor::ExternalVel
     target_status_.limited_rate_rad_s = input.velocity_request_rad_s;
     target_status_.reference_requested = true;
     target_status_.reference_accepted = ret == 0 && position_.telemetry().output_valid;
-    target_status_.reference_velocity_rad_s =
-        target_status_.reference_accepted ? input.reference_velocity_rad_s : 0.0f;
+    target_status_.reference_velocity_rad_s = target_status_.reference_accepted ? input.reference_velocity_rad_s : 0.0f;
     previous_action_ = action;
     previous_mode_ = GimbalMode::Rate;
     return ret;

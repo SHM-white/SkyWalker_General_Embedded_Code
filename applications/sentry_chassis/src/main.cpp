@@ -49,8 +49,8 @@ int main() {
     static communication::ConfiguredInterBoardTransport transport({.kind = communication::InterBoardTransportKind::Uart,
                                                                    .uart = DEVICE_DT_GET(DT_ALIAS(interboard_uart))},
                                                                   &link_dma);
-    static communication::InterBoardEndpoint endpoint(transport, {.role = BoardRole::ChassisController,
-                                                                  .control_period_ms = 2});
+    static communication::InterBoardEndpoint endpoint(transport,
+                                                      {.role = BoardRole::ChassisController, .control_period_ms = 2});
     static communication::AsyncUart::DmaBuffers referee_dma __nocache;
     static communication::RefereeReceiver referee(DEVICE_DT_GET(DT_ALIAS(referee_uart)), referee_dma);
     referee.setFrameHandler(

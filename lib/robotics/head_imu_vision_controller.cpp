@@ -21,11 +21,26 @@ float brakeBudget(float distance, float decel, float max_rate) {
 
 int HeadImuVisionController::validate() const {
     const auto &c = config_;
-    for (float x : {c.yaw_direction, c.pitch_direction, c.yaw_min_rad, c.yaw_max_rad, c.pitch_min_rad,
-                    c.pitch_max_rad, c.max_inertial_pitch_rad, c.yaw_angle_kp, c.yaw_angle_deadband_rad,
-                    c.yaw_rate_ff_gain, c.yaw_max_rate_rad_s, c.pitch_angle_kp, c.pitch_angle_deadband_rad,
-                    c.pitch_rate_ff_gain, c.pitch_max_rate_rad_s, c.yaw_brake_decel_rad_s2, c.yaw_limit_margin_rad,
-                    c.pitch_brake_decel_rad_s2, c.pitch_limit_margin_rad, c.limit_return_kp}) {
+    for (float x : {c.yaw_direction,
+                    c.pitch_direction,
+                    c.yaw_min_rad,
+                    c.yaw_max_rad,
+                    c.pitch_min_rad,
+                    c.pitch_max_rad,
+                    c.max_inertial_pitch_rad,
+                    c.yaw_angle_kp,
+                    c.yaw_angle_deadband_rad,
+                    c.yaw_rate_ff_gain,
+                    c.yaw_max_rate_rad_s,
+                    c.pitch_angle_kp,
+                    c.pitch_angle_deadband_rad,
+                    c.pitch_rate_ff_gain,
+                    c.pitch_max_rate_rad_s,
+                    c.yaw_brake_decel_rad_s2,
+                    c.yaw_limit_margin_rad,
+                    c.pitch_brake_decel_rad_s2,
+                    c.pitch_limit_margin_rad,
+                    c.limit_return_kp}) {
         if (!std::isfinite(x))
             return -EINVAL;
     }
@@ -144,7 +159,8 @@ HeadImuVisionOutput HeadImuVisionController::update(const HeadImuVisionInputs &i
         out.pitch_input.measured_velocity_rad_s = c.pitch_direction * in.head_pitch_rate_rad_s;
         out.pitch_input.position_reference_rad = in.head_pitch_rad;
         out.pitch_input.reference_velocity_rad_s = c.pitch_direction * in.pitch_target_rate_rad_s;
-        out.pitch_input.acceleration_ff_rad_s2 = limit_clamped ? 0.0f : (c.pitch_direction * in.pitch_target_acc_rad_s2);
+        out.pitch_input.acceleration_ff_rad_s2 = limit_clamped ? 0.0f
+                                                               : (c.pitch_direction * in.pitch_target_acc_rad_s2);
         out.pitch_input.outer_position_error_rad = e_pitch;
         out.pitch_input.outer_output_rad_s = c.pitch_direction * outer;
         out.pitch_input.outer_saturated = outer != outer_raw;

@@ -354,9 +354,8 @@ int PositionMotor::updateImpl(double target, float reference_velocity_rad_s, flo
         return fail(ret, snapshot, ControlIssue::InvalidMeasurement);
     const bool same_gen = snapshot.enable_generation == observed_enable_generation_ &&
                           snapshot.reference_generation == observed_reference_generation_;
-    const bool handover_from_external =
-        active_loop_ == ActiveLoop::ExternalVelocity && external_history_valid_ && same_gen &&
-        telemetry_.output_valid;
+    const bool handover_from_external = active_loop_ == ActiveLoop::ExternalVelocity && external_history_valid_ &&
+                                        same_gen && telemetry_.output_valid;
     const float prev_effort = telemetry_.effort_command;
     const bool initialize = !handover_from_external && (!history_valid_ || !same_gen);
     if (initialize || handover_from_external) {
@@ -387,8 +386,8 @@ int PositionMotor::updateImpl(double target, float reference_velocity_rad_s, flo
         if (control_feedforward_calculate(&config_.loop.velocity.regulator.feedforward, &ff_ref, &ff_out) == 0 &&
             std::isfinite(ff_out)) {
             const auto &vpid = config_.loop.velocity.regulator.feedback;
-            state_.velocity.regulator.feedback.integral_output =
-                std::clamp(prev_effort - ff_out, vpid.integral_min, vpid.integral_max);
+            state_.velocity.regulator.feedback.integral_output = std::clamp(prev_effort - ff_out, vpid.integral_min,
+                                                                            vpid.integral_max);
         }
         external_history_valid_ = false;
     }
@@ -480,10 +479,9 @@ int PositionMotor::updateExternalVelocity(const ExternalVelocityInput &ext, floa
     latest_target_rad_ = position;
     const bool same_gen = snapshot.enable_generation == observed_enable_generation_ &&
                           snapshot.reference_generation == observed_reference_generation_;
-    const bool handover_from_encoder =
-        active_loop_ == ActiveLoop::EncoderPosition && history_valid_ && same_gen && telemetry_.output_valid;
-    const bool need_init =
-        !external_history_valid_ || !same_gen || active_loop_ != ActiveLoop::ExternalVelocity;
+    const bool handover_from_encoder = active_loop_ == ActiveLoop::EncoderPosition && history_valid_ && same_gen &&
+                                       telemetry_.output_valid;
+    const bool need_init = !external_history_valid_ || !same_gen || active_loop_ != ActiveLoop::ExternalVelocity;
     const float v_max = config_.external_velocity.requested_velocity_abs_max_rad_s;
     if (need_init) {
         const float prev_effort = telemetry_.effort_command;
@@ -494,10 +492,12 @@ int PositionMotor::updateExternalVelocity(const ExternalVelocityInput &ext, floa
         if (handover_from_encoder) {
             const control_feedforward_reference ff_ref{ext.position_reference_rad, init_vel, 0.0f};
             float ff_out = 0.0f;
-            if (control_feedforward_calculate(&config_.external_velocity.regulator.feedforward, &ff_ref, &ff_out) == 0 &&
+            if (control_feedforward_calculate(&config_.external_velocity.regulator.feedforward, &ff_ref, &ff_out) ==
+                    0 &&
                 std::isfinite(ff_out)) {
-                external_state_.regulator.feedback.integral_output =
-                    std::clamp(prev_effort - ff_out, ext_pid.integral_min, ext_pid.integral_max);
+                external_state_.regulator.feedback.integral_output = std::clamp(prev_effort - ff_out,
+                                                                                ext_pid.integral_min,
+                                                                                ext_pid.integral_max);
             }
         }
         observed_enable_generation_ = snapshot.enable_generation;
@@ -506,8 +506,8 @@ int PositionMotor::updateExternalVelocity(const ExternalVelocityInput &ext, floa
         history_valid_ = false;
     }
     const float velocity_request = std::clamp(ext.velocity_request_rad_s, -v_max, v_max);
-    const control_motor_velocity_input vel_input{
-        velocity_request, ext.measured_velocity_rad_s, ext.position_reference_rad, dt, false};
+    const control_motor_velocity_input vel_input{velocity_request, ext.measured_velocity_rad_s,
+                                                 ext.position_reference_rad, dt, false};
     control_motor_velocity_state next_ext = external_state_;
     const control_motor_velocity_state state_before = next_ext;
     control_motor_position_output output{};
