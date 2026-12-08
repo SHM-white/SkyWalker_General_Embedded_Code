@@ -19,9 +19,9 @@ namespace skywalker::robotics::vehicle {
 // their devices, receivers, motor instances, startup order and execution loops.
 inline constexpr std::uint32_t gimbal_command_timeout_ms = 100;
 inline constexpr core::TimeUs gimbal_period_us = 1000;
-// 视觉/编码器回退 Rate 桥接的速度前馈增益（1 kHz 闭环下提至 0.85）。
-inline constexpr float yaw_velocity_feedforward_gain = 0.85f;
-inline constexpr float pitch_velocity_feedforward_gain = 0.85f;
+// 视觉/编码器回退 Rate 桥接的速度前馈增益：实车初调先保守，Pitch 几何参考暂关闭前馈。
+inline constexpr float yaw_velocity_feedforward_gain = 0.5f;
+inline constexpr float pitch_velocity_feedforward_gain = 0.0f;
 static_assert(small_yaw.gear_ratio == 1 && pitch.gear_ratio == 1,
               "Native joint profiles require an explicit external gearbox transform otherwise");
 static_assert(yaw_low_ticks < yaw_high_ticks && yaw_high_ticks < 8192 && small_yaw.encoder_zero_ticks < 8192);
@@ -82,9 +82,9 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
                        .deadband = 0.004f,
                        .dt_min_s = 0.0002f,
                        .dt_max_s = 0.020f};
-    // 调参：Yaw 编码器回退速度内环（1 kHz 闭环，kp 提至 2.0x）。误差单位 rad/s，输出单位 A。
-    c.loop.velocity.regulator.feedback = {.kp = 0.70f,
-                                          .ki = 0.6f,
+    // 调参：Yaw 编码器回退速度内环（实车安全起步值）。误差单位 rad/s，输出单位 A。
+    c.loop.velocity.regulator.feedback = {.kp = 0.45f,
+                                          .ki = 0.45f,
                                           .kd = 0.0f,
                                           .derivative_tau_s = 0.0f,
                                           .integral_min = -0.8f,
@@ -94,20 +94,21 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
                                           .deadband = 0.0f,
                                           .dt_min_s = 0.0002f,
                                           .dt_max_s = 0.020f};
-    // 调参：速度参考升/降斜率（rad/s²），放宽斜坡避免削平初始加速力矩脉冲。
-    c.loop.velocity.reference_slew = {400.0f, 400.0f};
-    // 调参：速度反馈滤波时间常数（s），0直通；软死区单位rad/s。
-    c.loop.velocity.measurement_filter_tau_s = 0.0f;
+    // 调参：速度参考升/降斜率（rad/s²），实车先保守再逐步放宽。
+    c.loop.velocity.reference_slew = {60.0f, 60.0f};
+    // 调参：速度反馈滤波时间常数（s）；软死区单位 rad/s。
+    c.loop.velocity.measurement_filter_tau_s = 0.005f;
     c.loop.velocity.soft_deadband_rad_s = 0.0f;
     // 调参：内环速度/电流上限；与硬件能力协调，鼠标灵敏度独立设置。
-    c.loop.velocity.requested_velocity_abs_max_rad_s = 15.0f;
+    c.loop.velocity.requested_velocity_abs_max_rad_s = 12.0f;
     c.loop.velocity.effort_abs_max = 3.0f;
     // 视觉 Rate 桥接：只在本轴确实由视觉 Rate 路径驱动时生效，默认增益见文件顶部。
     c.loop.velocity_feedforward_gain = yaw_velocity_feedforward_gain;
-    // 外置头部 IMU 陀螺速度内环（1 kHz 闭环，主控视觉与手动/巡航抗小陀螺优先路径）。
+    // 外置头部 IMU 陀螺速度内环（实车安全起步参数：保留 4 ms 陀螺滤波与斜率约束，
+    // 上车确认无高频震颤后再逐步提高 kp / external_acceleration_effort_gain）。
     c.has_external_velocity = true;
-    c.external_velocity.regulator.feedback = {.kp = 3.2f,
-                                              .ki = 3.0f,
+    c.external_velocity.regulator.feedback = {.kp = 1.2f,
+                                              .ki = 1.5f,
                                               .kd = 0.0f,
                                               .derivative_tau_s = 0.0f,
                                               .integral_min = -0.6f,
@@ -118,19 +119,19 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
                                               .dt_min_s = 0.0002f,
                                               .dt_max_s = 0.020f};
     c.external_velocity.regulator.feedforward = {.k_bias = 0.0f,
-                                                 .k_static = 0.04f,
+                                                 .k_static = 0.0f,
                                                  .k_velocity = 0.0f,
                                                  .k_acceleration = 0.0f,
                                                  .k_gravity = 0.0f,
                                                  .velocity_epsilon = 0.08f,
                                                  .acceleration_epsilon = 0.0f,
                                                  .gravity_model = CONTROL_GRAVITY_NONE};
-    c.external_velocity.reference_slew = {2000.0f, 2000.0f};
-    c.external_velocity.measurement_filter_tau_s = 0.0f;
-    c.external_velocity.soft_deadband_rad_s = 0.0f;
-    c.external_velocity.requested_velocity_abs_max_rad_s = 12.0f;
+    c.external_velocity.reference_slew = {100.0f, 100.0f};
+    c.external_velocity.measurement_filter_tau_s = 0.004f;
+    c.external_velocity.soft_deadband_rad_s = 0.005f;
+    c.external_velocity.requested_velocity_abs_max_rad_s = 10.0f;
     c.external_velocity.effort_abs_max = small_yaw.effort_limit;
-    c.external_acceleration_effort_gain = 0.068f;
+    c.external_acceleration_effort_gain = 0.02f;
     return c;
 }
 inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
@@ -149,55 +150,55 @@ inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
                        .deadband = 0.003f,
                        .dt_min_s = 0.0002f,
                        .dt_max_s = 0.020f};
-    // 调参：Pitch 编码器回退速度内环（1 kHz 闭环，去除无滤波微分防止高频放大）。
-    c.loop.velocity.regulator.feedback = {.kp = 1.1f,
-                                          .ki = 1.2f,
+    // 调参：Pitch 编码器回退速度内环（还原 main 实车稳定基线，避免背隙高频起振）。
+    c.loop.velocity.regulator.feedback = {.kp = 0.6f,
+                                          .ki = 0.8f,
                                           .kd = 0.0f,
                                           .derivative_tau_s = 0.0f,
                                           .integral_min = -2.0f,
                                           .integral_max = 2.0f,
-                                          .output_min = -6.0f,
-                                          .output_max = 6.0f,
+                                          .output_min = -5.0f,
+                                          .output_max = 5.0f,
                                           .deadband = 0.0f,
                                           .dt_min_s = 0.0002f,
                                           .dt_max_s = 0.020f};
-    // 调参：Pitch 编码器回退升/降斜率（rad/s²），放宽拖尾限制。
-    c.loop.velocity.reference_slew = {200.0f, 200.0f};
-    // 调参：编码器反馈滤波时间常数（s），1 kHz 下大幅压缩相位滞后。
-    c.loop.velocity.measurement_filter_tau_s = 0.002f;
-    c.loop.velocity.soft_deadband_rad_s = 0.0f;
+    // 调参：Pitch 编码器回退升/降斜率（rad/s²）与滤波时间常数（s）。
+    c.loop.velocity.reference_slew = {20.0f, 20.0f};
+    c.loop.velocity.measurement_filter_tau_s = 0.015f;
+    c.loop.velocity.soft_deadband_rad_s = 0.02f;
     // 调参：机构速度/力矩上限，保留原值并按安全机械能力逐步确认。
     c.loop.velocity.requested_velocity_abs_max_rad_s = 6.0f;
     c.loop.velocity.effort_abs_max = 5.0f;
     c.loop.velocity_feedforward_gain = pitch_velocity_feedforward_gain;
-    // 外置头部 IMU 陀螺速度内环（1 kHz）+ 余弦重力/库仑摩擦前馈 + J4310 MIT 硬件阻尼 kd。
+    // 外置头部 IMU 陀螺速度内环（实车安全起调参数：8 ms 陀螺滤波 + 温和增益 + 先关重力/静摩擦/MIT kd，
+    // 解锁稳住后读取水平保持力矩再填入实测 k_gravity，随后逐项拉高 kp 与外环 pitch_angle_kp）。
     c.has_external_velocity = true;
-    c.external_velocity.regulator.feedback = {.kp = 3.0f,
-                                              .ki = 3.5f,
+    c.external_velocity.regulator.feedback = {.kp = 0.85f,
+                                              .ki = 1.0f,
                                               .kd = 0.0f,
                                               .derivative_tau_s = 0.0f,
-                                              .integral_min = -1.5f,
-                                              .integral_max = 1.5f,
+                                              .integral_min = -1.8f,
+                                              .integral_max = 1.8f,
                                               .output_min = -5.0f,
                                               .output_max = 5.0f,
                                               .deadband = 0.0f,
                                               .dt_min_s = 0.0002f,
                                               .dt_max_s = 0.020f};
     c.external_velocity.regulator.feedforward = {.k_bias = 0.0f,
-                                                 .k_static = 0.06f,
+                                                 .k_static = 0.0f,
                                                  .k_velocity = 0.0f,
                                                  .k_acceleration = 0.0f,
-                                                 .k_gravity = 0.92f,
+                                                 .k_gravity = 0.0f,
                                                  .velocity_epsilon = 0.08f,
                                                  .acceleration_epsilon = 0.0f,
                                                  .gravity_model = CONTROL_GRAVITY_COS};
-    c.external_velocity.reference_slew = {2000.0f, 2000.0f};
-    c.external_velocity.measurement_filter_tau_s = 0.0f;
-    c.external_velocity.soft_deadband_rad_s = 0.0f;
-    c.external_velocity.requested_velocity_abs_max_rad_s = 8.0f;
+    c.external_velocity.reference_slew = {40.0f, 40.0f};
+    c.external_velocity.measurement_filter_tau_s = 0.008f;
+    c.external_velocity.soft_deadband_rad_s = 0.01f;
+    c.external_velocity.requested_velocity_abs_max_rad_s = 6.0f;
     c.external_velocity.effort_abs_max = 5.0f;
-    c.external_acceleration_effort_gain = 0.025f;
-    c.mit_damping_kd = 0.15f;
+    c.external_acceleration_effort_gain = 0.0f;
+    c.mit_damping_kd = 0.0f;
     return c;
 }
 
