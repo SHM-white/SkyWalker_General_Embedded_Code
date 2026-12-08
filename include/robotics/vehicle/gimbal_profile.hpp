@@ -106,8 +106,8 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
     c.loop.velocity_feedforward_gain = yaw_velocity_feedforward_gain;
     // 外置头部 IMU 陀螺速度内环（1 kHz 闭环，主控视觉与手动/巡航抗小陀螺优先路径）。
     c.has_external_velocity = true;
-    c.external_velocity.regulator.feedback = {.kp = 2.0f,
-                                              .ki = 2.0f,
+    c.external_velocity.regulator.feedback = {.kp = 3.2f,
+                                              .ki = 3.0f,
                                               .kd = 0.0f,
                                               .derivative_tau_s = 0.0f,
                                               .integral_min = -0.6f,
@@ -130,7 +130,7 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
     c.external_velocity.soft_deadband_rad_s = 0.0f;
     c.external_velocity.requested_velocity_abs_max_rad_s = 12.0f;
     c.external_velocity.effort_abs_max = small_yaw.effort_limit;
-    c.external_acceleration_effort_gain = 0.03f;
+    c.external_acceleration_effort_gain = 0.068f;
     return c;
 }
 inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
