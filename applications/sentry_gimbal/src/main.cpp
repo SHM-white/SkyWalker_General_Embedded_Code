@@ -211,6 +211,8 @@ int main() {
     samples::control::RcControlAdapter controls({
         .enable_cruise_switches = true,
         .semantic_startup_unlock = true,
+        .default_auto_on_boot = true,
+        .default_boot_autonomous = AutonomousMode::Navigation,
     });
     communication::RemoteReceiver::Snapshot remote_frame{};
     CommandSnapshot frame{};

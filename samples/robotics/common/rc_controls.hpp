@@ -67,9 +67,16 @@ public:
         // 正式应用显式打开：上电快捷解锁改看“解锁后是否会产生动作”。
         // 其他样例维持“归中 + 右 Middle”的旧快捷条件。
         bool semantic_startup_unlock = false;
+        // 上电默认进入自动模式，只在左拨杆拨到 Down 时进入 Safe。
+        bool default_auto_on_boot = false;
+        // 无遥控器上电时使用的默认自主子模式（Navigation / Cruise / CruiseSpin）。
+        robotics::AutonomousMode default_boot_autonomous = robotics::AutonomousMode::Navigation;
     };
     RcControlAdapter() = default;
     explicit RcControlAdapter(Config config) : config_(config) {
+        if (config_.default_auto_on_boot) {
+            enterDefaultBootAuto();
+        }
     }
 
     // Read-only arming diagnostics; use the received frame's time, not wall time.
@@ -113,6 +120,10 @@ public:
             // 保留已经接受的拨杆、序号和原始戳：掉线保持必须依据最后有效输入，
             // 不能被失联快照中的 Unknown 或旧帧改写自主选择。
             state_.remote.online = false;
+            if (config_.default_auto_on_boot && !explicit_safe_ && !have_input_time_) {
+                enterDefaultBootAuto();
+                return state_;
+            }
             if (!holdNavigationOnLinkLoss(state_.remote.left_switch)) {
                 withdraw();
                 previous_left_ = previous_right_ = RcSwitch::Unknown;
@@ -128,6 +139,10 @@ public:
         if (!candidate_valid) {
             if (!have_input_time_ || !robotics::isFresh(state_.remote.stamp, now_ms, config_.input_timeout_ms)) {
                 state_.fresh = false;
+                if (config_.default_auto_on_boot && !explicit_safe_ && !have_input_time_) {
+                    enterDefaultBootAuto();
+                    return state_;
+                }
                 if (!holdNavigationOnLinkLoss(state_.remote.left_switch)) {
                     withdraw();
                     previous_left_ = previous_right_ = RcSwitch::Unknown;
@@ -167,6 +182,7 @@ public:
         }
 
         if (left == RcSwitch::Down) {
+            explicit_safe_ = true;
             if (previous_left_ != RcSwitch::Down || state_.run_allowed)
                 stopMotion();
             state_.mode = RcMode::Safe;
@@ -183,19 +199,30 @@ public:
                 startup_neutral_available_ = false;
         }
         else {
-            // The startup shortcut arms on the first non-Down frame. After that,
-            // the normal explicit Down->Middle edge remains the only re-arm path.
-            if (startup_neutral_available_) {
-                if (state_.start_event_id != std::numeric_limits<std::uint64_t>::max())
+            explicit_safe_ = false;
+            if (config_.default_auto_on_boot) {
+                if (!armed_ && state_.start_event_id != std::numeric_limits<std::uint64_t>::max()) {
                     ++state_.start_event_id;
-                armed_ = true;
+                    armed_ = true;
+                }
                 startup_neutral_available_ = false;
                 startup_consumed_ = true;
             }
-            if (left == RcSwitch::Middle && previous_left_ == RcSwitch::Down && neutral_ready_ && neutral &&
-                arm_switch_ready && !armed_ && state_.start_event_id != std::numeric_limits<std::uint64_t>::max()) {
-                ++state_.start_event_id;
-                armed_ = true;
+            else {
+                // The startup shortcut arms on the first non-Down frame. After that,
+                // the normal explicit Down->Middle edge remains the only re-arm path.
+                if (startup_neutral_available_) {
+                    if (state_.start_event_id != std::numeric_limits<std::uint64_t>::max())
+                        ++state_.start_event_id;
+                    armed_ = true;
+                    startup_neutral_available_ = false;
+                    startup_consumed_ = true;
+                }
+                if (left == RcSwitch::Middle && previous_left_ == RcSwitch::Down && neutral_ready_ && neutral &&
+                    arm_switch_ready && !armed_ && state_.start_event_id != std::numeric_limits<std::uint64_t>::max()) {
+                    ++state_.start_event_id;
+                    armed_ = true;
+                }
             }
             neutral_ready_ = false;
             // 视觉执行样例保留 Middle=手动、Up=Auto；其余样例只有左 Up 是手动档。
@@ -255,6 +282,21 @@ private:
         previous_left_ = previous_right_ = robotics::RcSwitch::Unknown;
         return true;
     }
+    void enterDefaultBootAuto() {
+        armed_ = true;
+        if (state_.start_event_id == 0)
+            state_.start_event_id = 1;
+        state_.armed = true;
+        state_.fresh = false;
+        state_.mode = RcMode::Navigation;
+        state_.navigation_active = true;
+        state_.navigation_hold = true;
+        state_.manual_active = false;
+        state_.run_allowed = false;
+        state_.autonomous = config_.default_boot_autonomous;
+        state_.spin_requested = state_.friction_requested = state_.continuous_requested = false;
+        state_.keyboard_mouse_selected = false;
+    }
     void stopMotion() {
         state_.armed = state_.navigation_active = state_.manual_active = false;
         state_.run_allowed = false;
@@ -283,6 +325,7 @@ private:
     bool have_input_time_ = false, armed_ = false;
     bool startup_neutral_available_ = false, startup_consumed_ = false;
     bool right_neutral_seen_ = false, mouse_release_seen_ = false;
+    bool explicit_safe_ = false;
 };
 
 } // namespace skywalker::samples::control
