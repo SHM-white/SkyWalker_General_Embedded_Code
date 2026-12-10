@@ -216,13 +216,10 @@ inline int run(bool with_gimbal, bool unloaded_feed) {
             next_telemetry = now + 20;
             const auto left = hardware.left.snapshot(), right = hardware.right.snapshot();
             const auto dial = hardware.dial.snapshot();
-            const auto dt = hardware.shooter.dialTelemetry();
             const auto vt = hardware.shooter.dialVelocityTelemetry();
-            const bool velocity_mode = shooter.dial_mode == DialControlMode::ContinuousVelocity ||
-                                       shooter.dial_mode == DialControlMode::BrakingVelocity;
-            const auto &active_motor = velocity_mode ? vt.motor : dt.motor;
-            const float effort = velocity_mode ? vt.effort_command : dt.effort_command;
-            const bool active_output_valid = velocity_mode ? vt.output_valid : dt.output_valid;
+            const auto &active_motor = vt.motor;
+            const float effort = vt.effort_command;
+            const bool active_output_valid = vt.output_valid;
             const auto valid = [](const auto &view, auto field, float value) {
                 return view.feedback_fresh && (view.feedback.valid & field) && std::isfinite(value);
             };

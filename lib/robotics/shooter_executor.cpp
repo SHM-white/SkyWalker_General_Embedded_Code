@@ -5,26 +5,30 @@
 
 namespace skywalker::robotics {
 namespace {
-control::PositionMotor::Config dialPositionConfig(control::PositionMotor::Config config, float speed_limit) {
-    const float limit = std::min(speed_limit, config.loop.velocity.requested_velocity_abs_max_rad_s);
-    config.loop.velocity.requested_velocity_abs_max_rad_s = limit;
-    config.loop.position.output_min = std::max(config.loop.position.output_min, -limit);
-    config.loop.position.output_max = std::min(config.loop.position.output_max, limit);
-    return config;
+// 单发开环脉宽：按速度环参考斜率覆盖一个分度。未达到限速时为三角形，
+// 达到限速后为“加速 + 匀速”梯形；整个过程不读位置。
+core::TimeUs dialPulseTimeUs(double step_rad, float speed_rad_s, float acceleration_rad_s2) {
+    if (!(step_rad > 0.0) || !(speed_rad_s > 0.0f) || !(acceleration_rad_s2 > 0.0f))
+        return 0;
+    const double speed = double(speed_rad_s), accel = double(acceleration_rad_s2);
+    const double reach = speed * speed / (2.0 * accel);
+    const double seconds = step_rad >= reach ? step_rad / speed + speed / (2.0 * accel)
+                                             : 2.0 * std::sqrt(step_rad / accel);
+    return core::TimeUs(seconds * 1e6);
 }
 }
 ShooterExecutor::ShooterExecutor(motor::Motor &left, motor::Motor &right, motor::Motor &dial,
                                  motor::Group &friction_group, motor::Group &dial_group,
                                  const control::VelocityMotor::Config &friction_control,
-                                 const control::PositionMotor::Config &dial_control, const Config &config)
+                                 const control::VelocityMotor::Config &dial_control, const Config &config)
     : left_(left), right_(right), dial_(dial), friction_group_(friction_group), dial_group_(dial_group),
       left_control_(left, friction_control), right_control_(right, friction_control),
-      dial_control_(dial, dialPositionConfig(dial_control, config.dial_speed_rad_s), this),
-      dial_velocity_control_(dial, {dial_control.loop.velocity, dial_control.effort_unit}, this), config_(config),
-      dial_velocity_limit_rad_s_(
-          std::min(config.dial_speed_rad_s, dial_control.loop.velocity.requested_velocity_abs_max_rad_s)),
-      dial_deceleration_rad_s2_(std::min(dial_control.loop.velocity.reference_slew.rising_rate_per_s,
-                                         dial_control.loop.velocity.reference_slew.falling_rate_per_s)) {
+      dial_velocity_control_(dial, dial_control, this), config_(config),
+      dial_velocity_limit_rad_s_(std::min(config.dial_speed_rad_s, dial_control.loop.requested_velocity_abs_max_rad_s)),
+      dial_acceleration_rad_s2_(dial_control.loop.reference_slew.rising_rate_per_s),
+      dial_deceleration_rad_s2_(std::min(dial_control.loop.reference_slew.rising_rate_per_s,
+                                         dial_control.loop.reference_slew.falling_rate_per_s)),
+      dial_single_us_(dialPulseTimeUs(config.dial_step_rad, dial_velocity_limit_rad_s_, dial_acceleration_rad_s2_)) {
 }
 
 int ShooterExecutor::begin() {
@@ -34,13 +38,15 @@ int ShooterExecutor::begin() {
     const bool valid = config_.max_cycle_us && config_.max_cycle_us <= 20000 && config_.command_timeout_ms &&
                        config_.event_timeout_ms && config_.single_spinup_timeout_ms && config_.source_timeout_us &&
                        config_.permission_timeout_ms && config_.heat_timeout_ms && config_.gimbal_timeout_ms &&
-                       config_.friction_dwell_ms && config_.dial_settle_ms && config_.jam_timeout_ms &&
-                       config_.dial_brake_timeout_ms && std::isfinite(config_.friction_speed_rad_s) &&
+                       config_.friction_dwell_ms && config_.jam_timeout_ms &&
+                       std::isfinite(config_.friction_speed_rad_s) &&
                        config_.friction_speed_rad_s > 0 && std::isfinite(config_.friction_tolerance_rad_s) &&
                        config_.friction_tolerance_rad_s > 0 && std::isfinite(config_.dial_step_rad) &&
                        config_.dial_step_rad > 0 && std::isfinite(dial_velocity_limit_rad_s_) &&
-                       dial_velocity_limit_rad_s_ > 0 && std::isfinite(dial_deceleration_rad_s2_) &&
-                       dial_deceleration_rad_s2_ > 0 && std::isfinite(config_.dial_tolerance_rad) &&
+                       dial_velocity_limit_rad_s_ > 0 && std::isfinite(dial_acceleration_rad_s2_) &&
+                       dial_acceleration_rad_s2_ > 0 && std::isfinite(dial_deceleration_rad_s2_) &&
+                       dial_deceleration_rad_s2_ > 0 && dial_single_us_ > 0 &&
+                       std::isfinite(config_.dial_tolerance_rad) &&
                        config_.dial_tolerance_rad > 0 && std::isfinite(config_.dial_settle_velocity_rad_s) &&
                        config_.dial_settle_velocity_rad_s > 0 && std::isfinite(config_.dial_phase_tolerance_rad) &&
                        config_.dial_phase_tolerance_rad >= 0 &&
@@ -48,13 +54,10 @@ int ShooterExecutor::begin() {
                        std::isfinite(config_.heat_per_round) && config_.heat_per_round > 0 &&
                        std::isfinite(config_.max_fire_rate_hz) && config_.max_fire_rate_hz > 0 &&
                        std::fabs(config_.friction_direction[0]) == 1 && std::fabs(config_.friction_direction[1]) == 1 &&
-                       std::fabs(config_.dial_direction) == 1 &&
-                       dial_control_.reference() == control::PositionReference::DriverContinuous;
+                       std::fabs(config_.dial_direction) == 1;
     int ret = valid ? left_control_.configure() : -EINVAL;
     if (!ret)
         ret = right_control_.configure();
-    if (!ret)
-        ret = dial_control_.configure();
     if (!ret)
         ret = dial_velocity_control_.configure();
     configuration_error_ = ret;
@@ -75,17 +78,12 @@ void ShooterExecutor::stopFriction(WaitReason reason, int error) {
 }
 
 void ShooterExecutor::setDialMode(DialControlMode mode) {
-    const auto positionMode = [](DialControlMode m) {
-        return m == DialControlMode::SinglePosition || m == DialControlMode::HoldPosition;
-    };
-    if (mode != status_.dial_mode &&
-        (mode == DialControlMode::Disabled || status_.dial_mode == DialControlMode::Disabled ||
-         positionMode(mode) != positionMode(status_.dial_mode))) {
-        // Shared producer identity does not allow concurrent writers. Switching
-        // invalidates the previous staged effort and both integral histories.
-        (void)dial_control_.reset();
+    if (mode == status_.dial_mode)
+        return;
+    // 单一速度环生产者：进入无电流状态或离开未使能状态时撤销上一次暂存电流。
+    if (mode == DialControlMode::Coasting || mode == DialControlMode::Disabled ||
+        status_.dial_mode == DialControlMode::Disabled)
         (void)dial_velocity_control_.reset();
-    }
     status_.dial_mode = mode;
 }
 
@@ -96,7 +94,7 @@ void ShooterExecutor::stopFeed(WaitReason reason, int error) {
     status_.dial_position_error_rad = 0;
     status_.dial_busy = false;
     status_.active_single_event_id = 0;
-    single_started_us_ = dial_settled_since_us_ = brake_started_us_ = progress_since_us_ = 0;
+    single_started_us_ = progress_since_us_ = 0;
     continuous_budget_end_rad_ = 0;
     const auto dial = dial_.snapshot();
     if (dial.feedback_fresh && dial.position_reference_valid && (dial.feedback.valid & motor::FeedbackPosition) &&
@@ -367,64 +365,21 @@ ShooterStatus ShooterExecutor::update(const ShooterExecutionInputs &in, core::Ti
     const float continuous_speed = std::min(dial_velocity_limit_rad_s_,
                                             std::min(in.command.fire_rate_hz, config_.max_fire_rate_hz) *
                                                 config_.dial_step_rad);
-    const auto settledFor = [&](bool settled) {
-        if (!settled)
-            dial_settled_since_us_ = 0;
-        else if (!dial_settled_since_us_)
-            dial_settled_since_us_ = now_us;
-        return settled && now_us >= dial_settled_since_us_ &&
-               now_us - dial_settled_since_us_ >= core::TimeUs(config_.dial_settle_ms) * 1000;
-    };
-    const auto startBraking = [&](WaitReason reason) {
-        setDialMode(DialControlMode::BrakingVelocity);
-        braking_reason_ = reason;
-        brake_started_us_ = now_us;
-        dial_settled_since_us_ = 0;
-        status_.dial_target_rad = dial.feedback.position_rad;
-    };
-
     if (status_.dial_mode == DialControlMode::Disabled) {
         status_.dial_target_rad = dial.feedback.position_rad;
-        setDialMode(DialControlMode::HoldPosition);
+        setDialMode(DialControlMode::Coasting);
     }
-    if (status_.dial_mode == DialControlMode::SinglePosition) {
-        const bool arrived = std::fabs(status_.dial_target_rad - static_cast<double>(dial.feedback.position_rad)) <=
-                                 static_cast<double>(config_.dial_tolerance_rad) &&
-                             std::fabs(dial.feedback.velocity_rad_s) <= config_.dial_settle_velocity_rad_s;
-        if (settledFor(arrived)) {
-            ++status_.completed_single_events;
-            status_.active_single_event_id = 0;
-            dial_settled_since_us_ = 0;
-            setDialMode(DialControlMode::HoldPosition);
-        }
-        else if (now_us >= single_started_us_ &&
-                 now_us - single_started_us_ >= core::TimeUs(config_.jam_timeout_ms) * 1000) {
-            status_.jammed = true;
-            consumeEvent(in.command);
-            stopFeed(WaitReason::Drive, -ETIMEDOUT);
-            status_.feed.state = RunState::Blocked;
-            return finish();
-        }
+    // 单发只按开环时间结束，不读位置判断到位；结束后撤电流，自然滑停。
+    if (status_.dial_mode == DialControlMode::SingleVelocity && now_us >= single_started_us_ &&
+        now_us - single_started_us_ >= dial_single_us_) {
+        ++status_.completed_single_events;
+        status_.active_single_event_id = 0;
+        setDialMode(DialControlMode::Coasting);
     }
-    if (status_.dial_mode == DialControlMode::ContinuousVelocity && !continuous)
-        startBraking(WaitReason::Command);
-    if (status_.dial_mode == DialControlMode::BrakingVelocity) {
-        if (settledFor(std::fabs(dial.feedback.velocity_rad_s) <= config_.dial_settle_velocity_rad_s)) {
-            // Hold this measured stopping position; no accumulated position
-            // trajectory is allowed to restart motion after continuous fire.
-            status_.dial_target_rad = dial.feedback.position_rad;
-            continuous_budget_end_rad_ = 0;
-            dial_settled_since_us_ = 0;
-            setDialMode(DialControlMode::HoldPosition);
-        }
-        else if (now_us >= brake_started_us_ &&
-                 now_us - brake_started_us_ >= core::TimeUs(config_.dial_brake_timeout_ms) * 1000) {
-            status_.jammed = true;
-            consumeEvent(in.command);
-            stopFeed(WaitReason::Drive, -ETIMEDOUT);
-            status_.feed.state = RunState::Blocked;
-            return finish();
-        }
+    WaitReason feed_reason = WaitReason::None;
+    if (status_.dial_mode == DialControlMode::ContinuousVelocity && !continuous) {
+        setDialMode(DialControlMode::Coasting);
+        feed_reason = WaitReason::Command;
     }
 
     if (newEvent(in.command)) {
@@ -433,26 +388,23 @@ ShooterStatus ShooterExecutor::update(const ShooterExecutionInputs &in, core::Ti
                                                   : config_.event_timeout_ms;
         const bool accept = in.command.mode == ShooterMode::FireSingle &&
                             isFresh(in.command.fire_event_stamp, now, event_window_ms) &&
-                            status_.dial_mode == DialControlMode::HoldPosition &&
+                            status_.dial_mode == DialControlMode::Coasting &&
                             std::fabs(dial.feedback.velocity_rad_s) <= config_.dial_settle_velocity_rad_s &&
                             heatAvailable();
         pending_spinup_event_id_ = 0;
         consumeEvent(in.command, accept);
         if (accept) {
             reserveRound();
-            status_.dial_target_rad = nextIndex(dial.feedback.position_rad);
             status_.active_single_event_id = in.command.fire_event_id;
             single_started_us_ = now_us;
-            dial_settled_since_us_ = 0;
-            setDialMode(DialControlMode::SinglePosition);
+            setDialMode(DialControlMode::SingleVelocity);
         }
     }
     else if (in.command.mode != ShooterMode::FireSingle) {
         pending_spinup_event_id_ = 0;
     }
 
-    WaitReason feed_reason = WaitReason::None;
-    if (continuous && status_.dial_mode == DialControlMode::HoldPosition) {
+    if (continuous && status_.dial_mode == DialControlMode::Coasting) {
         if (heatAvailable()) {
             reserveRound();
             continuous_budget_end_rad_ = static_cast<double>(config_.dial_direction) *
@@ -482,7 +434,8 @@ ShooterStatus ShooterExecutor::update(const ShooterExecutionInputs &in, core::Ti
             if (++reservations_this_cycle > 64)
                 return suspend(now_us, WaitReason::Configuration, -ERANGE);
             if (!heatAvailable()) {
-                startBraking(WaitReason::Power);
+                setDialMode(DialControlMode::Coasting);
+                feed_reason = WaitReason::Power;
                 break;
             }
             reserveRound();
@@ -505,33 +458,29 @@ ShooterStatus ShooterExecutor::update(const ShooterExecutionInputs &in, core::Ti
         }
     }
 
-    const bool velocity_mode = status_.dial_mode == DialControlMode::ContinuousVelocity ||
-                               status_.dial_mode == DialControlMode::BrakingVelocity;
+    const bool velocity_mode = status_.dial_mode == DialControlMode::SingleVelocity ||
+                               status_.dial_mode == DialControlMode::ContinuousVelocity;
+    status_.dial_target_rad = dial.feedback.position_rad; // 已无位置目标，仅供遥测
+    status_.dial_position_error_rad = 0;
     bool output_valid = false;
     if (velocity_mode) {
-        status_.dial_target_rad = dial.feedback.position_rad;
-        status_.dial_position_error_rad = 0;
-        status_.dial_requested_velocity_rad_s = status_.dial_mode == DialControlMode::ContinuousVelocity
-                                                    ? config_.dial_direction * continuous_speed
-                                                    : 0;
-        ret = dial_velocity_control_.update(status_.dial_requested_velocity_rad_s, dt);
+        const float target =
+            config_.dial_direction *
+            (status_.dial_mode == DialControlMode::ContinuousVelocity ? continuous_speed : dial_velocity_limit_rad_s_);
+        status_.dial_requested_velocity_rad_s = target;
+        ret = dial_velocity_control_.update(target, dt);
         output_valid = dial_velocity_control_.telemetry().output_valid;
-        if (status_.dial_mode == DialControlMode::BrakingVelocity)
-            feed_reason = braking_reason_;
     }
     else {
-        status_.dial_position_error_rad = status_.dial_target_rad - static_cast<double>(dial.feedback.position_rad);
-        ret = dial_control_.update(status_.dial_target_rad, dt);
-        const auto telemetry = dial_control_.telemetry();
-        output_valid = telemetry.output_valid;
-        status_.dial_requested_velocity_rad_s = output_valid ? telemetry.output.velocity.velocity_reference_rad_s : 0;
+        status_.dial_requested_velocity_rad_s = 0;
     }
     if (ret < 0)
         return suspend(now_us, WaitReason::Drive, ret);
-    status_.dial_busy = status_.dial_mode == DialControlMode::SinglePosition || velocity_mode;
-    status_.feed.requested = status_.dial_busy;
-    status_.feed.state = output_valid ? RunState::Active : RunState::Recovering;
-    status_.feed.reason = output_valid ? feed_reason : WaitReason::Drive;
+    status_.dial_busy = velocity_mode;
+    status_.feed.requested = velocity_mode;
+    status_.feed.state =
+        output_valid ? RunState::Active : velocity_mode ? RunState::Recovering : RunState::Disabled;
+    status_.feed.reason = output_valid ? feed_reason : velocity_mode ? WaitReason::Drive : WaitReason::None;
     status_.feed.error = ret;
     status_.feed.ready = output_valid;
     status_.feed.last_command_sequence = in.command.stamp.sequence;

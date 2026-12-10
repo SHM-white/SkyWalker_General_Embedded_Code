@@ -16,21 +16,24 @@ public:
     };
     // No runtime bias adaptation: slow real turns must not become learned bias.
     const Output &update(const core::Measurement<core::Vec3> &gyro, const core::Measurement<core::Vec3> &accel) {
-        if (blocked_)
-            return output_;
         if (!gyro.stamp.valid || !gyro.stamp.time_us || !core::finite(gyro.value))
             return reject(State::GyroInvalid);
         const auto time = gyro.stamp.time_us;
         if (previous_us_ && time < previous_us_)
-            return block(State::TimeReset);
+            return restart(State::TimeReset);
         if (previous_us_ && time == previous_us_)
             return output_; // Never integrate or refresh a cached sample twice.
         if (!std::isfinite(core::norm(gyro.value)) || std::fabs(gyro.value.z) > max_rate_rad_s)
-            return reject(State::RateInvalid);
+            return restart(State::RateInvalid);
         const auto interval = previous_us_ ? time - previous_us_ : 0;
         if (interval > max_gap_us) {
+            // Unobserved rotation cannot be reconstructed, so the integrated
+            // angle must be dropped. It must not latch for the rest of the run:
+            // a single missed sample interval would otherwise keep the paired
+            // big-Yaw channel disabled until a reboot, with no operator action
+            // able to recover it.
             if (calibrated_)
-                return block(State::SampleGap); // Unobserved rotation cannot be reconstructed.
+                return restart(State::SampleGap);
             clearCalibration();
         }
         previous_us_ = time;
@@ -60,14 +63,18 @@ public:
             }
             output_.bias_rad_s = static_cast<float>(mean_z_);
             calibrated_ = true;
-            output_.generation = 1;
+            // Every completed calibration publishes a new reference. The peer
+            // recaptures its heading target when this value changes, so a
+            // recovery re-anchor never drags the head towards a stale target.
+            ++generation_;
+            output_.generation = generation_;
             yaw_ = 0;
             previous_rate_ = gyro.value.z - output_.bias_rad_s;
         }
         else {
             const float rate = gyro.value.z - output_.bias_rad_s;
             if (!std::isfinite(rate) || std::fabs(rate) > max_rate_rad_s)
-                return block(State::RateInvalid);
+                return restart(State::RateInvalid);
             yaw_ = std::remainder(yaw_ + .5 * (double(previous_rate_) + double(rate)) * double(interval) * 1e-6,
                                   6.2831853071795864769);
             previous_rate_ = rate;
@@ -94,10 +101,16 @@ private:
             clearCalibration();
         return output_;
     }
-    const Output &block(State reason) {
-        blocked_ = true;
-        if (calibrated_)
-            output_.generation = 2;
+    // The integrated angle became unreconstructable (gap, timestamp step or an
+    // out-of-range rate). Drop the reference and restart the stationary
+    // calibration instead of latching until reboot: the paired big-Yaw channel
+    // stays available and re-anchors as soon as the carrier is still again.
+    const Output &restart(State reason) {
+        calibrated_ = false;
+        clearCalibration();
+        previous_us_ = 0;
+        first_us_ = 0;
+        output_.rate_rad_s = 0;
         return reject(reason);
     }
     Output output_{};
@@ -106,6 +119,7 @@ private:
     unsigned calibration_samples_ = 0;
     double mean_z_ = 0, variance_sum_ = 0, yaw_ = 0;
     float previous_rate_ = 0;
-    bool calibrated_ = false, blocked_ = false;
+    std::uint32_t generation_ = 0;
+    bool calibrated_ = false;
 };
 } // namespace skywalker::control

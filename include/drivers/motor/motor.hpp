@@ -228,6 +228,9 @@ private:
     std::uint64_t attempt_started_ms_ = 0;
     std::uint64_t attempt_tx_completed_ms_ = 0;
     std::uint64_t attempt_tx_completed_order_ = 0;
+    // Last confirmed enable. A status frame produced before this instant still
+    // describes the drive before our own enable request reached it.
+    std::uint64_t prepared_ms_ = 0;
     std::uint64_t next_retry_ms_ = 0;
     bool stop_pending_ = false;
     bool stop_tx_done_ = false;

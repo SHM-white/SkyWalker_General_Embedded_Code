@@ -396,6 +396,7 @@ void Motor::markPrepared(std::uint64_t generation) {
         ++snapshot_.enable_generation;
         snapshot_.state = MotorState::Active;
         snapshot_.output_permitted = true;
+        prepared_ms_ = nowMs();
         attempt_ = AttemptKind::None;
         attempt_tx_done_ = false;
         probe_sent_ = false;
@@ -786,7 +787,14 @@ int Motor::acceptDmFeedback(const dm::DecodedFeedback &decoded, std::uint64_t re
     if (decoded.raw.status == dm::DriveStatus::Disabled && stop_tx_done_ && stop_tx_completed_order_ != 0u &&
         callback_order > stop_tx_completed_order_ && !snapshot_.enabled_requested)
         snapshot_.stop.progress = StopProgress::DriveConfirmed;
-    unexpected_disabled = snapshot_.state == MotorState::Active && decoded.raw.status == dm::DriveStatus::Disabled;
+    // A status frame that was already on the wire before our own enable reached
+    // the drive still reports Disabled. Treating that as `UnexpectedDisabled`
+    // disables and re-enables the drive in a loop, which is exactly the state
+    // that is hard to leave after a fast reversal. Give the handshake a short
+    // settling window before a disabled report is considered a lost enable.
+    static constexpr std::uint64_t unexpected_disabled_grace_ms = 100;
+    unexpected_disabled = snapshot_.state == MotorState::Active && decoded.raw.status == dm::DriveStatus::Disabled &&
+                          (prepared_ms_ == 0u || received_ms > prepared_ms_ + unexpected_disabled_grace_ms);
     drive_fault = dm::isFaultStatus(decoded.raw.status);
     clear_generation = protocol_generation_;
     clear_confirmed = attempt_ == AttemptKind::ClearFault && attempt_tx_done_ && attempt_tx_completed_order_ != 0u &&

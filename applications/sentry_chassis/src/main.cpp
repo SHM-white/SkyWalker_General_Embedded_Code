@@ -187,6 +187,7 @@ int main() {
                         : big_input.request.mode == BigYawMode::Disabled ? BigYawGate::PeerDisabled
                                                                          : BigYawGate::None;
         bool heading_follow_active = false;
+        bool big_heading_hold = false;
         if (big_input.request.mode == BigYawMode::FollowCenter && !installed::big_yaw_heading_lock_enabled) {
             // The wire rate is a *world* rate for the head, while the native
             // velocity backend takes a physical joint rate. The follower owns
@@ -209,8 +210,14 @@ int main() {
                 follow_error = heading_follower.step(follow, joint_rate);
             }
             if (follow_error < 0) {
-                big_input.request.mode = BigYawMode::Disabled;
+                // 世界航向暂时不可重建（对端航向失效或本体陀螺失效）。这里不能
+                // 停发使能：大 Yaw 掉使能后变成自由轮，只能靠重启/人工恢复，正是
+                // “快速摆头后大 Yaw 失能”的表现。改为保持 FollowCenter 的使能请求，
+                // 把关节速率压到零（锁住关节、跟着车体走），航向恢复后跟随器会在
+                // 新样本上重新捕获目标，不需要断电。
                 big_gate = body_gyro_valid ? BigYawGate::PeerImu : BigYawGate::BodyGyro;
+                big_input.request.target_rate_rad_s = 0;
+                big_heading_hold = true;
             }
             else {
                 heading_follow_active = true;
@@ -269,6 +276,7 @@ int main() {
                             : !rx.online ? installed::DiagnosticReason::PeerStale
                             : status.reason == WaitReason::Feedback || big_status.reason == WaitReason::Feedback
                                 ? installed::DiagnosticReason::FeedbackStale
+                            : big_heading_hold ? installed::DiagnosticReason::FeedbackStale
                             : status.state == RunState::Active || big_status.state == RunState::Active
                                 ? installed::DiagnosticReason::Ready
                                 : installed::DiagnosticReason::CommandStale;
@@ -289,8 +297,9 @@ int main() {
                                 : big_status.reason == WaitReason::Drive ? installed::DiagnosticReason::TransportError
                                 : big_status.reason == WaitReason::Power ? installed::DiagnosticReason::Permission
                                 : big_status.reason == WaitReason::Cycle ? installed::DiagnosticReason::CycleInvalid
-                                : feedback.armed                         ? installed::DiagnosticReason::Ready
-                                                                         : installed::DiagnosticReason::Disarmed;
+                                : big_heading_hold ? installed::DiagnosticReason::FeedbackStale
+                                : feedback.armed   ? installed::DiagnosticReason::Ready
+                                                   : installed::DiagnosticReason::Disarmed;
         const float unavailable = std::numeric_limits<float>::quiet_NaN();
         const auto &hd = heading_follower.diagnostics();
         const std::array<float, 30>

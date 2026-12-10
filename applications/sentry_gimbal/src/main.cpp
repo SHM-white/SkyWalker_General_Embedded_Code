@@ -236,6 +236,11 @@ int main() {
     core::OrientationReference last_head_reference{};
     bool head_reference_known = false, head_was_ready = false, gimbal_was_active = false;
     ControlSource last_head_source = ControlSource::None;
+    // 本机小 Yaw / 关节遥测的短抖动不应关掉对端大 Yaw 通道：通道关一次就会让
+    // J4310 走一遍 disable→enable 握手，快速摆头时这种抖动很密，来回握手既掉
+    // 力矩又可能卡在握手窗口里。保留最近一次本机可用的时刻，短暂失效时改为
+    // 零速保持。
+    std::uint64_t last_big_local_ready_ms = 0;
 #if defined(CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS)
     float response_big_yaw_rate = std::numeric_limits<float>::quiet_NaN();
     float response_max_dt_us = 0;
@@ -682,9 +687,23 @@ int main() {
         const bool center_joint_valid = center_yaw.feedback_fresh && center_yaw.position_reference_valid &&
                                         bool(center_yaw.feedback.valid & motor::FeedbackPosition);
         const bool yaw_running = gimbal.yawTelemetry().output_valid;
-        const bool big_channel_ready = setup_ready && operator_authorized && gimbal_allowed && decision_matches &&
-                                       peer_state.online && installed::imu_mounting_confirmed && heading_fresh &&
-                                       center_joint_valid && yaw_running;
+        // 授权与航向/本机遥测新鲜度分开：授权决定大 Yaw 通道开不开，其余条件只
+        // 决定能不能下发非零世界速率。航向短暂失效（采样缺口/重新标定）或小 Yaw
+        // 一两帧遥测抖动时，继续以零速 FollowCenter 让对端保持使能，避免 J4310
+        // 反复掉使能——掉使能后只能靠重启/人工恢复，这正是“快速摆头后失能”的表现。
+        const bool big_channel_authorized_base = setup_ready && operator_authorized && gimbal_allowed &&
+                                                 decision_matches && peer_state.online &&
+                                                 installed::imu_mounting_confirmed;
+        const bool big_channel_local_ready = center_joint_valid && yaw_running;
+        constexpr std::uint64_t big_channel_local_hold_ms = 100;
+        if (big_channel_local_ready)
+            last_big_local_ready_ms = now_ms;
+        const bool big_channel_local_held =
+            big_channel_local_ready ||
+            (last_big_local_ready_ms != 0 && now_ms >= last_big_local_ready_ms &&
+             now_ms - last_big_local_ready_ms <= big_channel_local_hold_ms);
+        const bool big_channel_authorized = big_channel_authorized_base && big_channel_local_held;
+        const bool big_channel_ready = big_channel_authorized && heading_fresh;
 #if DT_HAS_ALIAS(vision_uart) && IS_ENABLED(CONFIG_SKYWALKER_VISION_RECEIVER)
         communication::vision::Feedback vision_feedback{};
         // 全部授权自主子模式（含掉线保持）维持 AutoAim，扫描期间视觉仍能发现目标。
@@ -743,7 +762,8 @@ int main() {
             request.permission = {authority_valid, authority_valid && big_channel_ready, input.command.stamp};
             // Reference v4 world intent: the peer applies motor sign/gyro control.
             // A zero-rate request lets the peer enable before allocation produces motion.
-            request.mode = big_channel_ready ? BigYawMode::FollowCenter : BigYawMode::Disabled;
+            // 航向不可用时下发零速 FollowCenter：通道保持使能，但绝不逼近零以外的意图。
+            request.mode = big_channel_authorized ? BigYawMode::FollowCenter : BigYawMode::Disabled;
             request.target_rate_rad_s = big_channel_ready ? allocation.big.rate_rad_s : 0;
             if (peer_state.online && peer_state.peer.sender_boot_id) {
                 GimbalImuYaw sample{};
@@ -859,7 +879,8 @@ int main() {
                                              (pitch_reference_accepted ? 1u << 12 : 0u) |
                                              (vision_active ? 1u << 13 : 0u) | (head_usable ? 1u << 14 : 0u) |
                                              (joint_valid ? 1u << 15 : 0u) | (pitch_valid ? 1u << 16 : 0u) |
-                                             (big_channel_ready ? 1u << 17 : 0u);
+                                             (big_channel_authorized ? 1u << 17 : 0u) |
+                                             (big_channel_ready ? 1u << 18 : 0u);
         const auto axisEvents = [](const control::PositionMotor::Telemetry &execution,
                                    const GimbalAxis::TargetStatus &target, bool executed, bool observed,
                                    float effort_limit, unsigned axis) {
