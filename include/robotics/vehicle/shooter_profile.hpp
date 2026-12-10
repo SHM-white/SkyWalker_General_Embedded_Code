@@ -58,8 +58,8 @@ inline control::VelocityMotor::Config dialMotorConfig() {
     // 调参：拨盘电流软上限，A；与摩擦轮独立，不能放大以掩盖机构卡滞。
     const float current_limit = std::min(3.0f, dial.effort_limit);
     // 调参：速度环误差 rad/s、输出 A；kp/ki 与积分限幅控制跟随、静摩擦补偿及饱和。
-    c.loop.regulator.feedback = {.kp = 2.0f,
-                                 .ki = 1.0f,
+    c.loop.regulator.feedback = {.kp = 4.0f,
+                                 .ki = 2.0f,
                                  .kd = 0.0f,
                                  .derivative_tau_s = 0.0f,
                                  .integral_min = -current_limit,

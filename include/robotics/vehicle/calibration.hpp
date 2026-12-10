@@ -103,6 +103,7 @@ inline constexpr std::array<MotorCalibration, 4> legacy_wheel{{
     {4, 0, wheel_gear_ratio, 1, 20.0f, 40, 0},  // FR
     {2, 0, wheel_gear_ratio, 1, 20.0f, 40, 0},  // RL
     {3, 0, wheel_gear_ratio, -1, 20.0f, 40, 0}, // RR
+
 }};
 // Source: JJL0612/sentry_onlychassis 7c7e870 (2026-10-28), NOT a new measurement.
 // Same FL/FR/RL/RR coordinates; hardware adapter owns both feedback/output signs.
