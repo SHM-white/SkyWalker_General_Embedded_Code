@@ -82,6 +82,10 @@ int ManualCommandMapper::map(const RemoteState &r, OperatorIntent &out) const {
     const auto stronger = [](float analog, float mouse) {
         return std::fabs(mouse) > std::fabs(analog) ? mouse : analog;
     };
+    // 键鼠方向过渡要知道该轴的值来自 W/S/A/D 还是摇杆：摇杆离开死区时该轴听摇杆，
+    // 过渡状态直接对齐，不做插值。
+    n.chassis_vx_from_keyboard = keyboard_mouse && analog_vx == 0.0f;
+    n.chassis_vy_from_keyboard = keyboard_mouse && analog_vy == 0.0f;
     n.chassis_vx_norm = keyboard_mouse ? pick(analog_vx, float(key(0)) - float(key(1))) : analog_vx;
     n.chassis_vy_norm = keyboard_mouse ? pick(analog_vy, float(key(2)) - float(key(3))) : analog_vy;
     n.gimbal_yaw_rate_norm = keyboard_mouse ? stronger(analog_yaw, mouse_yaw_norm) : analog_yaw;
@@ -108,6 +112,37 @@ int ManualCommandMapper::map(const RemoteState &r, OperatorIntent &out) const {
 CommandArbiter::CommandArbiter(const Config &config)
     : config_(config), config_error_(validateConfig()), mouse_gesture_(gestureConfig(config)) {
 }
+void CommandArbiter::shapeKeyboardMotion(OperatorIntent &i, core::TimeUs now) {
+    // 只有键鼠来源手动档是开关量方向；摇杆、视觉、导航都是连续输入，不经过这里。
+    const bool keyboard = i.source == ControlSource::KeyboardMouse && i.mode != OperatorMode::Safe;
+    const float transition = config_.keyboard_direction_transition_s;
+    if (!keyboard || !(transition > 0)) {
+        keyboard_vx_norm_ = i.chassis_vx_norm;
+        keyboard_vy_norm_ = i.chassis_vy_norm;
+        keyboard_transition_us_ = now;
+        keyboard_transition_seeded_ = true;
+        return;
+    }
+    const float dt = keyboard_transition_seeded_ && now > keyboard_transition_us_
+                         ? static_cast<float>(now - keyboard_transition_us_) * 1e-6f
+                         : 0.0f;
+    keyboard_transition_us_ = now;
+    const float step = dt / transition;
+    const auto advance = [&](float &state, float target, bool from_keyboard) {
+        // 摇杆离开死区时该轴听摇杆：状态直接对齐，避免回中瞬间从旧键盘值跳变。
+        if (!keyboard_transition_seeded_ || !from_keyboard)
+            state = target;
+        else if (state < target)
+            state = std::min(target, state + step);
+        else if (state > target)
+            state = std::max(target, state - step);
+    };
+    advance(keyboard_vx_norm_, i.chassis_vx_norm, i.chassis_vx_from_keyboard);
+    advance(keyboard_vy_norm_, i.chassis_vy_norm, i.chassis_vy_from_keyboard);
+    keyboard_transition_seeded_ = true;
+    i.chassis_vx_norm = keyboard_vx_norm_;
+    i.chassis_vy_norm = keyboard_vy_norm_;
+}
 void CommandArbiter::reset() {
     sequence_ = 0;
     previous_mode_ = OperatorMode::Safe;
@@ -118,6 +153,9 @@ void CommandArbiter::reset() {
     navigation_entry_us_ = navigation_baseline_sequence_ = 0;
     operator_session_ = 0;
     resetCruisePitch();
+    keyboard_vx_norm_ = keyboard_vy_norm_ = 0;
+    keyboard_transition_us_ = 0;
+    keyboard_transition_seeded_ = false;
     withdrawMouseShooter();
     clearVisionShooter();
 }
@@ -213,6 +251,9 @@ int CommandArbiter::validateConfig() const {
     for (float v : nonnegative)
         if (!std::isfinite(v) || v < 0)
             return -EINVAL;
+    if (!std::isfinite(config_.keyboard_direction_transition_s) ||
+        config_.keyboard_direction_transition_s < 0)
+        return -EINVAL;
     if (config_.enable_shooter &&
         (!std::isfinite(config_.requested_fire_rate_hz) || config_.requested_fire_rate_hz <= 0))
         return -EINVAL;
@@ -470,8 +511,10 @@ CommandDecision CommandArbiter::update(const CommandInputs &in) {
         clearVisionShooter();
     }
     previous_mode_ = i.mode;
-    if (!navigation_mode)
+    if (!navigation_mode) {
+        shapeKeyboardMotion(i, now);
         fillManualMotion(i, config_, n.requested);
+    }
     n.manual_override = manual_override_;
     n.override_quiet = have_override_quiet_time_;
     bool visual_control = false;

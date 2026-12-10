@@ -33,7 +33,8 @@ inline constexpr SwerveChassis::Config swerveConfig() {
         m.steer.velocity.regulator.feedback = {steer_velocity_kp, 0,           0, 0,     0,   0,
                                                -steer_limit,      steer_limit, 0, .001f, .02f};
         m.steer.velocity.reference_slew = {chassis_steer_slew_rad_s2, chassis_steer_slew_rad_s2};
-        m.steer.position = {steer_position_kp, 0, 0, 0, 0, 0, -steer_speed, steer_speed, 0, .001f, .02f};
+        m.steer
+            .position = {steer_position_kp, 0, steer_position_kd, 0, 0, 0, -steer_speed, steer_speed, 0, .001f, .02f};
         m.steer_target_rate_rad_s = steer_speed;
         m.idle_behavior = SwerveModule::IdleBehavior::Hold;
     }

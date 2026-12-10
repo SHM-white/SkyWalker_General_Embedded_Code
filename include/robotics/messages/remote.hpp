@@ -85,6 +85,8 @@ struct OperatorIntent {
     float chassis_vx_norm = 0;
     // 底盘左右速度的归一化请求，范围为 [-1, 1]。
     float chassis_vy_norm = 0;
+    // 该轴本次由 W/S/A/D 开关量生成（摇杆回中）；摇杆离开死区时为 false。
+    bool chassis_vx_from_keyboard = false, chassis_vy_from_keyboard = false;
     // 底盘偏航角速度的归一化请求，范围为 [-1, 1]。
     float chassis_wz_norm = 0;
     // 云台偏航角速度的归一化请求，范围为 [-1, 1]。

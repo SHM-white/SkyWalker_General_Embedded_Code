@@ -67,8 +67,8 @@ inline constexpr MotorCalibration small_yaw{7, 0, 1, 1, 3.0f, 10, 5670};
 inline constexpr MotorCalibration pitch{1, 0x00, 1, -1, 10.0f, 10, 0};
 inline constexpr MotorCalibration big_yaw{2, 0x12, 1, 1, 10.0f, 10, 0};
 inline constexpr std::array<MotorCalibration, 2> friction{{
-    {1, 0, 1, -1, 3, 2000, 0},
-    {2, 0, 1, 1, 3, 2000, 0},
+    {1, 0, 1, -1, 1.5f, 2000, 0},
+    {2, 0, 1, 1, 1.5f, 2000, 0},
 }};
 inline constexpr MotorCalibration dial{4, 0, 36, 1, 10.0, 20, 0};
 // Viewed from above with the robot's front at the top, motor IDs run
@@ -92,10 +92,10 @@ static_assert(steer_zero_ticks_by_id[0] < 8192 && steer_zero_ticks_by_id[1] < 81
 // rotation opposes body-positive (CCW viewed from above). The hardware adapter
 // applies this sign to angle/velocity feedback AND current output.
 inline constexpr std::array<MotorCalibration, 4> legacy_steer{{
-    {1, 0, 1, -1, 2.0f, 4, steer_zero_ticks_by_id[0]}, // FL
-    {4, 0, 1, -1, 2.0f, 4, steer_zero_ticks_by_id[3]}, // FR
-    {2, 0, 1, -1, 2.0f, 4, steer_zero_ticks_by_id[1]}, // RL
-    {3, 0, 1, -1, 2.0f, 4, steer_zero_ticks_by_id[2]}, // RR
+    {1, 0, 1, -1, 3.0f, 20, steer_zero_ticks_by_id[0]}, // FL
+    {4, 0, 1, -1, 3.0f, 20, steer_zero_ticks_by_id[3]}, // FR
+    {2, 0, 1, -1, 3.0f, 20, steer_zero_ticks_by_id[1]}, // RL
+    {3, 0, 1, -1, 3.0f, 20, steer_zero_ticks_by_id[2]}, // RR
 }};
 // Preserve the original direction of each motor ID; reconfirm after remounting.
 inline constexpr std::array<MotorCalibration, 4> legacy_wheel{{
@@ -156,7 +156,7 @@ static_assert(validDirection(reference_big_yaw.direction) && positive(reference_
 // Calibrated encoder forward zero in the reference firmware, 2026-10-28.
 // Confirm that the installed J4310 and CAN identity match before motor operation.
 inline constexpr float reference_big_yaw_forward_zero_rad = 0.048638f;
-inline constexpr float steer_position_kp = 40, steer_velocity_kp = 0.20f;
+inline constexpr float steer_position_kp = 60, steer_velocity_kp = 0.13f, steer_position_kd = 1.0f;
 // A/(motor-shaft rad/s); swerve_profile converts once to wheel-shaft units.
 inline constexpr float drive_rotor_velocity_kp = 0.08f;
 inline constexpr core::TimeUs chassis_period_us = 2000, bench_command_lease_us = 1000000;
@@ -199,7 +199,7 @@ static_assert(positive(spin_rate_max_rad_s) && spin_modulation_hz > 0 && spin_mi
 // 调参：舵轮启停迟滞，单位 m/s；与轮轴角度/线速度无关。
 inline constexpr float chassis_zero_speed_epsilon_m_s = 0.01f, chassis_resume_speed_m_s = 0.02f;
 // 调参：底盘运动适配器的车体 wz 上限、舵向目标速率和驱动/舵向参考斜率。
-inline constexpr float chassis_max_wz_rad_s = 10.0f, chassis_steer_speed_rad_s = 10.0f;
+inline constexpr float chassis_max_wz_rad_s = 10.0f, chassis_steer_speed_rad_s = 8.0f;
 inline constexpr float chassis_drive_slew_rad_s2 = 30.0f, chassis_steer_slew_rad_s2 = 100.0f;
 // 调参：大 Yaw 世界航向闭环（航向 P + 角速度 PI），单位 rad/s；仅作实车整定起点，新硬件上未验证。
 // heading_kp 作用于航向误差，修正量上限 heading_rate_max_rad_s；

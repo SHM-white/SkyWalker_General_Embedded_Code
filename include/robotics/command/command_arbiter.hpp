@@ -43,6 +43,10 @@ public:
         float cruise_pitch_span_rad = 0;
         // 扫描允许的 Pitch 软限位（编码器坐标），与“入口角±幅度”取交集。
         float cruise_pitch_min_rad = -3.14159265f, cruise_pitch_max_rad = 3.14159265f;
+        // 调参：键鼠方向过渡时间，单位 s；0 关闭（恢复硬切）。
+        // WASD 是开关量，按住 W 再切 A/D 会让底盘目标向量瞬间旋转 45°；
+        // 按该时间把归一化 vx/vy 线性推进到新组合，插入中间方向指令。
+        float keyboard_direction_transition_s = 0.2f;
     };
     explicit CommandArbiter(const Config &config);
     // One owner thread; inputs include the arbitration time. Results are owned values.
@@ -82,6 +86,11 @@ private:
     core::TimeUs cruise_pitch_last_us_ = 0;
     std::int8_t cruise_pitch_direction_ = 1;
     bool cruise_pitch_seeded_ = false;
+    // 键鼠方向过渡：上一次真正输出的归一化底盘速度与推进时刻。
+    float keyboard_vx_norm_ = 0, keyboard_vy_norm_ = 0;
+    core::TimeUs keyboard_transition_us_ = 0;
+    bool keyboard_transition_seeded_ = false;
+    void shapeKeyboardMotion(OperatorIntent &, core::TimeUs now);
     void updateAutoOverride(OperatorIntent &, const CommandInputs &, core::TimeUs);
     void clearEntryBaselines();
     void resetCruisePitch();

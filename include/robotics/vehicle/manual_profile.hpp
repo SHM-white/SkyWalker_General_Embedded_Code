@@ -36,12 +36,18 @@ inline constexpr float big_yaw_wire_direction = -1.0f;
 // 所以它只改变未饱和区的灵敏度，不改变最大角速度。
 // 原值 0.002（x=500 原始单位即到满幅）；现在放大 3 倍，鼠标手感更跟手。
 inline constexpr float manual_mouse_yaw_scale = 0.08f, manual_mouse_pitch_scale = 0.04f;
+// 调参：键鼠方向过渡时间，单位 s。WASD 是开关量，按住 W 再切 A/D 时底盘目标方向
+// 会瞬间旋转 45°，舵向目标跳变会拉满舵向电流；按该时间把归一化 vx/vy 线性推进到
+// 新组合，插入中间方向指令。0 = 关闭（恢复硬切），调大更柔和（0.1~0.4 起步）。
+inline constexpr float manual_keyboard_direction_transition_s = 0.2f;
+static_assert(manual_keyboard_direction_transition_s >= 0, "keyboard direction transition must be non-negative");
 inline constexpr CommandManager::Config manualCommandConfig() {
     auto c = gimbalCommandConfig();
     c.require_external_run_gate = true;
     c.max_chassis_vx_m_s = manual_max_vx_m_s;
     c.max_chassis_vy_m_s = manual_max_vy_m_s;
     c.max_chassis_wz_rad_s = manual_max_wz_rad_s;
+    c.keyboard_direction_transition_s = manual_keyboard_direction_transition_s;
     c.mapper.mouse_yaw_scale = manual_mouse_yaw_scale;
     c.mapper.mouse_pitch_scale = manual_mouse_pitch_scale;
     return c;
