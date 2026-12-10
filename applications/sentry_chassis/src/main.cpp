@@ -64,6 +64,8 @@ int main() {
     static motor::Motor d0(installed::wheelHardware(0)), d1(installed::wheelHardware(1)),
         d2(installed::wheelHardware(2)), d3(installed::wheelHardware(3));
     static motor::Motor big_drive(installed::bigYawHardware());
+    const auto big_yaw_timing = big_drive.info().timing;
+    const auto disabled_encoder_timeout_ms = big_yaw_timing.retry_interval_ms + big_yaw_timing.feedback_timeout_ms;
     static motor::Group wheels(s0, s1, s2, s3, d0, d1, d2, d3);
     static motor::CanBus steer_bus(DEVICE_DT_GET(DT_NODELABEL(can1))), drive_bus(DEVICE_DT_GET(DT_NODELABEL(can2))),
         big_bus(DEVICE_DT_GET(DT_NODELABEL(can3)));
@@ -154,9 +156,14 @@ int main() {
         // Use the continuous native protocol coordinate, not the raw +-PMAX
         // value: a J4310 wraps every 25 rad, which is not a multiple of 2*pi.
         // It keeps the calibrated forward zero and survives an RX gap.
-        const bool encoder_valid = yaw_feedback.feedback_fresh && yaw_feedback.native_unwrapped_position_valid &&
-                                   std::isfinite(yaw_feedback.native_unwrapped_position_rad) &&
-                                   isFresh({yaw_feedback.feedback.timestamp_ms, 1, true}, now_ms, 100);
+        // Disabled replies arrive on stop retries. Keep the direction reference
+        // across that interval using the original sample timestamp.
+        const bool encoder_reports_disabled =
+            yaw_feedback.native_drive_status == static_cast<std::uint32_t>(motor::dm::DriveStatus::Disabled);
+        const auto encoder_timeout_ms = encoder_reports_disabled ? disabled_encoder_timeout_ms
+                                                                 : big_yaw_timing.feedback_timeout_ms;
+        const bool encoder_valid = isFresh({yaw_feedback.feedback.timestamp_ms, 1,
+                                           yaw_feedback.native_unwrapped_position_valid}, now_ms, encoder_timeout_ms);
         input.command = referenceV4ChassisToBody(input.command, encoder_valid,
                                                  yaw_feedback.native_unwrapped_position_rad,
                                                  installed::reference_big_yaw_forward_zero_rad,

@@ -220,7 +220,6 @@ int main() {
     std::uint32_t request_sequence = 0;
     std::int64_t deadline = k_uptime_ticks();
     const auto period = k_us_to_ticks_ceil64(installed::gimbal_period_us);
-    bool peer_feedback_was_valid = false;
     std::uint64_t last_peer_boot = 0;
     bool was_peer_online = false;
     core::TimeUs previous_cycle_us = 0;
@@ -437,9 +436,6 @@ int main() {
                                          std::isfinite(feedback.actual_rate_rad_s) &&
                                          std::fabs(feedback.actual_rate_rad_s) <=
                                              installed::big_yaw.velocity_limit_rad_s;
-        if (peer_feedback_valid != peer_feedback_was_valid)
-            dual_yaw.reset();
-        peer_feedback_was_valid = peer_feedback_valid;
         // --- 巡航扫描入口：只在新进入扫描时显式重播种两轴目标 -------------
         // 扫描期间 Yaw 是速率意图、Pitch 是速率往返（方向与折返由仲裁器维护），
         // 因此不能每帧重播种；退出扫描或反馈未就绪时保留 pending，
@@ -540,9 +536,8 @@ int main() {
         alloc_input.enabled = gimbal_allowed && yaw_motion_commanded;
         alloc_input.permission_valid = gimbal_allowed && installed::connections_confirmed &&
                                        installed::imu_mounting_confirmed;
-        // 大 Yaw 通道是否可用的判定与发送门控分离：真正的 mode/rate 仍在下面
-        // big_channel_ready 之后决定，这里只决定本周期是否推进大 Yaw 意图。
-        alloc_input.big_yaw_available = yaw_motion_commanded && peer_state.online && peer_feedback_valid &&
+        // 失能的驱动也会上报速度。对端确认执行后才推进大 Yaw 计划，小 Yaw 规划持续运行。
+        alloc_input.big_yaw_available = yaw_motion_commanded && peer_feedback_valid && feedback.armed &&
                                         heading_fresh && joint_valid;
         alloc_input.vision_active = vision_active;
         alloc_input.vision_angle_rad = vision_angle_rad;
@@ -584,7 +579,7 @@ int main() {
             }
             const float desired_yaw_world_rate = input.command.mode == GimbalMode::Rate
                                                      ? (allocation.enabled
-                                                            ? allocation.head.rate_rad_s
+                                                            ? allocation.head_reference_rate_rad_s
                                                             : std::clamp(raw_head_rate_rad_s,
                                                                          -vision_imu_config.yaw_max_rate_rad_s,
                                                                          vision_imu_config.yaw_max_rate_rad_s))
@@ -747,12 +742,9 @@ int main() {
             const bool authority_valid = local_authority || visual_authority || manual_authority;
             request.permission = {authority_valid, authority_valid && big_channel_ready, input.command.stamp};
             // Reference v4 world intent: the peer applies motor sign/gyro control.
-            // Zero enable obtains initial real feedback before any nonzero follow.
-            // Restore the original single readiness gate for mode and rate.
+            // A zero-rate request lets the peer enable before allocation produces motion.
             request.mode = big_channel_ready ? BigYawMode::FollowCenter : BigYawMode::Disabled;
-            request.target_rate_rad_s = big_channel_ready && peer_feedback_valid && allocation.enabled
-                                            ? allocation.big.rate_rad_s
-                                            : 0;
+            request.target_rate_rad_s = big_channel_ready ? allocation.big.rate_rad_s : 0;
             if (peer_state.online && peer_state.peer.sender_boot_id) {
                 GimbalImuYaw sample{};
                 sample.valid = heading_fresh;

@@ -85,8 +85,7 @@ struct DualYawAllocatorConfig {
     // back to 80 % of the budget before outward motion is allowed again, so
     // measurement noise at a soft end cannot flip the direction every cycle.
     float brake_release_scale = 1.0f;
-    // Minimum spacing between two `joint_reseed_requested` requests, us. 0 keeps
-    // the legacy request on every over-envelope cycle.
+    // Minimum spacing between reseeds on entry into braking, us.
     core::TimeUs reseed_interval_us = 0;
     // Optional vision-only centering deadband, rad. Negative inherits `center_deadband_rad`.
     float vision_center_deadband_rad = -1.0f;
@@ -107,7 +106,7 @@ struct DualYawAllocatorInputs {
     float carrier_rate_rad_s = 0;
     core::Stamp joint_stamp{}, source_stamp{}, carrier_stamp{};
     bool carrier_valid = false;
-    // Big-Yaw execution channel authorized and its feedback fresh.
+    // Big-Yaw execution channel armed and its feedback fresh.
     bool big_yaw_available = false;
     bool enabled = false, permission_valid = false;
     // Arbitrated vision trajectory, already aligned to the head world frame.

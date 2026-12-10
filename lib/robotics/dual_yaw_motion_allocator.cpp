@@ -178,7 +178,8 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
     const float carrier = carrier_valid ? in.carrier_rate_rad_s : 0;
 
     // --- Carrier tracking supervision ---------------------------------------
-    tracking_limited_ = carrier_valid && std::fabs(carrier - big_.rate_rad_s) > c.tracking_error_rad_s;
+    tracking_limited_ = in.big_yaw_available && carrier_valid &&
+                        std::fabs(carrier - big_.rate_rad_s) > c.tracking_error_rad_s;
     const float budget_slew = c.tracking_budget_slew_per_s * dt;
     budget_scale_ = std::clamp(budget_scale_ + (tracking_limited_ ? -budget_slew : budget_slew),
                                c.tracking_budget_scale_min, 1.0f);
@@ -238,11 +239,13 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
     // Relative joint rate in encoder coordinates: w_enc = direction*(w_head-carrier).
     float relative = std::clamp(c.joint_direction * (head_target - carrier), -budget_neg, budget_pos);
     bool travel_limited = relative != c.joint_direction * (head_target - carrier);
-    // Hysteresis: enter at the budget itself, leave only after the measured
-    // outward rate falls back below a fraction of it. Without it, measurement
-    // noise near a soft end flips the allowed direction every cycle.
-    over_pos_ = measured > (over_pos_ ? budget_pos * c.brake_release_scale : budget_pos);
-    over_neg_ = measured < -(over_neg_ ? budget_neg * c.brake_release_scale : budget_neg);
+    // Keep the brake latched at zero outward budget until inward travel opens
+    // up margin. Rate noise around zero cannot start a new braking episode there.
+    const bool was_over_pos = over_pos_, was_over_neg = over_neg_;
+    over_pos_ = (was_over_pos && budget_pos == 0) ||
+                measured > (was_over_pos ? budget_pos * c.brake_release_scale : budget_pos);
+    over_neg_ = (was_over_neg && budget_neg == 0) ||
+                measured < -(was_over_neg ? budget_neg * c.brake_release_scale : budget_neg);
     const bool over_pos = over_pos_, over_neg = over_neg_;
     if (over_pos) {
         // Already faster outward than the braking envelope allows: command at
@@ -313,7 +316,9 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
         const float excess = softDeadband(center_error_rad_, std::max(center_deadband, c.center_high_threshold_rad));
         center_raw += (c.center_high_kp_rad_s_per_rad - c.center_kp_rad_s_per_rad) * excess;
     }
-    const float center_rate = std::clamp(center_raw, -c.center_rate_max_rad_s, c.center_rate_max_rad_s);
+    const float center_rate = in.big_yaw_available
+                                  ? std::clamp(center_raw, -c.center_rate_max_rad_s, c.center_rate_max_rad_s)
+                                  : 0.0f;
 
     // --- Big-Yaw world intent ------------------------------------------------
     if (!in.big_yaw_available) {
@@ -364,7 +369,7 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
     // 静止锁存时世界角由大 Yaw 保持，小 Yaw 只保持相对关节角。否则
     // `-direction * carrier` 会把载体陀螺的零偏和噪声整形成第二个世界保持积分器，
     // 表现为停杆后 I23/I47 的小幅来回。
-    if (still_latched_ && c.still_hold_joint_relative)
+    if (still_latched_ && c.still_hold_joint_relative && in.big_yaw_available)
         joint_rate = 0;
     if (over_pos || over_neg) {
         // Out of the braking envelope: forbid the outward direction at the final
@@ -372,10 +377,8 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
         // head plan so the next cycle cannot rebuild it through the ramp.
         joint_rate = over_pos ? std::min(joint_rate, 0.0f) : std::max(joint_rate, 0.0f);
         joint_position_plan_rad_ = std::clamp(in.joint_rad, joint_lo, joint_hi);
-        // Rate-limit the reseed: at a soft end the same condition can hold for
-        // many cycles, and resetting the position loop every cycle removes its
-        // integral and never lets the joint settle.
-        if (!c.reseed_interval_us || now - last_reseed_us_ >= c.reseed_interval_us) {
+        const bool entered_over_envelope = (over_pos && !was_over_pos) || (over_neg && !was_over_neg);
+        if (entered_over_envelope && (!last_reseed_us_ || now - last_reseed_us_ >= c.reseed_interval_us)) {
             out.joint_reseed_requested = true;
             last_reseed_us_ = now;
         }

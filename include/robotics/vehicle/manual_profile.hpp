@@ -242,7 +242,7 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     // 越界退出滞回（0..1 的预算比例）：实测外向速度必须回落到预算的 80% 才
     // 允许再次外向。1 = 用旧行为（一低于预算立刻放开），端点噪声会来回翻。
     c.brake_release_scale = 0.8f;
-    // 重播种最小间隔（us）：0 = 旧行为（每个越界周期都重置位置环）。
+    // 两次进入制动包络触发重播种的最小间隔（us）。
     c.reseed_interval_us = 100000;
     // ---- 计划角超前保护 ----
     // 计划角最多领先实测头部角 0.5 rad：小 Yaw 被行程卡住时不允许无限累积，

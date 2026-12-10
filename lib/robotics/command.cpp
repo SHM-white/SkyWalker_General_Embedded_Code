@@ -60,7 +60,7 @@ int ManualCommandMapper::map(const RemoteState &r, OperatorIntent &out) const {
         n.autonomous = selectAutonomousMode(r, config_.cruise_on_middle);
     const bool physical = config_.input_profile == RemoteInputProfile::PhysicalRemote;
     // 台架右 Middle 选择键鼠；旧键鼠配置仍使用右 Up，避免与物理遥控的发射拨杆抢同一位置。
-    // merge_keyboard_mouse 打开后手动档始终合并键鼠，拨杆只保留其它含义。
+    // merge_keyboard_mouse 打开后手动档始终合并键鼠，右 Up 保留摩擦轮与拨弹含义。
     const bool keyboard_mouse = !physical && (config_.merge_keyboard_mouse ||
                                               (shooter_selectable ? r.right_switch == RcSwitch::Middle
                                                                   : r.right_switch == RcSwitch::Up));
@@ -94,8 +94,9 @@ int ManualCommandMapper::map(const RemoteState &r, OperatorIntent &out) const {
             n.mouse_yaw_rate_rad_s = -float(r.mouse.x) * config_.mouse_yaw_rate_per_unit;
             n.mouse_pitch_rate_rad_s = -float(r.mouse.y) * config_.mouse_pitch_rate_per_unit;
         }
-        n.friction_requested = r.mouse.right || r.mouse.left;
-        n.fire_requested = r.mouse.left;
+        const bool rc_continuous = config_.merge_keyboard_mouse && r.right_switch == RcSwitch::Up;
+        n.friction_requested = r.mouse.right || r.mouse.left || rc_continuous;
+        n.fire_requested = r.mouse.left || rc_continuous;
     }
     else {
         n.friction_requested = r.right_switch == RcSwitch::Up;
@@ -375,13 +376,15 @@ CommandDecision CommandArbiter::update(const CommandInputs &in) {
     const auto sr = config_.enable_shooter && config_.require_referee_for_shooter
                         ? permissionReason(robot.shooter_output, ms, config_.permission_timeout_ms)
                         : 0u;
+    const bool rc_continuous = rc_available && i.source == ControlSource::KeyboardMouse &&
+                               config_.mapper.merge_keyboard_mouse && in.remote.right_switch == RcSwitch::Up;
     if (rc_available) {
         if (observeRemoteFrame(in.remote, !gr && !sr, ms) < 0)
             return disable(InvalidInputs, -ESTALE);
         n.mouse_fire = mouse_fire_;
         if (i.source == ControlSource::KeyboardMouse) {
-            i.friction_requested = mouse_fire_.friction_requested;
-            i.fire_requested = mouse_fire_.kind != MouseFeedKind::Idle;
+            i.friction_requested = mouse_fire_.friction_requested || rc_continuous;
+            i.fire_requested = mouse_fire_.kind != MouseFeedKind::Idle || rc_continuous;
         }
     }
     else {
@@ -556,7 +559,7 @@ CommandDecision CommandArbiter::update(const CommandInputs &in) {
             s.mode = ShooterMode::Ready;
             s.source = i.source;
             if (i.fire_requested) {
-                const bool mouse_single = i.source == ControlSource::KeyboardMouse &&
+                const bool mouse_single = !rc_continuous && i.source == ControlSource::KeyboardMouse &&
                                           mouse_fire_.kind == MouseFeedKind::ClickSingle;
                 s.mode = mouse_single ? ShooterMode::FireSingle : ShooterMode::FireContinuous;
                 s.fire_rate_hz = config_.requested_fire_rate_hz;
