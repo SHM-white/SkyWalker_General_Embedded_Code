@@ -8,6 +8,7 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
+#include <zephyr/linker/section_tags.h>
 #include <zephyr/logging/log_backend.h>
 #include <zephyr/logging/log_output.h>
 #include <zephyr/sys/atomic.h>
@@ -28,6 +29,127 @@ K_MSGQ_DEFINE(diagnostic_queue, sizeof(Packet), 16, 4);
 atomic_t dropped_packets = 0;
 int output_error = -EAGAIN;
 
+// Runtime output selection. The constants in diagnostics_config.hpp are the
+// power-on defaults; the host may override them over the diagnostic UART with
+// ASCII lines such as "mode=vofa", "mode=log", "mode=off", "period=20".
+atomic_t output_mode = ATOMIC_INIT(static_cast<atomic_val_t>(diagnostic_output));
+atomic_t output_period_ms = ATOMIC_INIT(static_cast<atomic_val_t>(diagnostic_period_ms));
+
+DiagnosticOutput currentOutput() {
+    return static_cast<DiagnosticOutput>(atomic_get(&output_mode));
+}
+std::uint32_t currentPeriodMs() {
+    return static_cast<std::uint32_t>(atomic_get(&output_period_ms));
+}
+bool textEnabled() {
+    return currentOutput() == DiagnosticOutput::Log;
+}
+
+// STM32H723 runs with D-cache. The async UART driver rejects DMA buffers that
+// are not in the nocache region, so the TX frame and the two alternating RX
+// buffers live there. One TX frame is in flight at a time; the worker waits for
+// UART_TX_DONE before the buffer is reused.
+static_assert(!IS_ENABLED(CONFIG_DCACHE) || IS_ENABLED(CONFIG_NOCACHE_MEMORY),
+              "diagnostic DMA buffers require CONFIG_NOCACHE_MEMORY when DCACHE is enabled");
+alignas(32) std::uint8_t tx_buffer[256] __nocache;
+alignas(32) std::uint8_t rx_buffers[2][64] __nocache;
+K_SEM_DEFINE(tx_done, 0, 1);
+atomic_t rx_in_use = 0;
+atomic_t rx_disabled = 0;
+bool async_tx = false;
+char command_line[96] = {};
+std::size_t command_length = 0;
+
+bool commandIs(const char *text, std::size_t length, const char *literal) {
+    return std::strlen(literal) == length && std::memcmp(text, literal, length) == 0;
+}
+void applyCommand(const char *line, std::size_t length) {
+    while (length && (line[0] == ' ' || line[0] == '\t')) {
+        ++line;
+        --length;
+    }
+    while (length && (line[length - 1] == ' ' || line[length - 1] == '\t'))
+        --length;
+    std::size_t equals = 0;
+    while (equals < length && line[equals] != '=')
+        ++equals;
+    if (equals == length)
+        return;
+    const char *key = line;
+    const std::size_t key_length = equals;
+    const char *value = line + equals + 1;
+    const std::size_t value_length = length - equals - 1;
+    if (commandIs(key, key_length, "mode")) {
+        if (commandIs(value, value_length, "vofa"))
+            atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Vofa));
+        else if (commandIs(value, value_length, "log"))
+            atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Log));
+        else if (commandIs(value, value_length, "off"))
+            atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Off));
+        else if (commandIs(value, value_length, "default"))
+            atomic_set(&output_mode, static_cast<atomic_val_t>(diagnostic_output));
+    }
+    else if (commandIs(key, key_length, "period")) {
+        std::uint32_t period = 0;
+        bool valid = value_length > 0;
+        for (std::size_t i = 0; valid && i < value_length; ++i) {
+            if (value[i] < '0' || value[i] > '9') {
+                valid = false;
+                break;
+            }
+            period = period * 10 + static_cast<std::uint32_t>(value[i] - '0');
+            if (period > 1000)
+                valid = false;
+        }
+        if (valid)
+            atomic_set(&output_period_ms, static_cast<atomic_val_t>(std::clamp<std::uint32_t>(period, 5, 1000)));
+    }
+}
+void diagnosticEvent(const device *dev, uart_event *event, void *) {
+    switch (event->type) {
+    case UART_TX_DONE:
+    case UART_TX_ABORTED:
+        k_sem_give(&tx_done);
+        break;
+    case UART_RX_RDY: {
+        const auto *bytes = event->data.rx.buf + event->data.rx.offset;
+        for (std::size_t i = 0; i < event->data.rx.len; ++i) {
+            const char byte = static_cast<char>(bytes[i]);
+            if (byte == '\r')
+                continue;
+            if (byte == '\n') {
+                applyCommand(command_line, command_length);
+                command_length = 0;
+            }
+            else if (command_length < sizeof(command_line) - 1) {
+                command_line[command_length++] = byte;
+            }
+        }
+        break;
+    }
+    case UART_RX_BUF_REQUEST:
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!atomic_test_and_set_bit(&rx_in_use, i)) {
+                if (uart_rx_buf_rsp(dev, rx_buffers[i], sizeof(rx_buffers[i])) < 0)
+                    atomic_clear_bit(&rx_in_use, i);
+                break;
+            }
+        }
+        break;
+    case UART_RX_BUF_RELEASED:
+        for (unsigned i = 0; i < 2; ++i) {
+            if (event->data.rx_buf.buf == rx_buffers[i])
+                atomic_clear_bit(&rx_in_use, i);
+        }
+        break;
+    case UART_RX_DISABLED:
+        atomic_set(&rx_disabled, 1);
+        break;
+    default:
+        break;
+    }
+}
+
 bool enqueue(const std::uint8_t *bytes, std::size_t size) {
     Packet packet{};
     if (size > sizeof(packet.data)) {
@@ -43,14 +165,14 @@ bool enqueue(const std::uint8_t *bytes, std::size_t size) {
     return true;
 }
 int textOutput(std::uint8_t *bytes, std::size_t size, void *) {
-    if constexpr (diagnostic_output == DiagnosticOutput::Log)
+    if (textEnabled())
         enqueue(bytes, size);
     return size;
 }
 std::uint8_t log_buffer[192];
 LOG_OUTPUT_DEFINE(diagnostic_log_output, textOutput, log_buffer, sizeof(log_buffer));
 void processLog(const log_backend *, log_msg_generic *message) {
-    if constexpr (diagnostic_output == DiagnosticOutput::Log)
+    if (textEnabled())
         log_output_msg_process(&diagnostic_log_output, &message->log,
                                LOG_OUTPUT_FLAG_LEVEL | LOG_OUTPUT_FLAG_TIMESTAMP);
 }
@@ -70,30 +192,66 @@ LOG_BACKEND_DEFINE(vehicle_diagnostic_backend, diagnostic_backend_api, true);
 
 int initializeOutput() {
     output_error = device_is_ready(diagnostic_uart) ? 0 : -ENODEV;
-    return 0; // Diagnostics failure must not abort initialization of other devices.
+    if (output_error != 0)
+        return 0;
+    // Prefer the async DMA path: uart_tx() hands the frame to the UART DMA and
+    // the CPU only waits for the completion event. Drivers without the async
+    // API keep the old polled path, which is acceptable on DMA-less boards.
+    if (uart_callback_set(diagnostic_uart, diagnosticEvent, nullptr) == 0) {
+        async_tx = true;
+        const int rx = uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000);
+        if (rx == 0 || rx == -EBUSY)
+            atomic_set_bit(&rx_in_use, 0);
+        else
+            atomic_set(&rx_disabled, 1);
+    }
+    return 0;
 }
 SYS_INIT(initializeOutput, POST_KERNEL, 99);
 void outputTask(void *, void *, void *) {
     Packet packet{};
     for (;;) {
-        k_msgq_get(&diagnostic_queue, &packet, K_FOREVER);
-        if (output_error) {
-            atomic_inc(&dropped_packets);
-            continue;
+        if (k_msgq_get(&diagnostic_queue, &packet, K_MSEC(100)) == 0 && output_error == 0 &&
+            currentOutput() != DiagnosticOutput::Off) {
+            if (async_tx) {
+                k_sem_reset(&tx_done);
+                std::memcpy(tx_buffer, packet.data, packet.size);
+                const int started = uart_tx(diagnostic_uart, tx_buffer, packet.size, 100000);
+                if (started == 0) {
+                    if (k_sem_take(&tx_done, K_MSEC(250)) != 0) {
+                        (void)uart_tx_abort(diagnostic_uart);
+                        (void)k_sem_take(&tx_done, K_MSEC(50));
+                        atomic_inc(&dropped_packets);
+                    }
+                }
+                else if (started == -ENOSYS || started == -ENOTSUP) {
+                    async_tx = false;
+                }
+                else {
+                    atomic_inc(&dropped_packets);
+                }
+            }
+            else {
+                for (unsigned i = 0; i < packet.size; ++i)
+                    uart_poll_out(diagnostic_uart, packet.data[i]);
+            }
         }
-        for (unsigned i = 0; i < packet.size; ++i)
-            uart_poll_out(diagnostic_uart, packet.data[i]);
+        if (atomic_get(&rx_disabled) != 0) {
+            atomic_clear(&rx_disabled);
+            if (uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000) == 0)
+                atomic_set_bit(&rx_in_use, 0);
+        }
     }
 }
 K_THREAD_DEFINE(diagnostic_worker, 2048, outputTask, nullptr, nullptr, nullptr, 12, 0, 0);
 
 template <typename... Args> void textLine(const char *format, Args... args) {
-    if constexpr (diagnostic_output == DiagnosticOutput::Log) {
-        char line[192];
-        const int length = snprintk(line, sizeof(line), format, args...);
-        if (length > 0)
-            enqueue(reinterpret_cast<const std::uint8_t *>(line), std::min<std::size_t>(length, sizeof(line) - 1));
-    }
+    if (!textEnabled())
+        return;
+    char line[192];
+    const int length = snprintk(line, sizeof(line), format, args...);
+    if (length > 0)
+        enqueue(reinterpret_cast<const std::uint8_t *>(line), std::min<std::size_t>(length, sizeof(line) - 1));
 }
 } // namespace
 
@@ -121,6 +279,9 @@ void Diagnostics::status(const DiagnosticStatus &sample) {
     if (layout_ != DiagnosticLayout::Legacy)
         return;
     const auto now = static_cast<std::uint64_t>(k_uptime_get());
+    const auto mode = currentOutput();
+    if (mode == DiagnosticOutput::Off)
+        return;
     const bool changed = sample.reason != last_reason_;
     if (changed) {
         textLine("%s t=%u reason=%u previous=%u duration_ms=%u seq=%u\n", application_, std::uint32_t(now),
@@ -130,10 +291,10 @@ void Diagnostics::status(const DiagnosticStatus &sample) {
     }
     if (now < next_sample_ms_)
         return;
-    next_sample_ms_ = now + diagnostic_period_ms;
+    next_sample_ms_ = now + currentPeriodMs();
     ++sequence_;
     const auto dropped = static_cast<std::uint32_t>(atomic_get(&dropped_packets));
-    if constexpr (diagnostic_output == DiagnosticOutput::Vofa) {
+    if (mode == DiagnosticOutput::Vofa) {
         const auto time = static_cast<std::uint32_t>(now);
         const float values[] = {1,
                                 float(sequence_ & 0xffff),
@@ -193,14 +354,17 @@ bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample) {
     if (layout_ != DiagnosticLayout::GimbalResponse)
         return false;
     const auto now = static_cast<std::uint64_t>(k_uptime_get());
+    const auto mode = currentOutput();
+    if (mode == DiagnosticOutput::Off)
+        return false;
     if (now < next_sample_ms_)
         return false;
-    if constexpr (diagnostic_output == DiagnosticOutput::Log) {
+    if (mode == DiagnosticOutput::Log) {
         if (now < next_log_ms_)
             return false;
         next_log_ms_ = now + 1000;
     }
-    next_sample_ms_ = now + diagnostic_period_ms;
+    next_sample_ms_ = now + currentPeriodMs();
     ++sequence_;
     const auto time = static_cast<std::uint32_t>(sample.time_ms == UINT64_MAX ? now : sample.time_ms);
     const auto dropped = static_cast<std::uint32_t>(atomic_get(&dropped_packets));
@@ -217,7 +381,7 @@ bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample) {
     std::copy(sample.signals.begin(), sample.signals.end(), values.begin() + 9);
     values[30] = sample.max_dt_us;
     values[31] = float(sample.events);
-    if constexpr (diagnostic_output == DiagnosticOutput::Vofa) {
+    if (mode == DiagnosticOutput::Vofa) {
         std::uint8_t bytes[32 * sizeof(float) + 4];
         static_assert(sizeof(float) == 4);
         static_assert(sizeof(bytes) == 132 && sizeof(bytes) <= sizeof(Packet{}.data));

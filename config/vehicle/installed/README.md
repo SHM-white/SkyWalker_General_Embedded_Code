@@ -35,7 +35,7 @@ DMA 统一在全局 [dm_mc02.dts](../../../boards/damiao/dm_mc02/dm_mc02.dts) �
 | UART7 | 5 / 80 | 7 / 79 |
 | USART10 | 12 / 119 | 13 / 118 |
 
-六个板级硬件串口均配置了其已引出方向的 DMA，通道互不重复，剩余 0/14/15。UART5 仅有 RX；USB CDC ACM 属于 USB，不分配硬件 UART 的 DMA。配置 DMA 资源不意味着所有发送调用自动走 DMA：当前诊断 worker 仍调用 `uart_poll_out`，业务 `AsyncUart` 使用异步 DMA API。
+六个板级硬件串口均配置了其已引出方向的 DMA，通道互不重复，剩余 0/14/15。UART5 仅有 RX；USB CDC ACM 属于 USB，不分配硬件 UART 的 DMA。配置 DMA 资源不意味着所有发送调用自动走 DMA：诊断 worker 现已改用 `uart_tx` 异步 DMA（2026-12-12 起），业务 `AsyncUart` 同样使用异步 DMA API。
 
 DAPLink 目标连接尚未实查：当前候选是 UART7 PE8 TX 接 DAPLink RX，双方共地，电气形式和接头须与实际板卡一致。模式切换不依赖 RX 命令，因此无需为切换模式新增 PE7 RX 接线。若 DAPLink 实际接到别的 UART，先解决与业务口的冲突，再一次性修改对应共享 overlay；不要让不同阶段用不同接线。
 
