@@ -16,6 +16,9 @@
 #include <robotics/gimbal/gimbal_executor.hpp>
 #include <robotics/gimbal/head_imu_vision_controller.hpp>
 #include <robotics/vehicle/diagnostics.hpp>
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+#include <robotics/diagnostics/sirin_link_catalog.hpp>
+#endif
 #include <robotics/vehicle/led_status.hpp>
 #include <drivers/led/status_led.hpp>
 #include <robotics/vehicle/manual_profile.hpp>
@@ -832,6 +835,29 @@ int main() {
             }
         }
         endpoint.setStatus(status);
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+        {
+            using skywalker::robotics::diagnostics::Variable;
+            const std::uint64_t sample_us = now_us;
+            diagnostics.publish(Variable::GimbalMode, static_cast<std::uint32_t>(input.command.mode), sample_us);
+            diagnostics.publish(Variable::GimbalState, static_cast<std::uint32_t>(status.state), sample_us);
+            diagnostics.publish(Variable::GimbalDtUs, static_cast<float>(dt_us), sample_us);
+            diagnostics.publish(Variable::YawAngle, head_usable ? head_euler.yaw : 0.0f, sample_us);
+            diagnostics.publish(Variable::YawTarget, head_yaw_target_rad, sample_us);
+            diagnostics.publish(Variable::YawRate, head_usable ? head_yaw_rate_rad_s : 0.0f, sample_us);
+            diagnostics.publish(Variable::PitchAngle, head_usable ? head_euler.pitch : 0.0f, sample_us);
+            diagnostics.publish(Variable::PitchTarget, head_pitch_target_rad, sample_us);
+            diagnostics.publish(Variable::JointAngle, ys.feedback.position_rad, sample_us);
+            diagnostics.publish(Variable::JointRate, alloc_input.joint_rate_rad_s, sample_us);
+            diagnostics.publish(Variable::BigYawWorldRate, alloc_input.carrier_rate_rad_s, sample_us);
+            diagnostics.publish(Variable::CarrierHeading, heading.yaw_rad, sample_us);
+            diagnostics.publish(Variable::CarrierRate, heading.rate_rad_s, sample_us);
+            const auto &accel = carrier_snapshot.sample.accel_m_s2;
+            diagnostics.publish(Variable::ImuAccelNorm, accel.stamp.valid ? core::norm(accel.value) : 0.0f, sample_us);
+            diagnostics.publish(Variable::LinkRxErrors, diagnostics.linkRxErrors(), sample_us);
+            diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
+        }
+#endif
         const auto reason = !setup_ready || link_error || onboard_error || (vision_selected && head_error)
                                 ? installed::DiagnosticReason::InitFailed
                             // 遥控离线但已授权自主保持时不再报告链路故障。

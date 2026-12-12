@@ -1,5 +1,6 @@
 zephyr_library()
 zephyr_library_sources_ifdef(CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS vehicle_diagnostics.cpp)
+zephyr_library_sources_ifdef(CONFIG_SKYWALKER_SIRIN_LINK sirin_link.cpp sirin_link_protocol.cpp sirin_link_catalog.cpp sirin_link_params.cpp)
 if(CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS)
     execute_process(COMMAND git describe --always --dirty --abbrev=12
         WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/../..

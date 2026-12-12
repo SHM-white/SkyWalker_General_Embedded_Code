@@ -6,6 +6,14 @@
 > 事实底稿：[SirinLink V2 资料汇编](SkyWalker_SirinLinkV2_资料汇编.md)（协议字段、源码索引、本仓库接入点、带宽/许可）
 > 参考实现：SirinEmbedOS `7458c3a`（MPL-2.0，见资料汇编第 1 节）
 
+> **实施进度（2026-12-12）**：P1.1 编解码、P1.2 SYSTEM、P1.3 SOURCE V2（16 变量 +
+> LIST/SUBSCRIBE/DATA/CANCEL）、P1.4 CONFIG（SCHEMA/READ/WRITE/STATE/IDENTITY/STABLE_IDS，
+> `diag.mode` 可切回 vofa/log/off，SAVE/LOAD 返回 UNSUPPORTED）、P1.5 云台 main 发布点均已完成；
+> `vehicle_diagnostics.cpp` 的 `mode=sirinlink` 已接入（512 B wire 队列、线程优先级 8、CONFIG 写模式回调）。
+> P1.0 未单独拆 `DiagnosticLink`，UART7 单所有者仍在 `vehicle_diagnostics.cpp`。
+> P1.6 目前只做了编译/链接验收（Flash 250,588 B / RAM 159,616 B）；上板或 HIL 的
+> HELLO/LIST/SUBSCRIBE/CONFIG 读写验收待用户执行。底盘转发（可选）未做。
+
 ## 0. 执行方式（先读）
 
 1. 本文是**分阶段计划**，不是一次性大改。每个阶段单独出任务卡、单独验收；未验收不得进入下一阶段。
@@ -204,6 +212,28 @@ public:
 
 （实现时以 `applications/sentry_gimbal/src/main.cpp` 现有变量为准；只在 main 增加发布点，不改控制逻辑。）
 
+#### 与旧诊断的覆盖关系（决定是否替代）
+
+| 旧诊断（Vofa/Log） | SirinLink 对应 | 覆盖情况 |
+|---|---|---|
+| I0 schema 113 | `HELLO` 的 version/caps + 变量目录 | 等价能力查询，帧内不再重复 schema |
+| I1/I2 序号、I3/I4 时间 | `QOS_GET` 计数 + DATA V2 的 `sequence/sampleTimeUs` | 覆盖（没有"整帧序号"，按变量序号） |
+| I5/I6 dropped | `QOS_GET` 的 rx/tx 计数 | 覆盖 |
+| I7 state、I8 error | 变量 `gimbal.state`/`gimbal.error` | 覆盖 |
+| I9..I29 共 21 个信号 | 目录变量（同名信号） | 可 100% 镜像，需扩目录 |
+| I30 max_dt_us、I31 events | 变量 `gimbal.max_dt_us`/`gimbal.events` | 覆盖（按窗口值） |
+| 底盘 legacy 扩展 I19..I48 | 追加目录项（上限 48） | 可覆盖，但目录会变长 |
+| 1 Hz 文本（reason/target/feedback/effort/detail） | 无文本通道；只能拆成变量 | **不完全覆盖** |
+| `diagnostics.event()` 启动/步骤事件行 | 无文本事件通道 | **不覆盖**（可保留 Log 模式） |
+| 固定 132/200 B 帧、schema 113 契约 | 动态目录 + 按变量订阅 | 对 VOFA+ 不兼容，对自有上位机更好 |
+
+结论：**数值诊断可以基本替代**（把旧 21 个信号 + 扩展字段全部搬进目录即可），但**文本日志/事件行、VOFA+ 的固定帧契约不覆盖**。因此：
+- P1 保留 Vofa/Log 模式，不做删除；SirinLink 作为新上位机的主诊断；
+- 若要把旧信号全部镜像，目录扩到 21 + 底盘扩展项（≤48），并给 `max_dt_us`/`events` 两个窗口变量；
+- 若将来要“只留新协议”，需要接受丢失文本日志，或另加一个文本事件服务（本任务不做）。
+
+带宽提醒：21 个变量 @100 Hz ≈ 21×20+16 ≈ 436 B/帧，数据 V2 一包最多 16 项，需要拆两包；总带宽约 43.6 kB/s，115200 不够，要用 921600（或降到 20–25 Hz）。
+
 验收：LIST 分页完整；SUBSCRIBE 8 项 @50 Hz 稳定 10 s，序号/时间单调，无 CRC/COBS 错误；115200 下带宽 ≤80%。
 
 ### P1.4 CONFIG（P1 只读 + RAM 写）
@@ -225,9 +255,22 @@ public:
 - `applications/sentry_gimbal/src/main.cpp`：初始化后 `sirin_link_start()`；控制环发布 P1.3 变量（只在 main 的发布点新增代码）。
 - `config/vehicle/installed/gimbal.conf`：新增 `CONFIG_SKYWALKER_SIRIN_LINK=y`（默认只云台）。
 - `lib/Kconfig` + `lib/robotics/CMakeLists.txt`：新模块开关，默认 n。
-- ASCII `mode=sirinlink` 进入；SirinLink 模式退出用 CONFIG `diag.mode` 写 0/1/2。
+- 四种模式共用 UART7，同一时刻只一种：
+
+  | 模式 | 线上内容 | 典型使用者 |
+  |---|---|---|
+  | Vofa | 原 JustFloat 帧（云台 132 B / 底盘 200 B） | VOFA+、现有调试 |
+  | Log | 1 Hz 文本 | 串口助手 |
+  | Off | 不发送，RX 仍可切模式 | 静默 |
+  | SirinLink | COBS+CRC 新协议 | 新上位机 |
+
+- **上电默认**取 `diagnostics_config.hpp` 的 `diagnostic_output`（当前 Vofa）。不改这个常量时，新协议不会自动出现，原诊断行为保持不变。
+- **旧→新**：UART7 RX 收到 ASCII `mode=sirinlink\n`。
+- **新→旧**：SirinLink CONFIG `diag.mode` 写 0/1/2（Vofa/Log/Off），立即生效；或重启回到编译期默认。
+- SirinLink 模式下 ASCII 不解析（RX 是二进制 COBS），切回不能依赖 ASCII；因此 CONFIG `diag.mode` 必须能写回 0/1/2。运行时不持久化模式，重启即回默认，不会“卡死”。
+- 不建议加“超时自动回退 Vofa”的隐式逻辑（会掩盖链路问题）；现场确实需要再单独加。
+- 进入 SirinLink 时 `Diagnostics` 停止 VOFA/Log 采样；退出后重新起算采样窗口。旧帧格式、旧日志文本和现有 VOFA+ 工具都不变。
 - 底盘：P1 验证“底盘诊断量经板间链路转发到云台”的可行性与稳定性；能则保持单板接入，不能则把开关做成按应用可编译（用户决定）。
-- 进入 SirinLink 模式时，`Diagnostics` 停止 VOFA/Log 采样；退出后恢复。
 
 ### P1.6 验收清单（P1 完成条件）
 

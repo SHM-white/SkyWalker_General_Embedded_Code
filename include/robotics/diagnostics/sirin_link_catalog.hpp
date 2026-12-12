@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace skywalker::robotics::diagnostics {
+
+enum class Variable : std::uint16_t {
+    GimbalMode = 0, GimbalState, GimbalDtUs, YawAngle, YawTarget, YawRate,
+    PitchAngle, PitchTarget, JointAngle, JointRate, BigYawWorldRate,
+    CarrierHeading, CarrierRate, ImuAccelNorm, LinkRxErrors, LinkTxDrops,
+};
+
+struct CatalogEntry {
+    const char *name;
+    const char *unit;
+    std::uint8_t type;       // 1=float32, 2=int32, 3=uint32, 4=bool
+    std::uint8_t value_size;
+    std::uint16_t max_hz;
+};
+
+std::size_t catalogSize();
+const CatalogEntry &catalogEntry(std::size_t index);
+std::uint32_t catalogHash();
+
+} // namespace skywalker::robotics::diagnostics

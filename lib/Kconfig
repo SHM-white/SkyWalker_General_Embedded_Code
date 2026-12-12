@@ -162,6 +162,13 @@ config SKYWALKER_VEHICLE_DIAGNOSTICS
       One bounded output queue for fixed Log or JustFloat output. Requires a
       diagnostic-uart devicetree alias and exclusive ownership of that UART.
 
+config SKYWALKER_SIRIN_LINK
+    bool "SirinLink V2 service engine"
+    depends on SKYWALKER_VEHICLE_DIAGNOSTICS
+    default n
+    help
+        Enable the threaded SirinLink V2 SYSTEM service engine.
+
 config SKYWALKER_ROBOTICS_COMMAND
     bool "Manual mapper and command arbitration"
     default y

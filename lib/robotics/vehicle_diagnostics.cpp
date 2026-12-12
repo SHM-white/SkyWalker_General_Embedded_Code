@@ -16,16 +16,21 @@
 #include <zephyr/sys/util.h>
 #include <zephyr/sys/util_macro.h>
 #include <zephyr/sys/printk.h>
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+#include <robotics/diagnostics/sirin_link.hpp>
+#endif
 
 namespace {
 using namespace skywalker::robotics::vehicle;
 const device *const diagnostic_uart = DEVICE_DT_GET(DT_ALIAS(diagnostic_uart));
 struct Packet {
     std::uint16_t size = 0;
-    // Legacy extended frames use 200 bytes; compact gimbal frames use 132.
-    std::uint8_t data[208]{};
+    bool wire = false;
+    // Legacy extended frames use 200 bytes; compact gimbal frames use 132;
+    // SirinLink wire frames can reach the 500-byte protocol maximum.
+    std::uint8_t data[512]{};
 };
-K_MSGQ_DEFINE(diagnostic_queue, sizeof(Packet), 16, 4);
+K_MSGQ_DEFINE(diagnostic_queue, sizeof(Packet), 8, 4);
 atomic_t dropped_packets = 0;
 int output_error = -EAGAIN;
 
@@ -51,12 +56,40 @@ bool textEnabled() {
 // UART_TX_DONE before the buffer is reused.
 static_assert(!IS_ENABLED(CONFIG_DCACHE) || IS_ENABLED(CONFIG_NOCACHE_MEMORY),
               "diagnostic DMA buffers require CONFIG_NOCACHE_MEMORY when DCACHE is enabled");
-alignas(32) std::uint8_t tx_buffer[256] __nocache;
+alignas(32) std::uint8_t tx_buffer[512] __nocache;
 alignas(32) std::uint8_t rx_buffers[2][64] __nocache;
 K_SEM_DEFINE(tx_done, 0, 1);
 atomic_t rx_in_use = 0;
 atomic_t rx_disabled = 0;
 bool async_tx = false;
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+skywalker::robotics::diagnostics::SirinLink sirin_link;
+bool sendWire(const std::uint8_t *wire, std::size_t size, void *);
+std::uint32_t externalMode(DiagnosticOutput mode) {
+    switch (mode) {
+    case DiagnosticOutput::Vofa:
+        return 0;
+    case DiagnosticOutput::Log:
+        return 1;
+    case DiagnosticOutput::Off:
+        return 2;
+    case DiagnosticOutput::SirinLink:
+        return 3;
+    }
+    return 0;
+}
+// CONFIG diag.mode uses the external numbering 0=vofa, 1=log, 2=off, 3=sirinlink.
+void applyDiagParameter(std::uint16_t index, std::uint32_t value, void *) {
+    if (index == 0) {
+        static constexpr DiagnosticOutput modes[] = {DiagnosticOutput::Vofa, DiagnosticOutput::Log,
+                                                     DiagnosticOutput::Off, DiagnosticOutput::SirinLink};
+        if (value < 4)
+            atomic_set(&output_mode, static_cast<atomic_val_t>(modes[value]));
+    } else if (index == 1 && value >= 5 && value <= 1000) {
+        atomic_set(&output_period_ms, static_cast<atomic_val_t>(value));
+    }
+}
+#endif
 char command_line[96] = {};
 std::size_t command_length = 0;
 
@@ -86,8 +119,15 @@ void applyCommand(const char *line, std::size_t length) {
             atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Log));
         else if (commandIs(value, value_length, "off"))
             atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Off));
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+        else if (commandIs(value, value_length, "sirinlink"))
+            atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::SirinLink));
+#endif
         else if (commandIs(value, value_length, "default"))
             atomic_set(&output_mode, static_cast<atomic_val_t>(diagnostic_output));
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+        sirin_link.setParameterValue(0, externalMode(currentOutput()));
+#endif
     }
     else if (commandIs(key, key_length, "period")) {
         std::uint32_t period = 0;
@@ -101,8 +141,13 @@ void applyCommand(const char *line, std::size_t length) {
             if (period > 1000)
                 valid = false;
         }
-        if (valid)
-            atomic_set(&output_period_ms, static_cast<atomic_val_t>(std::clamp<std::uint32_t>(period, 5, 1000)));
+        if (valid) {
+            const auto clamped = std::clamp<std::uint32_t>(period, 5, 1000);
+            atomic_set(&output_period_ms, static_cast<atomic_val_t>(clamped));
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+            sirin_link.setParameterValue(1, clamped);
+#endif
+        }
     }
 }
 void diagnosticEvent(const device *dev, uart_event *event, void *) {
@@ -113,6 +158,12 @@ void diagnosticEvent(const device *dev, uart_event *event, void *) {
         break;
     case UART_RX_RDY: {
         const auto *bytes = event->data.rx.buf + event->data.rx.offset;
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+        if (currentOutput() == DiagnosticOutput::SirinLink) {
+            (void)sirin_link.feed(bytes, event->data.rx.len);
+            break;
+        }
+#endif
         for (std::size_t i = 0; i < event->data.rx.len; ++i) {
             const char byte = static_cast<char>(bytes[i]);
             if (byte == '\r')
@@ -149,6 +200,27 @@ void diagnosticEvent(const device *dev, uart_event *event, void *) {
         break;
     }
 }
+
+bool enqueueWire(const std::uint8_t *bytes, std::size_t size) {
+    Packet packet{};
+    if (size > sizeof(packet.data)) {
+        atomic_inc(&dropped_packets);
+        return false;
+    }
+    packet.size = size;
+    packet.wire = true;
+    std::memcpy(packet.data, bytes, size);
+    if (k_msgq_put(&diagnostic_queue, &packet, K_NO_WAIT) != 0) {
+        atomic_inc(&dropped_packets);
+        return false;
+    }
+    return true;
+}
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+bool sendWire(const std::uint8_t *wire, std::size_t size, void *) {
+    return enqueueWire(wire, size);
+}
+#endif
 
 bool enqueue(const std::uint8_t *bytes, std::size_t size) {
     Packet packet{};
@@ -205,14 +277,19 @@ int initializeOutput() {
         else
             atomic_set(&rx_disabled, 1);
     }
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+    // The engine only runs in SirinLink mode; feed() checks running().
+    (void)sirin_link.start({sendWire, nullptr, applyDiagParameter});
+#endif
     return 0;
 }
 SYS_INIT(initializeOutput, POST_KERNEL, 99);
 void outputTask(void *, void *, void *) {
     Packet packet{};
     for (;;) {
+        const auto mode = currentOutput();
         if (k_msgq_get(&diagnostic_queue, &packet, K_MSEC(100)) == 0 && output_error == 0 &&
-            currentOutput() != DiagnosticOutput::Off) {
+            (packet.wire || (mode != DiagnosticOutput::Off && mode != DiagnosticOutput::SirinLink))) {
             if (async_tx) {
                 k_sem_reset(&tx_done);
                 std::memcpy(tx_buffer, packet.data, packet.size);
@@ -280,7 +357,7 @@ void Diagnostics::status(const DiagnosticStatus &sample) {
         return;
     const auto now = static_cast<std::uint64_t>(k_uptime_get());
     const auto mode = currentOutput();
-    if (mode == DiagnosticOutput::Off)
+    if (mode == DiagnosticOutput::Off || mode == DiagnosticOutput::SirinLink)
         return;
     const bool changed = sample.reason != last_reason_;
     if (changed) {
@@ -355,7 +432,7 @@ bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample) {
         return false;
     const auto now = static_cast<std::uint64_t>(k_uptime_get());
     const auto mode = currentOutput();
-    if (mode == DiagnosticOutput::Off)
+    if (mode == DiagnosticOutput::Off || mode == DiagnosticOutput::SirinLink)
         return false;
     if (now < next_sample_ms_)
         return false;
@@ -401,4 +478,29 @@ bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample) {
         return true;
     }
 }
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, float value,
+                          std::uint64_t sample_time_us) {
+    sirin_link.publish(variable, value, sample_time_us);
+}
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, std::int32_t value,
+                          std::uint64_t sample_time_us) {
+    sirin_link.publish(variable, value, sample_time_us);
+}
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, std::uint32_t value,
+                          std::uint64_t sample_time_us) {
+    sirin_link.publish(variable, value, sample_time_us);
+}
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, bool value,
+                          std::uint64_t sample_time_us) {
+    sirin_link.publish(variable, value, sample_time_us);
+}
+std::uint32_t Diagnostics::linkRxErrors() const {
+    return sirin_link.rxErrors();
+}
+std::uint32_t Diagnostics::linkTxDrops() const {
+    return sirin_link.txDrops();
+}
+#endif
+
 } // namespace skywalker::robotics::vehicle

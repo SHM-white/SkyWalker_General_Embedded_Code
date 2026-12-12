@@ -3,6 +3,9 @@
 #include <array>
 #include <limits>
 #include <robotics/vehicle/diagnostics_config.hpp>
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+#include <robotics/diagnostics/sirin_link_catalog.hpp>
+#endif
 
 namespace skywalker::robotics::vehicle {
 enum class DiagnosticLayout : std::uint8_t { Legacy, GimbalResponse };
@@ -71,6 +74,15 @@ public:
     // True only when the sampling window was consumed. A throttled or dropped
     // binary frame returns false so the caller keeps its accumulated events.
     bool gimbalResponse(const GimbalResponseStatus &);
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+    // Publish one read-only SirinLink SOURCE V2 variable. Safe from the control thread.
+    void publish(skywalker::robotics::diagnostics::Variable variable, float value, std::uint64_t sample_time_us);
+    void publish(skywalker::robotics::diagnostics::Variable variable, std::int32_t value, std::uint64_t sample_time_us);
+    void publish(skywalker::robotics::diagnostics::Variable variable, std::uint32_t value, std::uint64_t sample_time_us);
+    void publish(skywalker::robotics::diagnostics::Variable variable, bool value, std::uint64_t sample_time_us);
+    std::uint32_t linkRxErrors() const;
+    std::uint32_t linkTxDrops() const;
+#endif
 
 private:
     DiagnosticLayout layout_ = DiagnosticLayout::Legacy;

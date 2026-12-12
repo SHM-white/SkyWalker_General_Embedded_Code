@@ -2,7 +2,7 @@
 #include <cstdint>
 
 namespace skywalker::robotics::vehicle {
-enum class DiagnosticOutput { Log, Vofa, Off };
+enum class DiagnosticOutput { Log, Vofa, Off, SirinLink };
 // Compile-time defaults. The application may override mode and period at runtime
 // from the host over the diagnostic UART; see the command parser in
 // vehicle_diagnostics.cpp. Tune the constants here for the power-on default.
