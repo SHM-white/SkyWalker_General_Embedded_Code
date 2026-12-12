@@ -36,10 +36,12 @@ public:
     std::uint32_t txFrames() const;
     std::uint32_t txDrops() const;
 
-    void publish(Variable variable, float value, std::uint64_t sample_time_us);
-    void publish(Variable variable, std::int32_t value, std::uint64_t sample_time_us);
-    void publish(Variable variable, std::uint32_t value, std::uint64_t sample_time_us);
-    void publish(Variable variable, bool value, std::uint64_t sample_time_us);
+    // Call from the SirinLink worker, such as from the apply callback.
+    void clearSubscriptions();
+    void publish(Variable variable, float value, std::uint64_t sample_time_us, bool valid = true);
+    void publish(Variable variable, std::int32_t value, std::uint64_t sample_time_us, bool valid = true);
+    void publish(Variable variable, std::uint32_t value, std::uint64_t sample_time_us, bool valid = true);
+    void publish(Variable variable, bool value, std::uint64_t sample_time_us, bool valid = true);
     // Keep a CONFIG parameter value in sync with an out-of-band change (e.g. the
     // ASCII mode= command). Does not invoke the apply callback.
     void setParameterValue(std::uint16_t index, std::uint32_t value);
@@ -94,7 +96,7 @@ private:
     Status subscribeV2(const std::uint8_t *items, std::size_t count);
     Status cancelV2(const std::uint8_t *items, std::size_t count);
     void publishBits(Variable variable, std::uint8_t type, std::uint32_t bits,
-                     std::uint64_t sample_time_us);
+                     std::uint64_t sample_time_us, bool valid);
     k_timeout_t nextWakeTimeout() const;
     void sendDueTelemetry();
     void sendFrame(const std::uint8_t *wire, std::size_t size);

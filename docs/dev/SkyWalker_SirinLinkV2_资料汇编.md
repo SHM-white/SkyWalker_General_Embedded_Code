@@ -9,7 +9,7 @@
 - SirinEmbedOS 使用 **MPL-2.0**：可以阅读、对照、重写线格式；**不要把它的 C 源文件复制进 `skywalker_code`**（复制文件会带入 MPL 的文件级 copyleft）。协议字段本身是实现事实，可独立重写。
 - 线格式：`00 | COBS(raw) | 00`，`raw = 12 B header + payload(0..480) + CRC32 LE`；CRC-32/ISO-HDLC 与 Python `zlib.crc32` 完全一致。
 - 上位机最小可用集合：`SYSTEM/HELLO` + `TELEMETRY SOURCE V2（0x10..0x14）` + `CONFIG（SCHEMA/READ/WRITE/STATE）`。
-- 本仓库现状：UART7（PE8 TX / PE7 RX，115200 8N1，DMA 5/7）是唯一诊断口；诊断 worker 已改为 `uart_tx` 异步 DMA；**没有持久化参数存储**；USB CDC 已被视觉链路占用。
+- 本仓库现状：UART7（PE8 TX / PE7 RX，921600 8N1，DMA 5/7）是唯一诊断口；诊断 worker 已改为 `uart_tx` 异步 DMA；**没有持久化参数存储**；USB CDC 已被视觉链路占用。
 
 ## 1. 来源与版本
 
@@ -104,7 +104,7 @@ raw = header(12 B) | payload(0..480 B) | CRC32(4 B)
 00 03 a5 02 01 01 02 01 01 02 01 01 01 05 77 d0 27 dd 00
 ```
 
-（COBS 解码后：`A5 02 00 00 00 01 00 00 01 00 00 00 77 D0 27 DD`，是 RESPONSE；请求时 kind=0。）
+（COBS 解码后：`A5 02 00 00 00 01 00 00 01 00 00 00 77 D0 27 DD`，是 REQUEST，kind=0。）
 
 ## 4. CONFIG 参数协议（01–08）
 
@@ -177,7 +177,7 @@ class Decoder:        # 跨 read 的 0x00 定界状态机，498 B 上限丢帧
 | 项 | 值 |
 |---|---|
 | 设备 | `diagnostic-uart = &uart7`（`config/vehicle/installed/common.overlay:4`） |
-| 引脚/速率 | PE8 TX / PE7 RX，115200 8N1（`common.overlay:16-19`） |
+| 引脚/速率 | PE8 TX / PE7 RX，921600 8N1（`common.overlay:16-19`） |
 | DMA | TX 5/80、RX 7/79（`boards/damiao/dm_mc02/dm_mc02.dts:283-292`） |
 | 应用使能 | `config/vehicle/installed/gimbal.conf:10` = y；`base.conf:22` = n（底盘未覆盖，默认关） |
 | 现有实现 | `lib/robotics/vehicle_diagnostics.cpp`：VOFA JustFloat / 1 Hz 文本 / off，`mode=`/`period=` ASCII 指令；已改为 `uart_tx` 异步 DMA + `__nocache` 缓冲，worker 优先级 12 |
@@ -197,15 +197,15 @@ class Decoder:        # 跨 read 的 0x00 定界状态机，498 B 上限丢帧
 
 | 链路 | 有效字节率 |
 |---|---:|
-| UART7 115200 8N1 | 11.52 kB/s |
-| UART7 921600 8N1 | 92.16 kB/s（可选，默认仍用 115200） |
+| UART7 115200 8N1（降级） | 11.52 kB/s |
+| UART7 921600 8N1（默认） | 92.16 kB/s |
 
 DATA V2 16 变量：16 B 头 + 16×20 B = 336 B；加 12 B header + 4 B CRC + 2 B 分隔符 + COBS 开销 ≈ 356 B/帧。
 - 20 Hz ≈ 7.1 kB/s（115200 可跑，约 62%）
-- 50 Hz ≈ 17.8 kB/s（115200 不够）
+- 50 Hz ≈ 17.8 kB/s（115200 不够，921600 轻松）
 - 100 Hz ≈ 35.6 kB/s（921600 可跑）
 
-8 变量：≈ 194 B/帧；50 Hz ≈ 9.7 kB/s（115200 约 84%，可做 bring-up）；20 Hz ≈ 3.9 kB/s。
+8 变量：≈ 194 B/帧；50 Hz ≈ 9.7 kB/s（115200 约 84%，仅降级可用）；100 Hz ≈ 19.4 kB/s（921600 余量充足）。
 
 ## 9. 许可与复用边界
 
@@ -221,7 +221,7 @@ DATA V2 16 变量：16 B 头 + 16×20 B = 336 B；加 12 B header + 4 B CRC + 2 
 
 1. SirinEmbedOS 的 GitLab 是否需要账号/是否允许公开镜像；本地 `7458c3a` 是否就是视频对应版本。
 2. 其 UDP/SirinLink 变体（无 COBS）与本仓库无关，不要混用。
-3. 921600 在目标 DAPLink/USB-TTL 上的稳定性（默认保持 115200，921600 作为可选配置；上位机两个都测）。
+3. 921600 在目标 DAPLink/USB-TTL 上的稳定性（默认 921600；不稳时降回 115200 并同步上位机）。
 4. 底盘诊断量能否经板间链路稳定转发到云台板；能则单板接入，不能则 `CONFIG_SKYWALKER_SIRIN_LINK` 按应用可选编译。
 5. ~~参数持久化~~：本任务不做设备端持久化；上位机负责视图配置保存与 CSV/原始字节录制。
 6. 上位机平台：Qt 6/QML 桌面优先；移动端 USB 串口受限，后续走网络传输（P3）。

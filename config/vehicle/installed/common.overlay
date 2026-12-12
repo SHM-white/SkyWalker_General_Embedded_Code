@@ -15,7 +15,7 @@
 
 &uart7 {
     status = "okay";
-    current-speed = <115200>;
+    current-speed = <921600>;
     data-bits = <8>;
     parity = "none";
     stop-bits = "1";

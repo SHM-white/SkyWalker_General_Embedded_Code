@@ -842,10 +842,10 @@ int main() {
             diagnostics.publish(Variable::GimbalMode, static_cast<std::uint32_t>(input.command.mode), sample_us);
             diagnostics.publish(Variable::GimbalState, static_cast<std::uint32_t>(status.state), sample_us);
             diagnostics.publish(Variable::GimbalDtUs, static_cast<float>(dt_us), sample_us);
-            diagnostics.publish(Variable::YawAngle, head_usable ? head_euler.yaw : 0.0f, sample_us);
+            diagnostics.publish(Variable::YawAngle, head_usable ? head_euler.yaw : 0.0f, sample_us, head_usable);
             diagnostics.publish(Variable::YawTarget, head_yaw_target_rad, sample_us);
-            diagnostics.publish(Variable::YawRate, head_usable ? head_yaw_rate_rad_s : 0.0f, sample_us);
-            diagnostics.publish(Variable::PitchAngle, head_usable ? head_euler.pitch : 0.0f, sample_us);
+            diagnostics.publish(Variable::YawRate, head_usable ? head_yaw_rate_rad_s : 0.0f, sample_us, head_usable);
+            diagnostics.publish(Variable::PitchAngle, head_usable ? head_euler.pitch : 0.0f, sample_us, head_usable);
             diagnostics.publish(Variable::PitchTarget, head_pitch_target_rad, sample_us);
             diagnostics.publish(Variable::JointAngle, ys.feedback.position_rad, sample_us);
             diagnostics.publish(Variable::JointRate, alloc_input.joint_rate_rad_s, sample_us);
@@ -853,7 +853,8 @@ int main() {
             diagnostics.publish(Variable::CarrierHeading, heading.yaw_rad, sample_us);
             diagnostics.publish(Variable::CarrierRate, heading.rate_rad_s, sample_us);
             const auto &accel = carrier_snapshot.sample.accel_m_s2;
-            diagnostics.publish(Variable::ImuAccelNorm, accel.stamp.valid ? core::norm(accel.value) : 0.0f, sample_us);
+            diagnostics.publish(Variable::ImuAccelNorm, accel.stamp.valid ? core::norm(accel.value) : 0.0f,
+                                sample_us, accel.stamp.valid);
             diagnostics.publish(Variable::LinkRxErrors, diagnostics.linkRxErrors(), sample_us);
             diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
         }

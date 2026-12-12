@@ -76,10 +76,14 @@ public:
     bool gimbalResponse(const GimbalResponseStatus &);
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
     // Publish one read-only SirinLink SOURCE V2 variable. Safe from the control thread.
-    void publish(skywalker::robotics::diagnostics::Variable variable, float value, std::uint64_t sample_time_us);
-    void publish(skywalker::robotics::diagnostics::Variable variable, std::int32_t value, std::uint64_t sample_time_us);
-    void publish(skywalker::robotics::diagnostics::Variable variable, std::uint32_t value, std::uint64_t sample_time_us);
-    void publish(skywalker::robotics::diagnostics::Variable variable, bool value, std::uint64_t sample_time_us);
+    void publish(skywalker::robotics::diagnostics::Variable variable, float value,
+                 std::uint64_t sample_time_us, bool valid = true);
+    void publish(skywalker::robotics::diagnostics::Variable variable, std::int32_t value,
+                 std::uint64_t sample_time_us, bool valid = true);
+    void publish(skywalker::robotics::diagnostics::Variable variable, std::uint32_t value,
+                 std::uint64_t sample_time_us, bool valid = true);
+    void publish(skywalker::robotics::diagnostics::Variable variable, bool value,
+                 std::uint64_t sample_time_us, bool valid = true);
     std::uint32_t linkRxErrors() const;
     std::uint32_t linkTxDrops() const;
 #endif

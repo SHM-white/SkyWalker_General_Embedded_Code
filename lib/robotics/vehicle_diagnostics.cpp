@@ -83,8 +83,12 @@ void applyDiagParameter(std::uint16_t index, std::uint32_t value, void *) {
     if (index == 0) {
         static constexpr DiagnosticOutput modes[] = {DiagnosticOutput::Vofa, DiagnosticOutput::Log,
                                                      DiagnosticOutput::Off, DiagnosticOutput::SirinLink};
-        if (value < 4)
+        if (value < 4) {
             atomic_set(&output_mode, static_cast<atomic_val_t>(modes[value]));
+            if (value != 3) {
+                sirin_link.clearSubscriptions();
+            }
+        }
     } else if (index == 1 && value >= 5 && value <= 1000) {
         atomic_set(&output_period_ms, static_cast<atomic_val_t>(value));
     }
@@ -171,6 +175,12 @@ void diagnosticEvent(const device *dev, uart_event *event, void *) {
             if (byte == '\n') {
                 applyCommand(command_line, command_length);
                 command_length = 0;
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+                if (currentOutput() == DiagnosticOutput::SirinLink && i + 1 < event->data.rx.len) {
+                    (void)sirin_link.feed(bytes + i + 1, event->data.rx.len - (i + 1));
+                    break;
+                }
+#endif
             }
             else if (command_length < sizeof(command_line) - 1) {
                 command_line[command_length++] = byte;
@@ -480,20 +490,20 @@ bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample) {
 }
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
 void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, float value,
-                          std::uint64_t sample_time_us) {
-    sirin_link.publish(variable, value, sample_time_us);
+                          std::uint64_t sample_time_us, bool valid) {
+    sirin_link.publish(variable, value, sample_time_us, valid);
 }
 void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, std::int32_t value,
-                          std::uint64_t sample_time_us) {
-    sirin_link.publish(variable, value, sample_time_us);
+                          std::uint64_t sample_time_us, bool valid) {
+    sirin_link.publish(variable, value, sample_time_us, valid);
 }
 void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, std::uint32_t value,
-                          std::uint64_t sample_time_us) {
-    sirin_link.publish(variable, value, sample_time_us);
+                          std::uint64_t sample_time_us, bool valid) {
+    sirin_link.publish(variable, value, sample_time_us, valid);
 }
 void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, bool value,
-                          std::uint64_t sample_time_us) {
-    sirin_link.publish(variable, value, sample_time_us);
+                          std::uint64_t sample_time_us, bool valid) {
+    sirin_link.publish(variable, value, sample_time_us, valid);
 }
 std::uint32_t Diagnostics::linkRxErrors() const {
     return sirin_link.rxErrors();

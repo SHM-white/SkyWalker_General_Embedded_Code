@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 云台 | UART5 / DBUS | DR16 遥控，保留板上电气通路 |
 | 云台 | USART10 | 板间 UART，PE3 TX / PE2 RX，460800 8N1；DMAMUX 通道 12/13，TX/RX 请求 119/118 |
-| 云台 | UART7 | `diagnostic-uart`，PE8 TX / PE7 RX，115200 8N1；全局配置 TX/RX DMA 5/7，由诊断 worker 单独发送 |
+| 云台 | UART7 | `diagnostic-uart`，PE8 TX / PE7 RX，921600 8N1；全局配置 TX/RX DMA 5/7，由诊断 worker 单独发送 |
 | 云台 | CAN1 / CAN2 | 小 Yaw / Pitch 电机 |
 | 云台 | CAN3 | 外置头部 DM IMU（1 Mbps、主动四元数）；正式云台实例化该来源，板载 SPI BMI088 为载体航向来源 |
 | 云台 | PC15 | 外部 5 V 供电使能，启动时启用；仍须核对实物供电 |
@@ -49,7 +49,7 @@ DAPLink 目标连接尚未实查：当前候选是 UART7 PE8 TX 接 DAPLink RX�
 inline constexpr DiagnosticOutput diagnostic_output = DiagnosticOutput::Vofa;
 ```
 
-选择 `DiagnosticOutput::Log` 或 `DiagnosticOutput::Vofa` 后，用原工程命令重新编译和烧录；如果工程尚未启用诊断，也需要在工程配置中启用该 Kconfig。模式编入二进制并在本次运行期间固定，复位继续使用该固件模式。电脑端同一时刻只让串口终端或 VOFA 中一个程序占用 DAPLink COM 口，波特率统一为 115200。
+选择 `DiagnosticOutput::Log` 或 `DiagnosticOutput::Vofa` 后，用原工程命令重新编译和烧录；如果工程尚未启用诊断，也需要在工程配置中启用该 Kconfig。模式编入二进制并在本次运行期间固定，复位继续使用该固件模式。电脑端同一时刻只让串口终端或 VOFA 中一个程序占用 DAPLink COM 口，波特率统一为 921600（可用 115200 作为降级）。
 
 `base.conf` 关闭串口日志后台、console、shell 和启动 banner，启用专用日志后台。Log 模式把 `LOG_*` 与接入 Zephyr 日志的 `printk` 文本送入同一输出队列；Vofa 模式从初始化阶段丢弃这些文本，只发送 JustFloat，不因普通错误自动切回日志。以后新增错误路径也应使用这个输出策略，不能直接向 UART7 调用文本发送函数。
 

@@ -177,23 +177,29 @@ std::uint32_t SirinLink::txDrops() const {
     return static_cast<std::uint32_t>(atomic_get(&tx_drops_));
 }
 
-void SirinLink::publish(Variable variable, float value, std::uint64_t sample_time_us) {
+void SirinLink::clearSubscriptions() {
+    for (auto &subscription : subscriptions_) {
+        subscription = {};
+    }
+}
+
+void SirinLink::publish(Variable variable, float value, std::uint64_t sample_time_us, bool valid) {
     std::uint32_t bits;
     static_assert(sizeof(bits) == sizeof(value));
     std::memcpy(&bits, &value, sizeof(bits));
-    publishBits(variable, 1, bits, sample_time_us);
+    publishBits(variable, 1, bits, sample_time_us, valid);
 }
 
-void SirinLink::publish(Variable variable, std::int32_t value, std::uint64_t sample_time_us) {
-    publishBits(variable, 2, static_cast<std::uint32_t>(value), sample_time_us);
+void SirinLink::publish(Variable variable, std::int32_t value, std::uint64_t sample_time_us, bool valid) {
+    publishBits(variable, 2, static_cast<std::uint32_t>(value), sample_time_us, valid);
 }
 
-void SirinLink::publish(Variable variable, std::uint32_t value, std::uint64_t sample_time_us) {
-    publishBits(variable, 3, value, sample_time_us);
+void SirinLink::publish(Variable variable, std::uint32_t value, std::uint64_t sample_time_us, bool valid) {
+    publishBits(variable, 3, value, sample_time_us, valid);
 }
 
-void SirinLink::publish(Variable variable, bool value, std::uint64_t sample_time_us) {
-    publishBits(variable, 4, value, sample_time_us);
+void SirinLink::publish(Variable variable, bool value, std::uint64_t sample_time_us, bool valid) {
+    publishBits(variable, 4, value, sample_time_us, valid);
 }
 
 void SirinLink::setParameterValue(std::uint16_t index, std::uint32_t value) {
@@ -203,7 +209,7 @@ void SirinLink::setParameterValue(std::uint16_t index, std::uint32_t value) {
 }
 
 void SirinLink::publishBits(Variable variable, std::uint8_t type, std::uint32_t bits,
-                           std::uint64_t sample_time_us) {
+                           std::uint64_t sample_time_us, bool valid) {
     const auto index = static_cast<std::size_t>(variable);
     if (index >= kVariableCount || catalogEntry(index).type != type) {
         return;
@@ -214,7 +220,7 @@ void SirinLink::publishBits(Variable variable, std::uint8_t type, std::uint32_t 
     sample.bits = bits;
     sample.sample_time_us = sample_time_us;
     ++sample.sequence;
-    sample.valid = true;
+    sample.valid = valid;
     k_spin_unlock(&sample_lock_, key);
 }
 
@@ -552,9 +558,7 @@ Status SirinLink::handleSource(const Header &request, const std::uint8_t *payloa
         if (request.payload_size != hash_size) {
             return Status::BadLength;
         }
-        for (auto &subscription : subscriptions_) {
-            subscription = {};
-        }
+        clearSubscriptions();
     } else {
         if (request.payload_size < batch_header_size) {
             return Status::BadLength;
