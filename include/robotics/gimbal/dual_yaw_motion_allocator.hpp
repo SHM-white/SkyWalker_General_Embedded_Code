@@ -151,8 +151,10 @@ struct DualYawAllocatorOutput {
     bool big_saturated = false, travel_limited = false, tracking_limited = false;
     bool vision_mode = false;
     WaitReason reason = WaitReason::Command;
-    // Feasible world reference for a head-IMU attitude loop. The rate reflects
-    // the final protected joint command, including unavoidable passive motion.
+    // World-rate reference for a head-IMU attitude loop: the arbitrated active
+    // intent after its rate/acceleration limiting. Passive carrier motion (gyro
+    // bias, travel-limited following) is deliberately excluded so a caller
+    // integrating this rate keeps a true world-angle target.
     bool head_reference_valid = false;
     float head_angle_rad = 0, head_reference_rate_rad_s = 0;
 };

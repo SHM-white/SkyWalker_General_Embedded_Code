@@ -28,16 +28,15 @@ struct ShooterExecutionInputs {
     bool emergency_stop = false, clear_estop = false;
 };
 enum class DialControlMode : std::uint8_t {
-    Disabled,           // 拨盘组未使能（未请求/故障/停机）
-    Coasting,           // 已使能但不再暂存电流：自然滑停/待发
-    SingleVelocity,     // 单发定速脉冲（开环计时）
-    ContinuousVelocity, // 连发定速
+    Disabled,     // 拨盘组未使能（未请求/故障/停机）
+    Coasting,     // 已使能但不再暂存电流：自然滑停/待发
+    FeedVelocity, // 有供弹请求时按速度环定速转动（单发/连发同一套）
 };
 struct ShooterStatus {
     RunStatus friction{}, feed{};
-    // 单发定速脉冲期间和连发时 busy 为 true；自然滑停/待发时为 false。
+    // 有供弹请求、正在速度环驱动时 dial_busy 为 true；自然滑停/待发时为 false。
     bool friction_ready = false, dial_busy = false, jammed = false;
-    DialControlMode dial_mode = DialControlMode::Disabled;
+    DialControlMode dial_mode = DialControlMode::Disabled; // 速度环供弹、自然滑停或未使能。
     std::uint32_t last_event_id = 0;
     std::uint32_t last_accepted_event_id = 0, last_rejected_event_id = 0, active_single_event_id = 0;
     std::uint32_t accepted_single_events = 0, rejected_single_events = 0, completed_single_events = 0;
@@ -57,10 +56,6 @@ public:
     struct Config {
         // 调参：命令有效期 ms、原始输入有效期 us；不得靠重复读取缓存延长其年龄。
         std::uint32_t command_timeout_ms = 100;
-        // 调参：原始单击事件有效期，ms；延长会增加迟到点击的可接受时间，不由命令重发续期。
-        std::uint32_t event_timeout_ms = 100;
-        // 调参：冷启动单击等待摩擦轮提速与拨盘使能的最长保持时间，ms。
-        std::uint32_t single_spinup_timeout_ms = 2500;
         core::TimeUs source_timeout_us = 100000;
         // 调参：裁判输出许可、热量、云台执行状态有效期，ms；失效立即撤销供弹。
         std::uint32_t permission_timeout_ms = 300, heat_timeout_ms = 300, gimbal_timeout_ms = 100;
@@ -68,6 +63,9 @@ public:
         std::uint32_t friction_dwell_ms = 200;
         // 调参：连发无进展超时，ms；按机械响应设置，保留堵转保护。
         std::uint32_t jam_timeout_ms = 1500;
+        // 调参：视觉供弹请求消失后继续驱动的保持时间，ms；0 关闭。
+        // 只对 ControlSource::Vision 生效，用于桥接稀疏的视觉 fire_requested，手操点击不受影响。
+        std::uint32_t feed_hold_ms = 120;
         // 调参：最大允许控制间隔，us；不得超过 20000，超时停机且不追补错过的运动。
         core::TimeUs max_cycle_us = 20000;
         // 调参：摩擦目标/就绪容差，输出轴 rad/s；容差与 dwell 共同防止未就绪供弹。
@@ -76,10 +74,10 @@ public:
         std::array<float, 2> friction_direction{1, -1};
         // 调参：拨盘方向只能 ±1，每发机械分度为输出轴 rad；更换拨盘/减速比后重新标定。
         float dial_direction = 1, dial_step_rad = 0.7853982f;
-        // 调参：拨盘机构速度上限，输出轴 rad/s；单发定速，连发取射频×分度与此上限的较小值。
+        // 调参：拨盘速度上限，输出轴 rad/s；单发/连发都取射频×分度与此上限的较小值。
         float dial_speed_rad_s = 1.5707964f;
-        // 调参：连发进展/卡弹判定的位置容差 rad；接受单发前的停稳速度阈值 rad/s。
-        float dial_tolerance_rad = 0.03f, dial_settle_velocity_rad_s = 0.2f;
+        // 调参：连发进展/卡弹判定的位置容差，rad。
+        float dial_tolerance_rad = 0.03f;
         // 调参：停下后识别“已在一个分度”的相位容差，rad；须小于半个分度，实机标定。
         float dial_phase_tolerance_rad = 0.03f;
         // 调参：单轮热量/射频硬上限，裁判热量单位、Hz；不能通过放大上限绕过裁判许可。
@@ -117,14 +115,13 @@ private:
     ShooterStatus status_{};
     core::TimeUs previous_us_ = 0;
     std::uint64_t friction_good_since_ms_ = 0;
-    core::TimeUs single_started_us_ = 0;
     core::TimeUs progress_since_us_ = 0, heat_updated_us_ = 0;
+    core::TimeUs feed_request_us_ = 0;
     std::uint64_t dial_reference_ = 0;
     double dial_phase_origin_rad_ = 0, continuous_budget_end_rad_ = 0, progress_position_rad_ = 0;
-    float dial_velocity_limit_rad_s_ = 0, dial_acceleration_rad_s2_ = 0, dial_deceleration_rad_s2_ = 0;
-    core::TimeUs dial_single_us_ = 0;
+    float dial_velocity_limit_rad_s_ = 0, dial_deceleration_rad_s2_ = 0;
     float heat_model_ = 0;
-    std::uint32_t heat_sequence_ = 0, production_sequence_ = 0, pending_spinup_event_id_ = 0;
+    std::uint32_t heat_sequence_ = 0, production_sequence_ = 0;
     int configuration_error_ = 0;
     bool configured_ = false, begin_attempted_ = false, have_time_ = false;
     bool have_dial_reference_ = false, have_heat_model_ = false;

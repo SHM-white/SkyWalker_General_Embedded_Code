@@ -395,7 +395,11 @@ DualYawAllocatorOutput DualYawMotionAllocator::update(const DualYawAllocatorInpu
         travel_limited = true;
     }
     joint_position_plan_rad_ = joint_next;
-    const float reference_rate = carrier + c.joint_direction * joint_rate;
+    // 上层把这个值积分成手动世界角目标：只能用已仲裁的主动世界速率意图，
+    // 不能用 carrier+关节实测值。后者在静止锁存/行程受限时等于载体被动速率
+    // （含陀螺慢零偏，也包括回中项自己转出来的载体速度），会把世界角目标
+    // 一路带偏，小 Yaw 再追目标就形成越转越快的正反馈。
+    const float reference_rate = head_intent_.rate_rad_s;
     head_angle_plan_rad_ = std::remainder(head_angle_plan_rad_ + reference_rate * dt, kTwoPi);
     if ((in.head_angle_valid || vision) && c.head_angle_lead_max_rad > 0) {
         const float lead = std::clamp(std::remainder(head_angle_plan_rad_ - in.head_angle_measured_rad, kTwoPi),

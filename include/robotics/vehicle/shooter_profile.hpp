@@ -54,7 +54,7 @@ inline control::VelocityMotor::Config frictionMotorConfig() {
 inline control::VelocityMotor::Config dialMotorConfig() {
     control::VelocityMotor::Config c{};
     c.effort_unit = control::EffortUnit::Ampere;
-    // 拨盘只用速度环：单发按时间开环走一格，连发按射频给速度；停止后撤电流自然滑停。
+    // 拨盘只用速度环：单发/连发都按射频给速度；请求消失后撤电流自然滑停。
     // 调参：拨盘电流软上限，A；与摩擦轮独立，不能放大以掩盖机构卡滞。
     const float current_limit = std::min(3.0f, dial.effort_limit);
     // 调参：速度环误差 rad/s、输出 A；kp/ki 与积分限幅控制跟随、静摩擦补偿及饱和。
@@ -69,9 +69,9 @@ inline control::VelocityMotor::Config dialMotorConfig() {
                                  .deadband = 0.0f,
                                  .dt_min_s = 0.0002f,
                                  .dt_max_s = 0.020f};
-    // 调参：速度参考升/降斜率，rad/s²；上升斜率决定单发开环脉宽（一格覆盖时间），
-    // 下降斜率仍用于连发热量预留的保守停止距离；两者必须为正。
-    c.loop.reference_slew = {60, 60};
+    // 调参：速度参考升/降斜率，rad/s²。上升斜率决定“按下请求后多快有转速”（0→10 rad/s 约 20 ms），
+    // 不再是单发脉宽；下降斜率仍用于连发热量预留的保守停止距离。两者必须为正。
+    c.loop.reference_slew = {500, 60};
     c.loop.requested_velocity_abs_max_rad_s = dial.velocity_limit_rad_s;
     c.loop.effort_abs_max = current_limit;
     return c;
@@ -87,13 +87,14 @@ inline ShooterExecutor::Config shooterExecutionConfig(bool unloaded_relative = f
     c.dial_step_rad = dial_step_rad;
     c.dial_speed_rad_s = dial_speed_rad_s;
     c.heat_per_round = heat_per_round;
-    // 调参：连发进展/卡弹判定的位置容差 rad；接受单发前的停稳速度阈值 rad/s。
+    // 调参：连发进展/卡弹判定的位置容差，rad。
     c.dial_tolerance_rad = 0.03f;
-    c.dial_settle_velocity_rad_s = 0.2f;
     // 调参：下一分度相位容差 rad；先测无弹停转偏差，过大可能跨过尚未到达的分度。
     c.dial_phase_tolerance_rad = 0.03f;
     // 调参：连发无进展保护期限，ms；保留超时停机，不自动补发。
     c.jam_timeout_ms = 1500;
+    // 调参：视觉请求保持时间，ms；把稀疏的视觉 fire_requested 桥接成连续驱动，手操不受影响。
+    c.feed_hold_ms = 120;
     c.allow_relative_dial_reseed = unloaded_relative;
     return c;
 }
