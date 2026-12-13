@@ -6,9 +6,59 @@
 namespace skywalker::robotics::diagnostics {
 
 enum class Variable : std::uint16_t {
-    GimbalMode = 0, GimbalState, GimbalDtUs, YawAngle, YawTarget, YawRate,
-    PitchAngle, PitchTarget, JointAngle, JointRate, BigYawWorldRate,
-    CarrierHeading, CarrierRate, ImuAccelNorm, LinkRxErrors, LinkTxDrops,
+    GimbalMode = 0,
+    GimbalState,
+    GimbalDtUs,
+    YawAngle,
+    YawTarget,
+    YawRate,
+    PitchAngle,
+    PitchTarget,
+    JointAngle,
+    JointRate,
+    BigYawWorldRate,
+    CarrierHeading,
+    CarrierRate,
+    ImuAccelNorm,
+    LinkRxErrors,
+    LinkTxDrops,
+
+    PitchRate,
+    YawVelReq,
+    YawVelRef,
+    YawEffort,
+    PitchJoint,
+    PitchVelReq,
+    PitchVelRef,
+    PitchEffort,
+
+    MotorYawVel,
+    MotorYawCurrent,
+    MotorYawTemp,
+    MotorPitchVel,
+    MotorPitchTorque,
+    MotorPitchTemp,
+
+    BigYawTargetRate,
+    BigYawActualRate,
+    DualYawCenterErr,
+    DualYawCenterRate,
+    DualYawSlowRate,
+
+    GimbalSource,
+    GimbalReason,
+    GimbalError,
+    GimbalFlags,
+    GimbalEvents,
+    HeadImuReason,
+    PeerOnline,
+
+    ShooterFricLVel,
+    ShooterFricRVel,
+    ShooterDialVel,
+    VisionActive,
+
+    Count,
 };
 
 struct CatalogEntry {

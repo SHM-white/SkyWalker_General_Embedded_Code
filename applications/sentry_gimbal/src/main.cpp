@@ -835,30 +835,6 @@ int main() {
             }
         }
         endpoint.setStatus(status);
-#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
-        {
-            using skywalker::robotics::diagnostics::Variable;
-            const std::uint64_t sample_us = now_us;
-            diagnostics.publish(Variable::GimbalMode, static_cast<std::uint32_t>(input.command.mode), sample_us);
-            diagnostics.publish(Variable::GimbalState, static_cast<std::uint32_t>(status.state), sample_us);
-            diagnostics.publish(Variable::GimbalDtUs, static_cast<float>(dt_us), sample_us);
-            diagnostics.publish(Variable::YawAngle, head_usable ? head_euler.yaw : 0.0f, sample_us, head_usable);
-            diagnostics.publish(Variable::YawTarget, head_yaw_target_rad, sample_us);
-            diagnostics.publish(Variable::YawRate, head_usable ? head_yaw_rate_rad_s : 0.0f, sample_us, head_usable);
-            diagnostics.publish(Variable::PitchAngle, head_usable ? head_euler.pitch : 0.0f, sample_us, head_usable);
-            diagnostics.publish(Variable::PitchTarget, head_pitch_target_rad, sample_us);
-            diagnostics.publish(Variable::JointAngle, ys.feedback.position_rad, sample_us);
-            diagnostics.publish(Variable::JointRate, alloc_input.joint_rate_rad_s, sample_us);
-            diagnostics.publish(Variable::BigYawWorldRate, alloc_input.carrier_rate_rad_s, sample_us);
-            diagnostics.publish(Variable::CarrierHeading, heading.yaw_rad, sample_us);
-            diagnostics.publish(Variable::CarrierRate, heading.rate_rad_s, sample_us);
-            const auto &accel = carrier_snapshot.sample.accel_m_s2;
-            diagnostics.publish(Variable::ImuAccelNorm, accel.stamp.valid ? core::norm(accel.value) : 0.0f,
-                                sample_us, accel.stamp.valid);
-            diagnostics.publish(Variable::LinkRxErrors, diagnostics.linkRxErrors(), sample_us);
-            diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
-        }
-#endif
         const auto reason = !setup_ready || link_error || onboard_error || (vision_selected && head_error)
                                 ? installed::DiagnosticReason::InitFailed
                             // 遥控离线但已授权自主保持时不再报告链路故障。
@@ -939,23 +915,25 @@ int main() {
             }
             return events;
         };
-        response_events |= axisEvents(yaw_execution, yaw_target, yaw_executed, !cycle_invalid,
-                                      yaw_motor_config.loop.velocity.effort_abs_max, 0);
-        response_events |= axisEvents(pitch_execution, pitch_target, pitch_executed, !cycle_invalid,
-                                      pitch_motor_config.loop.velocity.effort_abs_max, 1);
+        std::uint32_t cycle_events = 0;
+        cycle_events |= axisEvents(yaw_execution, yaw_target, yaw_executed, !cycle_invalid,
+                                   yaw_motor_config.loop.velocity.effort_abs_max, 0);
+        cycle_events |= axisEvents(pitch_execution, pitch_target, pitch_executed, !cycle_invalid,
+                                   pitch_motor_config.loop.velocity.effort_abs_max, 1);
         if (allocation.travel_limited || (head_direct_active && vision_out.yaw_limit_clamped))
-            response_events |= 1u << 16;
+            cycle_events |= 1u << 16;
         if (input.command.source != response_previous_source || head_reference_changed || rate_session_changed)
-            response_events |= 1u << 17;
+            cycle_events |= 1u << 17;
         response_previous_source = input.command.source;
         if (cycle_invalid)
-            response_events |= 1u << 18;
+            cycle_events |= 1u << 18;
         if (!heading_fresh || (vision_selected && !head_ready))
-            response_events |= 1u << 19;
+            cycle_events |= 1u << 19;
         if (allocation.tracking_limited)
-            response_events |= 1u << 20;
+            cycle_events |= 1u << 20;
         if (allocation.big_saturated)
-            response_events |= 1u << 21;
+            cycle_events |= 1u << 21;
+        response_events |= cycle_events;
         const int cycle_error = status.error                      ? status.error
                                 : yaw_execution.error             ? yaw_execution.error
                                 : pitch_execution.error           ? pitch_execution.error
@@ -964,6 +942,110 @@ int main() {
         if (cycle_error)
             response_error = cycle_error;
         response_max_dt_us = std::max(response_max_dt_us, float(dt_us));
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+        {
+            using skywalker::robotics::diagnostics::Variable;
+            const std::uint64_t sample_us = now_us;
+
+            diagnostics.publish(Variable::GimbalMode, static_cast<std::uint32_t>(input.command.mode), sample_us);
+            diagnostics.publish(Variable::GimbalState, static_cast<std::uint32_t>(status.state), sample_us);
+            diagnostics.publish(Variable::GimbalDtUs, static_cast<float>(dt_us), sample_us);
+            diagnostics.publish(Variable::YawAngle, head_usable ? head_euler.yaw : 0.0f, sample_us, head_usable);
+            diagnostics.publish(Variable::YawTarget, head_direct_active ? head_yaw_target_rad : 0.0f, sample_us,
+                                head_direct_active);
+            diagnostics.publish(Variable::YawRate, head_usable ? head_yaw_rate_rad_s : 0.0f, sample_us, head_usable);
+            diagnostics.publish(Variable::PitchAngle, head_usable ? head_euler.pitch : 0.0f, sample_us, head_usable);
+            diagnostics.publish(Variable::PitchTarget, head_direct_active ? head_pitch_target_rad : 0.0f, sample_us,
+                                head_direct_active);
+            diagnostics.publish(Variable::JointAngle, joint_valid ? ys.feedback.position_rad : 0.0f, sample_us,
+                                joint_valid);
+            diagnostics.publish(Variable::JointRate, alloc_input.joint_rate_rad_s, sample_us,
+                                (head_usable && heading_fresh) || yaw_velocity_valid);
+            diagnostics.publish(Variable::BigYawWorldRate, alloc_input.carrier_rate_rad_s, sample_us,
+                                alloc_input.carrier_valid);
+            diagnostics.publish(Variable::CarrierHeading, heading_fresh ? heading.yaw_rad : 0.0f, sample_us,
+                                heading_fresh);
+            diagnostics.publish(Variable::CarrierRate, heading_fresh ? heading.rate_rad_s : 0.0f, sample_us,
+                                heading_fresh);
+            const auto &accel = carrier_snapshot.sample.accel_m_s2;
+            diagnostics.publish(Variable::ImuAccelNorm, accel.stamp.valid ? core::norm(accel.value) : 0.0f, sample_us,
+                                accel.stamp.valid);
+            diagnostics.publish(Variable::LinkRxErrors, diagnostics.linkRxErrors(), sample_us);
+            diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
+
+            diagnostics.publish(Variable::PitchRate, head_usable ? head_pitch_rate_rad_s : 0.0f, sample_us,
+                                head_usable);
+            diagnostics.publish(Variable::YawVelReq,
+                                yaw_executed ? yaw_execution.output.velocity_request_rad_s : 0.0f, sample_us,
+                                yaw_executed);
+            diagnostics.publish(Variable::YawVelRef,
+                                yaw_executed ? yaw_execution.output.velocity.velocity_reference_rad_s : 0.0f, sample_us,
+                                yaw_executed);
+            diagnostics.publish(Variable::YawEffort, yaw_executed ? yaw_execution.effort_command : 0.0f, sample_us,
+                                yaw_executed);
+            diagnostics.publish(Variable::PitchJoint, pitch_valid ? ps.feedback.position_rad : 0.0f, sample_us,
+                                pitch_valid);
+            diagnostics.publish(Variable::PitchVelReq,
+                                pitch_executed ? pitch_execution.output.velocity_request_rad_s : 0.0f, sample_us,
+                                pitch_executed);
+            diagnostics.publish(Variable::PitchVelRef,
+                                pitch_executed ? pitch_execution.output.velocity.velocity_reference_rad_s : 0.0f,
+                                sample_us, pitch_executed);
+            diagnostics.publish(Variable::PitchEffort, pitch_executed ? pitch_execution.effort_command : 0.0f,
+                                sample_us, pitch_executed);
+
+            const bool yaw_curr_valid = ys.feedback_fresh && bool(ys.feedback.valid & motor::FeedbackCurrent);
+            const bool yaw_temp_valid = ys.feedback_fresh && bool(ys.feedback.valid & motor::FeedbackTemperature);
+            const bool pitch_trq_valid = ps.feedback_fresh && bool(ps.feedback.valid & motor::FeedbackTorque);
+            const bool pitch_temp_valid = ps.feedback_fresh && bool(ps.feedback.valid & motor::FeedbackTemperature);
+            diagnostics.publish(Variable::MotorYawVel, yaw_velocity_valid ? ys.feedback.velocity_rad_s : 0.0f,
+                                sample_us, yaw_velocity_valid);
+            diagnostics.publish(Variable::MotorYawCurrent, yaw_curr_valid ? ys.feedback.current_a : 0.0f, sample_us,
+                                yaw_curr_valid);
+            diagnostics.publish(Variable::MotorYawTemp, yaw_temp_valid ? ys.feedback.temperature_c : 0.0f, sample_us,
+                                yaw_temp_valid);
+            diagnostics.publish(Variable::MotorPitchVel, pitch_velocity_valid ? ps.feedback.velocity_rad_s : 0.0f,
+                                sample_us, pitch_velocity_valid);
+            diagnostics.publish(Variable::MotorPitchTorque, pitch_trq_valid ? ps.feedback.torque_nm : 0.0f, sample_us,
+                                pitch_trq_valid);
+            diagnostics.publish(Variable::MotorPitchTemp, pitch_temp_valid ? ps.feedback.temperature_c : 0.0f,
+                                sample_us, pitch_temp_valid);
+
+            const bool big_target_valid = std::isfinite(response_big_yaw_rate);
+            diagnostics.publish(Variable::BigYawTargetRate, big_target_valid ? response_big_yaw_rate : 0.0f, sample_us,
+                                big_target_valid);
+            diagnostics.publish(Variable::BigYawActualRate, peer_feedback_valid ? feedback.actual_rate_rad_s : 0.0f,
+                                sample_us, peer_feedback_valid);
+            diagnostics.publish(Variable::DualYawCenterErr, allocation.enabled ? allocation.center_error_rad : 0.0f,
+                                sample_us, allocation.enabled);
+            diagnostics.publish(Variable::DualYawCenterRate, allocation.enabled ? allocation.center_rate_rad_s : 0.0f,
+                                sample_us, allocation.enabled);
+            diagnostics.publish(Variable::DualYawSlowRate, allocation.enabled ? allocation.slow_rate_rad_s : 0.0f,
+                                sample_us, allocation.enabled);
+
+            diagnostics.publish(Variable::GimbalSource, static_cast<std::uint32_t>(input.command.source), sample_us);
+            diagnostics.publish(Variable::GimbalReason, static_cast<std::uint32_t>(reason), sample_us);
+            diagnostics.publish(Variable::GimbalError, static_cast<std::int32_t>(cycle_error), sample_us);
+            diagnostics.publish(Variable::GimbalFlags, response_state, sample_us);
+            diagnostics.publish(Variable::GimbalEvents, cycle_events, sample_us);
+            diagnostics.publish(Variable::HeadImuReason, static_cast<std::uint32_t>(head_reason), sample_us);
+            diagnostics.publish(Variable::PeerOnline, peer_state.online, sample_us);
+
+            const auto fls = friction_left.snapshot();
+            const auto frs = friction_right.snapshot();
+            const auto ds = dial.snapshot();
+            const bool fl_vel_valid = fls.feedback_fresh && bool(fls.feedback.valid & motor::FeedbackVelocity);
+            const bool fr_vel_valid = frs.feedback_fresh && bool(frs.feedback.valid & motor::FeedbackVelocity);
+            const bool d_vel_valid = ds.feedback_fresh && bool(ds.feedback.valid & motor::FeedbackVelocity);
+            diagnostics.publish(Variable::ShooterFricLVel, fl_vel_valid ? fls.feedback.velocity_rad_s : 0.0f,
+                                sample_us, fl_vel_valid);
+            diagnostics.publish(Variable::ShooterFricRVel, fr_vel_valid ? frs.feedback.velocity_rad_s : 0.0f,
+                                sample_us, fr_vel_valid);
+            diagnostics.publish(Variable::ShooterDialVel, d_vel_valid ? ds.feedback.velocity_rad_s : 0.0f,
+                                sample_us, d_vel_valid);
+            diagnostics.publish(Variable::VisionActive, vision_active, sample_us);
+        }
+#endif
         const bool consumed = diagnostics.gimbalResponse(
             {.time_ms = now_ms,
              .state = response_state,

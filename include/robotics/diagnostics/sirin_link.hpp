@@ -51,7 +51,7 @@ private:
     static constexpr std::size_t kCacheSize = 4;
     static constexpr std::size_t kParameterCount = 2;
     static constexpr std::size_t kVariableCount =
-        static_cast<std::size_t>(Variable::LinkTxDrops) + 1;
+        static_cast<std::size_t>(Variable::Count);
 
     struct Sample {
         std::uint64_t sample_time_us = 0;
