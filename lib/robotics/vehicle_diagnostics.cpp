@@ -324,9 +324,14 @@ void outputTask(void *, void *, void *) {
             }
         }
         if (atomic_get(&rx_disabled) != 0) {
-            atomic_clear(&rx_disabled);
-            if (uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000) == 0)
+            // The driver may disable RX after an overrun/stop and not release every
+            // buffer. Clear the tracking bits before re-arming; otherwise the next
+            // UART_RX_BUF_REQUEST finds no free buffer and RX stalls until reboot.
+            atomic_clear(&rx_in_use);
+            if (uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000) == 0) {
+                atomic_clear(&rx_disabled);
                 atomic_set_bit(&rx_in_use, 0);
+            }
         }
     }
 }
