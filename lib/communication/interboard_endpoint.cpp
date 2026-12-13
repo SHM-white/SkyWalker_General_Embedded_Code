@@ -269,6 +269,7 @@ void InterBoardEndpoint::serviceOnce(std::uint64_t now, bool live_clock) {
     }
     if (!boot_id_)
         boot_id_ = sys_rand64_get() | 1ULL;
+    link_.setLocalBootId(boot_id_);
     // Advance backend recovery even when no application message can be sent.
     const int serviced = transport_.service(now);
     bool transport_ready = serviced == 0;

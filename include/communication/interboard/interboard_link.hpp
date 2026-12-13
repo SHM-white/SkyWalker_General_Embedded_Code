@@ -14,6 +14,9 @@ public:
         referee_handler_ = handler;
         referee_context_ = context;
     }
+    void setLocalBootId(std::uint64_t boot_id) {
+        local_boot_id_ = boot_id;
+    }
     void discardPartial() {
         parser_.discardPartial();
     }
@@ -59,6 +62,7 @@ private:
     std::array<std::uint64_t, 8> retired_boots_{};
     std::size_t retired_count_ = 0; // Full history fails closed until local reboot.
     std::uint32_t rejected_ = 0;
+    std::uint64_t local_boot_id_ = 0;
     RefereeHandler referee_handler_ = nullptr;
     void *referee_context_ = nullptr;
 };

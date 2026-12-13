@@ -52,9 +52,11 @@ void InterBoardLink::accept(const FrameMeta &m, const std::uint8_t *p, std::size
     case MessageId::ChassisControl: {
         RemoteChassisControl c{};
         ret = InterBoardCodec::decodeChassisControl(m, p, n, c);
+        if (ret == 0 && local_boot_id_ && c.receiver_boot_id != local_boot_id_)
+            ret = -ESTALE;
         // Repeated transport frames must not renew the producer's command age.
-        if (ret == 0 &&
-            (!control_.stamp.valid || sequenceAfter(c.command.stamp.sequence, control_.command.stamp.sequence)))
+        else if (ret == 0 &&
+                 (!control_.stamp.valid || sequenceAfter(c.command.stamp.sequence, control_.command.stamp.sequence)))
             control_ = c;
         break;
     }
@@ -67,7 +69,8 @@ void InterBoardLink::accept(const FrameMeta &m, const std::uint8_t *p, std::size
     case MessageId::OperatorControl: {
         OperatorControl c{};
         ret = InterBoardCodec::decodeOperatorControl(m, p, n, c);
-        if (ret == 0 && c.sender_boot_id == heartbeat_.sender_boot_id)
+        if (ret == 0 && c.sender_boot_id == heartbeat_.sender_boot_id &&
+            (!local_boot_id_ || c.receiver_boot_id == local_boot_id_))
             operator_control_ = c;
         else if (ret == 0)
             ret = -ESTALE;
@@ -76,9 +79,11 @@ void InterBoardLink::accept(const FrameMeta &m, const std::uint8_t *p, std::size
     case MessageId::BigYawRequest: {
         BigYawRequest r{};
         ret = InterBoardCodec::decodeBigYawRequest(m, p, n, r);
+        if (ret == 0 && local_boot_id_ && r.receiver_boot_id != local_boot_id_)
+            ret = -ESTALE;
         // Use the request producer sequence, not the transport frame sequence.
-        if (ret == 0 &&
-            (!big_yaw_request_.stamp.valid || sequenceAfter(r.stamp.sequence, big_yaw_request_.stamp.sequence)))
+        else if (ret == 0 &&
+                 (!big_yaw_request_.stamp.valid || sequenceAfter(r.stamp.sequence, big_yaw_request_.stamp.sequence)))
             big_yaw_request_ = r;
         else if (ret == 0 && r.mode == BigYawMode::Disabled && r.stamp.sequence == big_yaw_request_.stamp.sequence) {
             // A newer wire frame may revoke the same producer request. Do not
@@ -92,6 +97,8 @@ void InterBoardLink::accept(const FrameMeta &m, const std::uint8_t *p, std::size
     case MessageId::GimbalImuYaw: {
         GimbalImuYaw t{};
         ret = InterBoardCodec::decodeGimbalImuYaw(m, p, n, t);
+        if (!ret && local_boot_id_ && t.receiver_boot_id != local_boot_id_)
+            ret = -ESTALE;
         // 0x0404 不带发送方身份，只能用当前心跳会话绑定。
         if (!ret)
             t.sender_boot_id = heartbeat_.sender_boot_id;
