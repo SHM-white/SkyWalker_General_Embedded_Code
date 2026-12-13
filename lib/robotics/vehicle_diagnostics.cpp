@@ -30,7 +30,9 @@ struct Packet {
     // SirinLink wire frames can reach the 500-byte protocol maximum.
     std::uint8_t data[512]{};
 };
-K_MSGQ_DEFINE(diagnostic_queue, sizeof(Packet), 8, 4);
+K_MSGQ_DEFINE(control_queue, sizeof(Packet), 8, 4);
+K_MSGQ_DEFINE(diagnostic_queue, sizeof(Packet), 16, 4);
+K_SEM_DEFINE(tx_ready, 0, K_SEM_MAX_LIMIT);
 atomic_t dropped_packets = 0;
 int output_error = -EAGAIN;
 
@@ -57,7 +59,7 @@ bool textEnabled() {
 static_assert(!IS_ENABLED(CONFIG_DCACHE) || IS_ENABLED(CONFIG_NOCACHE_MEMORY),
               "diagnostic DMA buffers require CONFIG_NOCACHE_MEMORY when DCACHE is enabled");
 alignas(32) std::uint8_t tx_buffer[512] __nocache;
-alignas(32) std::uint8_t rx_buffers[2][64] __nocache;
+alignas(32) std::uint8_t rx_buffers[2][256] __nocache;
 K_SEM_DEFINE(tx_done, 0, 1);
 atomic_t rx_in_use = 0;
 atomic_t rx_disabled = 0;
@@ -220,10 +222,15 @@ bool enqueueWire(const std::uint8_t *bytes, std::size_t size) {
     packet.size = size;
     packet.wire = true;
     std::memcpy(packet.data, bytes, size);
-    if (k_msgq_put(&diagnostic_queue, &packet, K_NO_WAIT) != 0) {
+    // SirinLink Response frames (kind == 1: wire[2]=0xA5, wire[3]=0x02, wire[4]=1)
+    // use a dedicated priority queue so high-rate telemetry cannot starve HELLO/QOS/LIST.
+    const bool is_response = size >= 5 && bytes[2] == 0xA5 && bytes[3] == 0x02 && bytes[4] == 1;
+    k_msgq *queue = is_response ? &control_queue : &diagnostic_queue;
+    if (k_msgq_put(queue, &packet, K_NO_WAIT) != 0) {
         atomic_inc(&dropped_packets);
         return false;
     }
+    k_sem_give(&tx_ready);
     return true;
 }
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
@@ -244,6 +251,7 @@ bool enqueue(const std::uint8_t *bytes, std::size_t size) {
         atomic_inc(&dropped_packets);
         return false;
     }
+    k_sem_give(&tx_ready);
     return true;
 }
 int textOutput(std::uint8_t *bytes, std::size_t size, void *) {
@@ -272,6 +280,20 @@ const log_backend_api diagnostic_backend_api{
 };
 LOG_BACKEND_DEFINE(vehicle_diagnostic_backend, diagnostic_backend_api, true);
 
+bool armRx() {
+    atomic_clear(&rx_disabled);
+    // Mark buffer 0 in use before uart_rx_enable(): STM32 async UART invokes
+    // UART_RX_BUF_REQUEST synchronously inside uart_rx_enable(), so leaving
+    // bit 0 clear causes both active and next DMA buffers to alias rx_buffers[0].
+    atomic_set(&rx_in_use, BIT(0));
+    const int rx = uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000);
+    if (rx == 0 || rx == -EBUSY)
+        return true;
+    atomic_clear(&rx_in_use);
+    atomic_set(&rx_disabled, 1);
+    return false;
+}
+
 int initializeOutput() {
     output_error = device_is_ready(diagnostic_uart) ? 0 : -ENODEV;
     if (output_error != 0)
@@ -281,11 +303,7 @@ int initializeOutput() {
     // API keep the old polled path, which is acceptable on DMA-less boards.
     if (uart_callback_set(diagnostic_uart, diagnosticEvent, nullptr) == 0) {
         async_tx = true;
-        const int rx = uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000);
-        if (rx == 0 || rx == -EBUSY)
-            atomic_set_bit(&rx_in_use, 0);
-        else
-            atomic_set(&rx_disabled, 1);
+        (void)armRx();
     }
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
     // The engine only runs in SirinLink mode; feed() checks running().
@@ -297,8 +315,11 @@ SYS_INIT(initializeOutput, POST_KERNEL, 99);
 void outputTask(void *, void *, void *) {
     Packet packet{};
     for (;;) {
+        (void)k_sem_take(&tx_ready, K_MSEC(100));
         const auto mode = currentOutput();
-        if (k_msgq_get(&diagnostic_queue, &packet, K_MSEC(100)) == 0 && output_error == 0 &&
+        const bool have_packet = (k_msgq_get(&control_queue, &packet, K_NO_WAIT) == 0) ||
+                                 (k_msgq_get(&diagnostic_queue, &packet, K_NO_WAIT) == 0);
+        if (have_packet && output_error == 0 &&
             (packet.wire || (mode != DiagnosticOutput::Off && mode != DiagnosticOutput::SirinLink))) {
             if (async_tx) {
                 k_sem_reset(&tx_done);
@@ -324,14 +345,7 @@ void outputTask(void *, void *, void *) {
             }
         }
         if (atomic_get(&rx_disabled) != 0) {
-            // The driver may disable RX after an overrun/stop and not release every
-            // buffer. Clear the tracking bits before re-arming; otherwise the next
-            // UART_RX_BUF_REQUEST finds no free buffer and RX stalls until reboot.
-            atomic_clear(&rx_in_use);
-            if (uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000) == 0) {
-                atomic_clear(&rx_disabled);
-                atomic_set_bit(&rx_in_use, 0);
-            }
+            (void)armRx();
         }
     }
 }

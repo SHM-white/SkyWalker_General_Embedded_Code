@@ -345,6 +345,9 @@ Status SirinLink::handleSystem(const Header &request, const std::uint8_t *payloa
         if (request.payload_size != 0) {
             return Status::BadLength;
         }
+        // Clear any subscriptions left over from a previous session so telemetry
+        // does not flood the serial bridge during reconnect/catalog sync.
+        clearSubscriptions();
         body[0] = 2;
         body[1] = 0;
         writeLe16(body + 2, kMaxPayload);
