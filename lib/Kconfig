@@ -169,6 +169,19 @@ config SKYWALKER_SIRIN_LINK
     help
         Enable the threaded SirinLink V2 SYSTEM service engine.
 
+choice SKYWALKER_SIRIN_LINK_CATALOG
+    prompt "SirinLink V2 variable catalog profile"
+    depends on SKYWALKER_SIRIN_LINK
+    default SKYWALKER_SIRIN_LINK_CATALOG_GIMBAL
+
+config SKYWALKER_SIRIN_LINK_CATALOG_GIMBAL
+    bool "Sentry gimbal catalog"
+
+config SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS
+    bool "Sentry chassis catalog"
+
+endchoice
+
 config SKYWALKER_ROBOTICS_COMMAND
     bool "Manual mapper and command arbitration"
     default y

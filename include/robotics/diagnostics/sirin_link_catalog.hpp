@@ -5,6 +5,68 @@
 
 namespace skywalker::robotics::diagnostics {
 
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS)
+enum class Variable : std::uint16_t {
+    ChassisMode = 0,
+    ChassisState,
+    ChassisReason,
+    ChassisError,
+    ChassisDtUs,
+    ChassisVxCmd,
+    ChassisVyCmd,
+    ChassisWzCmd,
+
+    BigYawState,
+    BigYawReason,
+    BigYawGate,
+    BigYawArmed,
+    BigYawWorldTarget,
+    BigYawJointTarget,
+    BigYawStagedRate,
+    BigYawActualRate,
+    BigYawHeadingTarget,
+    BigYawHeadingErr,
+    BigYawRateIntegral,
+    BigYawEncoderRaw,
+    BigYawEncoderUnwrapped,
+    BigYawStopCount,
+    BigYawCaptureCount,
+
+    MotorBigYawTorque,
+    MotorBigYawTemp,
+    MotorBigYawState,
+    MotorBigYawDriveStatus,
+    MotorBigYawFault,
+
+    SwerveSteer0Angle,
+    SwerveSteer1Angle,
+    SwerveSteer2Angle,
+    SwerveSteer3Angle,
+    SwerveDrive0Vel,
+    SwerveDrive1Vel,
+    SwerveDrive2Vel,
+    SwerveDrive3Vel,
+    SwerveDrive0Curr,
+    SwerveDrive1Curr,
+    SwerveDrive2Curr,
+    SwerveDrive3Curr,
+
+    ImuBodyGyroZ,
+    ImuBodyAccelNorm,
+    PeerOnline,
+    PeerGimbalYaw,
+    PeerGimbalRate,
+    PeerReqAgeMs,
+    RefereeOnline,
+    RefereeChassisPower,
+    RefereePowerLimit,
+    RefereeBufferEnergy,
+    LinkRxErrors,
+    LinkTxDrops,
+
+    Count,
+};
+#else
 enum class Variable : std::uint16_t {
     GimbalMode = 0,
     GimbalState,
@@ -60,6 +122,7 @@ enum class Variable : std::uint16_t {
 
     Count,
 };
+#endif
 
 struct CatalogEntry {
     const char *name;

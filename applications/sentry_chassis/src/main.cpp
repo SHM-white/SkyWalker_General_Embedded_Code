@@ -15,6 +15,9 @@
 #include <robotics/vehicle/big_yaw_profile.hpp>
 #include <robotics/vehicle/chassis_profile.hpp>
 #include <robotics/vehicle/diagnostics.hpp>
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+#include <robotics/diagnostics/sirin_link_catalog.hpp>
+#endif
 #include <robotics/vehicle/led_status.hpp>
 #include <drivers/led/status_led.hpp>
 #include <zephyr/drivers/regulator.h>
@@ -360,6 +363,114 @@ int main() {
                             .extra1 = float(unsigned(have_big_stop ? last_big_stop_gate : big_gate)),
                             .extended = true,
                             .extension = trace});
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+        {
+            using skywalker::robotics::diagnostics::Variable;
+            const std::uint64_t sample_us = now_us;
+
+            diagnostics.publish(Variable::ChassisMode, static_cast<std::uint32_t>(input.command.mode), sample_us);
+            diagnostics.publish(Variable::ChassisState, static_cast<std::uint32_t>(status.state), sample_us);
+            diagnostics.publish(Variable::ChassisReason, static_cast<std::uint32_t>(reason), sample_us);
+            diagnostics.publish(Variable::ChassisError, static_cast<std::int32_t>(execution_error), sample_us);
+            diagnostics.publish(Variable::ChassisDtUs, static_cast<float>(dt_us), sample_us);
+            diagnostics.publish(Variable::ChassisVxCmd, input.command.vx_m_s, sample_us);
+            diagnostics.publish(Variable::ChassisVyCmd, input.command.vy_m_s, sample_us);
+            diagnostics.publish(Variable::ChassisWzCmd, input.command.wz_rad_s, sample_us);
+
+            const bool heading_init = heading_follower.initialized();
+            const bool staged_valid = big_axis.nativeVelocityStaged();
+            diagnostics.publish(Variable::BigYawState, static_cast<std::uint32_t>(big_status.state), sample_us);
+            diagnostics.publish(Variable::BigYawReason, static_cast<std::uint32_t>(big_status.reason), sample_us);
+            diagnostics.publish(Variable::BigYawGate, static_cast<std::uint32_t>(big_gate), sample_us);
+            diagnostics.publish(Variable::BigYawArmed, feedback.armed, sample_us);
+            diagnostics.publish(Variable::BigYawWorldTarget, rx.big_yaw_request.target_rate_rad_s, sample_us,
+                                rx.big_yaw_request.stamp.valid);
+            diagnostics.publish(Variable::BigYawJointTarget, big_input.request.target_rate_rad_s, sample_us,
+                                rx.big_yaw_request.stamp.valid);
+            diagnostics.publish(Variable::BigYawStagedRate, staged_valid ? big_axis.stagedJointRateRadS() : 0.0f,
+                                sample_us, staged_valid);
+            diagnostics.publish(Variable::BigYawActualRate, feedback.valid ? feedback.actual_rate_rad_s : 0.0f,
+                                sample_us, feedback.valid);
+            diagnostics.publish(Variable::BigYawHeadingTarget,
+                                heading_init ? heading_follower.targetHeadingRad() : 0.0f, sample_us, heading_init);
+            diagnostics.publish(Variable::BigYawHeadingErr, heading_init ? heading_follower.headingErrorRad() : 0.0f,
+                                sample_us, heading_init);
+            diagnostics.publish(Variable::BigYawRateIntegral, heading_follower.rateIntegralRadS(), sample_us);
+            diagnostics.publish(Variable::BigYawEncoderRaw,
+                                big_motor.native_position_valid ? big_motor.native_position_rad : 0.0f, sample_us,
+                                big_motor.native_position_valid);
+            diagnostics.publish(Variable::BigYawEncoderUnwrapped,
+                                big_motor.native_unwrapped_position_valid
+                                    ? static_cast<float>(big_motor.native_unwrapped_position_rad)
+                                    : 0.0f,
+                                sample_us, big_motor.native_unwrapped_position_valid);
+            diagnostics.publish(Variable::BigYawStopCount, big_stop_count, sample_us);
+            diagnostics.publish(Variable::BigYawCaptureCount, static_cast<std::uint32_t>(hd.capture_count), sample_us);
+
+            const bool big_trq_valid =
+                big_motor.feedback_fresh && bool(big_motor.feedback.valid & motor::FeedbackTorque);
+            const bool big_temp_valid =
+                big_motor.feedback_fresh && bool(big_motor.feedback.valid & motor::FeedbackTemperature);
+            diagnostics.publish(Variable::MotorBigYawTorque, big_trq_valid ? big_motor.feedback.torque_nm : 0.0f,
+                                sample_us, big_trq_valid);
+            diagnostics.publish(Variable::MotorBigYawTemp, big_temp_valid ? big_motor.feedback.temperature_c : 0.0f,
+                                sample_us, big_temp_valid);
+            diagnostics.publish(Variable::MotorBigYawState, static_cast<std::uint32_t>(big_motor.state), sample_us);
+            diagnostics.publish(Variable::MotorBigYawDriveStatus,
+                                big_motor.native_drive_status_valid ? big_motor.native_drive_status : 0u, sample_us,
+                                big_motor.native_drive_status_valid);
+            diagnostics.publish(Variable::MotorBigYawFault, static_cast<std::uint32_t>(big_motor.last_fault.reason),
+                                sample_us);
+
+            const motor::MotorSnapshot steer_snaps[4] = {s0.snapshot(), s1.snapshot(), s2.snapshot(), s3.snapshot()};
+            const motor::MotorSnapshot drive_snaps[4] = {d0.snapshot(), d1.snapshot(), d2.snapshot(), d3.snapshot()};
+            constexpr Variable steer_vars[4] = {Variable::SwerveSteer0Angle, Variable::SwerveSteer1Angle,
+                                                Variable::SwerveSteer2Angle, Variable::SwerveSteer3Angle};
+            constexpr Variable drive_vel_vars[4] = {Variable::SwerveDrive0Vel, Variable::SwerveDrive1Vel,
+                                                    Variable::SwerveDrive2Vel, Variable::SwerveDrive3Vel};
+            constexpr Variable drive_curr_vars[4] = {Variable::SwerveDrive0Curr, Variable::SwerveDrive1Curr,
+                                                     Variable::SwerveDrive2Curr, Variable::SwerveDrive3Curr};
+            for (std::size_t i = 0; i < 4; ++i) {
+                const bool s_ok = steer_snaps[i].feedback_fresh &&
+                                  bool(steer_snaps[i].feedback.valid & motor::FeedbackPosition);
+                const bool dv_ok = drive_snaps[i].feedback_fresh &&
+                                   bool(drive_snaps[i].feedback.valid & motor::FeedbackVelocity);
+                const bool dc_ok = drive_snaps[i].feedback_fresh &&
+                                   bool(drive_snaps[i].feedback.valid & motor::FeedbackCurrent);
+                diagnostics.publish(steer_vars[i], s_ok ? steer_snaps[i].feedback.position_rad : 0.0f, sample_us, s_ok);
+                diagnostics.publish(drive_vel_vars[i], dv_ok ? drive_snaps[i].feedback.velocity_rad_s : 0.0f, sample_us,
+                                    dv_ok);
+                diagnostics.publish(drive_curr_vars[i], dc_ok ? drive_snaps[i].feedback.current_a : 0.0f, sample_us,
+                                    dc_ok);
+            }
+
+            const bool body_gyro_ok = body_snapshot.state == imu::State::Running &&
+                                      core::fresh(body_snapshot.sample.gyro_rad_s.stamp, now_us, 50000);
+            const auto &body_accel = body_snapshot.sample.accel_m_s2;
+            diagnostics.publish(Variable::ImuBodyGyroZ,
+                                body_gyro_ok ? body_snapshot.sample.gyro_rad_s.value.z : 0.0f, sample_us, body_gyro_ok);
+            diagnostics.publish(Variable::ImuBodyAccelNorm,
+                                body_accel.stamp.valid ? core::norm(body_accel.value) : 0.0f, sample_us,
+                                body_accel.stamp.valid);
+            diagnostics.publish(Variable::PeerOnline, rx.online, sample_us);
+            diagnostics.publish(Variable::PeerGimbalYaw, rx.gimbal_imu.valid ? rx.gimbal_imu.yaw_rad : 0.0f, sample_us,
+                                rx.gimbal_imu.valid);
+            diagnostics.publish(Variable::PeerGimbalRate, rx.gimbal_imu.valid ? rx.gimbal_imu.yaw_rate_rad_s : 0.0f,
+                                sample_us, rx.gimbal_imu.valid);
+            diagnostics.publish(Variable::PeerReqAgeMs, age(rx.big_yaw_request.stamp, now_ms), sample_us);
+            const bool ref_pwr_ok = referee_state.online && referee_state.power.stamp.valid;
+            const bool ref_lim_ok = referee_state.online && referee_state.power.limit_stamp.valid;
+            diagnostics.publish(Variable::RefereeOnline, referee_state.online, sample_us);
+            diagnostics.publish(Variable::RefereeChassisPower,
+                                ref_pwr_ok ? referee_state.power.chassis_power_w : 0.0f, sample_us, ref_pwr_ok);
+            diagnostics.publish(Variable::RefereePowerLimit,
+                                ref_lim_ok ? referee_state.power.chassis_power_limit_w : 0.0f, sample_us, ref_lim_ok);
+            diagnostics.publish(Variable::RefereeBufferEnergy,
+                                ref_pwr_ok ? referee_state.power.buffer_energy_j : 0.0f, sample_us, ref_pwr_ok);
+            diagnostics.publish(Variable::LinkRxErrors, diagnostics.linkRxErrors(), sample_us);
+            diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
+        }
+#endif
 #endif
         deadline += period;
         const auto ticks = k_uptime_ticks();
