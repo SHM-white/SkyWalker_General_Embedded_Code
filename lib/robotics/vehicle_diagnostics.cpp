@@ -324,7 +324,7 @@ void outputTask(void *, void *, void *) {
             if (async_tx) {
                 k_sem_reset(&tx_done);
                 std::memcpy(tx_buffer, packet.data, packet.size);
-                const int started = uart_tx(diagnostic_uart, tx_buffer, packet.size, 100000);
+                const int started = uart_tx(diagnostic_uart, tx_buffer, packet.size, SYS_FOREVER_US);
                 if (started == 0) {
                     if (k_sem_take(&tx_done, K_MSEC(250)) != 0) {
                         (void)uart_tx_abort(diagnostic_uart);
