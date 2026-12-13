@@ -65,6 +65,8 @@ constexpr CatalogEntry kCatalog[] = {
     {"referee.buffer_energy",    "J",     kFloat32, 4,   50},
     {"link.rx_errors",           "-",     kUint32,  4,   50},
     {"link.tx_drops",            "-",     kUint32,  4,   50},
+    {"peer.crc_errors",          "-",     kUint32,  4,   50},
+    {"peer.rejected_frames",     "-",     kUint32,  4,   50},
 };
 #else
 constexpr CatalogEntry kCatalog[] = {
@@ -119,6 +121,8 @@ constexpr CatalogEntry kCatalog[] = {
     {"shooter.fric_r_vel",   "rad/s", kFloat32, 4,  200},
     {"shooter.dial_vel",     "rad/s", kFloat32, 4,  200},
     {"vision.active",        "-",     kBool,    1,  100},
+    {"peer.crc_errors",      "-",     kUint32,  4,   50},
+    {"peer.rejected_frames", "-",     kUint32,  4,   50},
 };
 #endif
 constexpr std::size_t kCatalogSize = sizeof(kCatalog) / sizeof(kCatalog[0]);

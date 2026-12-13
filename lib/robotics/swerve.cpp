@@ -176,7 +176,10 @@ int SwerveModule::drive(const ModuleFeedback &f, float dt, ModuleOutput &out) {
     }
     const bool initialize = !drive_history_valid_ || f.drive_enable_generation != observed_drive_enable_generation_;
     if (initialize) {
-        const int ret = control_motor_velocity_reset(&drive_, f.drive_velocity_rad_s, 0);
+        const float initial_ref = std::clamp(f.drive_velocity_rad_s,
+                                             -config_.drive.requested_velocity_abs_max_rad_s,
+                                             config_.drive.requested_velocity_abs_max_rad_s);
+        const int ret = control_motor_velocity_reset(&drive_, f.drive_velocity_rad_s, initial_ref);
         if (ret < 0)
             return ret;
         observed_drive_enable_generation_ = f.drive_enable_generation;

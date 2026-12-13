@@ -167,13 +167,19 @@ int main() {
                                                                  : big_yaw_timing.feedback_timeout_ms;
         const bool encoder_valid = isFresh({yaw_feedback.feedback.timestamp_ms, 1,
                                            yaw_feedback.native_unwrapped_position_valid}, now_ms, encoder_timeout_ms);
+        const bool body_gyro_fresh = body_snapshot.state == imu::State::Running &&
+                                     core::fresh(body_snapshot.sample.gyro_rad_s.stamp, now_us, 50000) &&
+                                     std::isfinite(body_snapshot.sample.gyro_rad_s.value.z);
+        const float spin_rate_for_lead = body_gyro_fresh ? body_snapshot.sample.gyro_rad_s.value.z
+                                                         : input.command.wz_rad_s;
         input.command = referenceV4ChassisToBody(input.command, encoder_valid,
                                                  yaw_feedback.native_unwrapped_position_rad,
                                                  installed::reference_big_yaw_forward_zero_rad,
                                                  installed::reference_big_yaw.direction,
                                                  installed::reference_big_yaw.gear_ratio,
                                                  installed::chassis_spin_forward_scale,
-                                                 installed::chassis_spin_lateral_scale);
+                                                 installed::chassis_spin_lateral_scale,
+                                                 spin_rate_for_lead * installed::chassis_spin_heading_lead_s);
         input.command = motion.update(input.command, body_sample, rx.gimbal_imu, rx.local_boot_id,
                                       input.command.mode == ChassisMode::Disabled, now_ms, rx.peer);
         input.transport_ready = steer_error == 0 && drive_error == 0 && chassis_error == 0 && power_error == 0 &&
@@ -469,6 +475,8 @@ int main() {
                                 ref_pwr_ok ? referee_state.power.buffer_energy_j : 0.0f, sample_us, ref_pwr_ok);
             diagnostics.publish(Variable::LinkRxErrors, diagnostics.linkRxErrors(), sample_us);
             diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
+            diagnostics.publish(Variable::PeerCrcErrors, rx.parser_stats.crc_errors, sample_us);
+            diagnostics.publish(Variable::PeerRejectedFrames, rx.rejected_frames, sample_us);
         }
 #endif
 #endif

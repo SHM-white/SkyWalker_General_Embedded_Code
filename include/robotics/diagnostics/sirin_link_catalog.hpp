@@ -63,6 +63,8 @@ enum class Variable : std::uint16_t {
     RefereeBufferEnergy,
     LinkRxErrors,
     LinkTxDrops,
+    PeerCrcErrors,
+    PeerRejectedFrames,
 
     Count,
 };
@@ -119,6 +121,8 @@ enum class Variable : std::uint16_t {
     ShooterFricRVel,
     ShooterDialVel,
     VisionActive,
+    PeerCrcErrors,
+    PeerRejectedFrames,
 
     Count,
 };

@@ -99,10 +99,10 @@ inline constexpr std::array<MotorCalibration, 4> legacy_steer{{
 }};
 // Preserve the original direction of each motor ID; reconfirm after remounting.
 inline constexpr std::array<MotorCalibration, 4> legacy_wheel{{
-    {1, 0, wheel_gear_ratio, -1, 20.0f, 40, 0}, // FL
-    {4, 0, wheel_gear_ratio, 1, 20.0f, 40, 0},  // FR
-    {2, 0, wheel_gear_ratio, 1, 20.0f, 40, 0},  // RL
-    {3, 0, wheel_gear_ratio, -1, 20.0f, 40, 0}, // RR
+    {1, 0, wheel_gear_ratio, -1, 20.0f, 50, 0}, // FL
+    {4, 0, wheel_gear_ratio, 1, 20.0f, 50, 0},  // FR
+    {2, 0, wheel_gear_ratio, 1, 20.0f, 50, 0},  // RL
+    {3, 0, wheel_gear_ratio, -1, 20.0f, 50, 0}, // RR
 
 }};
 // Source: JJL0612/sentry_onlychassis 7c7e870 (2026-10-28), NOT a new measurement.
@@ -167,6 +167,8 @@ inline constexpr float manual_max_vx_m_s = 1.0f, manual_max_vy_m_s = 1.0f, manua
 inline constexpr float manual_max_gimbal_yaw_rate_rad_s = 3.0f, manual_max_gimbal_pitch_rate_rad_s = 3.0f;
 // 调参：小陀螺边平移的参考倍率；0..1。
 inline constexpr float chassis_spin_forward_scale = 1.0f, chassis_spin_lateral_scale = 1.0f;
+// 调参：小陀螺平移坐标变换的旋转相位超前补偿时间（秒），用于抵消舵向/驱动执行滞后。
+inline constexpr float chassis_spin_heading_lead_s = 0.04f;
 
 // ======================= 变速小陀螺 =======================
 // 调参入口就是下面的 spinRateCurveRadS()：它是纯函数，输入“本次开启小陀螺后的
@@ -201,7 +203,7 @@ static_assert(positive(spin_rate_max_rad_s) && spin_modulation_hz > 0 && spin_mi
 inline constexpr float chassis_zero_speed_epsilon_m_s = 0.01f, chassis_resume_speed_m_s = 0.02f;
 // 调参：底盘运动适配器的车体 wz 上限、舵向目标速率和驱动/舵向参考斜率。
 inline constexpr float chassis_max_wz_rad_s = 10.0f, chassis_steer_speed_rad_s = 8.0f;
-inline constexpr float chassis_drive_slew_rad_s2 = 30.0f, chassis_steer_slew_rad_s2 = 100.0f;
+inline constexpr float chassis_drive_slew_rad_s2 = 180.0f, chassis_steer_slew_rad_s2 = 100.0f;
 // 调参：大 Yaw 世界航向闭环（航向 P + 角速度 PI），单位 rad/s；仅作实车整定起点，新硬件上未验证。
 // heading_kp 作用于航向误差，修正量上限 heading_rate_max_rad_s；
 // rate_kp/rate_ki 作用于“目标世界角速度 - 实测角速度”，积分上限 integral_max_rad_s。
@@ -220,8 +222,9 @@ static_assert(positive(manual_max_vx_m_s) && positive(manual_max_vy_m_s) && posi
                   positive(manual_max_gimbal_yaw_rate_rad_s) && positive(manual_max_gimbal_pitch_rate_rad_s),
               "manual speed limits must be positive");
 static_assert(chassis_spin_forward_scale >= 0 && chassis_spin_forward_scale <= 1 && chassis_spin_lateral_scale >= 0 &&
-                  chassis_spin_lateral_scale <= 1,
-              "spin translation scales must be within 0..1");
+                  chassis_spin_lateral_scale <= 1 && finiteConstant(chassis_spin_heading_lead_s) &&
+                  chassis_spin_heading_lead_s >= 0 && chassis_spin_heading_lead_s <= 0.25f,
+              "spin translation scales and heading lead must be valid");
 static_assert(chassis_zero_speed_epsilon_m_s >= 0 && chassis_resume_speed_m_s >= chassis_zero_speed_epsilon_m_s,
               "chassis speed hysteresis must be ordered");
 static_assert(positive(chassis_max_wz_rad_s) && positive(chassis_steer_speed_rad_s) &&

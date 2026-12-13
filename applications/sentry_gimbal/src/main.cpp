@@ -443,7 +443,7 @@ int main() {
                                          forwardedFresh(feedback.stamp, feedback.production_age_ms, now_ms, 250) &&
                                          std::isfinite(feedback.actual_rate_rad_s) &&
                                          std::fabs(feedback.actual_rate_rad_s) <=
-                                             installed::big_yaw.velocity_limit_rad_s;
+                                             installed::big_yaw.velocity_limit_rad_s * 1.5f;
         // --- 巡航扫描入口：只在新进入扫描时显式重播种两轴目标 -------------
         // 扫描期间 Yaw 是速率意图、Pitch 是速率往返（方向与折返由仲裁器维护），
         // 因此不能每帧重播种；退出扫描或反馈未就绪时保留 pending，
@@ -1044,6 +1044,8 @@ int main() {
             diagnostics.publish(Variable::ShooterDialVel, d_vel_valid ? ds.feedback.velocity_rad_s : 0.0f,
                                 sample_us, d_vel_valid);
             diagnostics.publish(Variable::VisionActive, vision_active, sample_us);
+            diagnostics.publish(Variable::PeerCrcErrors, peer_state.parser_stats.crc_errors, sample_us);
+            diagnostics.publish(Variable::PeerRejectedFrames, peer_state.rejected_frames, sample_us);
         }
 #endif
         const bool consumed = diagnostics.gimbalResponse(
