@@ -414,4 +414,30 @@ int InterBoardCodec::encodeGimbalImuYaw(const robotics::GimbalImuYaw &t, std::ui
                                        check);
     return ret < 0 ? ret : frame(BoardRole::GimbalController, MessageId::GimbalImuYaw, seq, p, sizeof(p), out, cap);
 }
+int InterBoardCodec::decodeMotorStatus(const FrameMeta &m, const std::uint8_t *p, std::size_t n,
+                                       robotics::MotorOnlineStatus &out) {
+    if (!p || n != 8 || m.version != kInterBoardProtocolVersion || m.message_id != MessageId::MotorStatus ||
+        (m.sender_role != BoardRole::GimbalController && m.sender_role != BoardRole::ChassisController))
+        return -EINVAL;
+    const std::uint32_t known_mask = wire::loadLe32(p);
+    const std::uint32_t online_mask = wire::loadLe32(p + 4);
+    if ((known_mask & ~robotics::kVehicleMotorMaskAll) != 0u || (online_mask & ~known_mask) != 0u)
+        return -EINVAL;
+    robotics::MotorOnlineStatus t{};
+    t.role = m.sender_role;
+    t.known_mask = known_mask;
+    t.online_mask = online_mask;
+    t.stamp = {m.local_receive_ms, m.frame_sequence, true};
+    out = t;
+    return 0;
+}
+int InterBoardCodec::encodeMotorStatus(const robotics::MotorOnlineStatus &t, std::uint32_t seq, std::uint8_t *out,
+                                       std::size_t cap) {
+    std::uint8_t p[8]{};
+    wire::storeLe32(p, t.known_mask);
+    wire::storeLe32(p + 4, t.online_mask);
+    robotics::MotorOnlineStatus check{};
+    const int ret = decodeMotorStatus({t.role, MessageId::MotorStatus, seq, 0}, p, sizeof(p), check);
+    return ret < 0 ? ret : frame(t.role, MessageId::MotorStatus, seq, p, sizeof(p), out, cap);
+}
 }

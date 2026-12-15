@@ -154,6 +154,16 @@ void InterBoardEndpoint::setBigYawFeedback(const BigYawFeedback &feedback) {
     outgoing_.big_yaw_feedback = feedback;
     k_spin_unlock(&lock_, key);
 }
+void InterBoardEndpoint::setMotorStatus(std::uint32_t known_mask, std::uint32_t online_mask) {
+    const auto masked_known = known_mask & kVehicleMotorMaskAll;
+    const auto masked_online = online_mask & masked_known;
+    const auto key = k_spin_lock(&lock_);
+    outgoing_.motor_status.role = config_.role;
+    outgoing_.motor_status.known_mask = masked_known;
+    outgoing_.motor_status.online_mask = masked_online;
+    outgoing_.motor_status.stamp.valid = masked_known != 0u;
+    k_spin_unlock(&lock_, key);
+}
 InterBoardEndpoint::Snapshot InterBoardEndpoint::snapshot() const {
     Snapshot value{};
     {
@@ -173,6 +183,7 @@ InterBoardEndpoint::Snapshot InterBoardEndpoint::snapshot() const {
             value.big_yaw_request = {};
             value.big_yaw_feedback = {};
             value.gimbal_imu = {};
+            value.peer_motor_status = {};
         }
         else {
             if (value.gimbal_imu.receiver_boot_id != value.local_boot_id ||
@@ -194,6 +205,8 @@ InterBoardEndpoint::Snapshot InterBoardEndpoint::snapshot() const {
                 value.big_yaw_feedback.ready = false;
                 value.big_yaw_feedback.armed = false;
             }
+            if (!isFresh(value.peer_motor_status.stamp, now, config_.heartbeat_timeout_ms))
+                value.peer_motor_status = {};
         }
     }
     return value;
@@ -323,7 +336,10 @@ void InterBoardEndpoint::serviceOnce(std::uint64_t now, bool live_clock) {
         (void)link_.latestBigYawRequest(next.big_yaw_request);
         (void)link_.latestBigYawFeedback(next.big_yaw_feedback);
         (void)link_.latestGimbalImuYaw(next.gimbal_imu);
+        (void)link_.latestMotorStatus(next.peer_motor_status);
     }
+    if (!next.online || !isFresh(next.peer_motor_status.stamp, now, config_.heartbeat_timeout_ms))
+        next.peer_motor_status = {};
     if (!transport_ready || !next.online || next.gimbal_imu.receiver_boot_id != boot_id_ ||
         next.gimbal_imu.sender_boot_id != next.peer.sender_boot_id ||
         !forwardedFresh(next.gimbal_imu.stamp, next.gimbal_imu.source_age_ms, now, 50))
@@ -352,6 +368,7 @@ void InterBoardEndpoint::serviceOnce(std::uint64_t now, bool live_clock) {
         periods[messageIndex(MessageId::BigYawFeedback)] = config_.control_period_ms;
         periods[messageIndex(MessageId::GimbalImuYaw)] = config_.imu_period_ms;
         periods[messageIndex(MessageId::RefereeData)] = 1;
+        periods[messageIndex(MessageId::MotorStatus)] = config_.heartbeat_period_ms;
         std::size_t referee_fragment_size = 0;
         std::uint8_t batch[InterBoardTransport::kTxCapacity]{};
         std::size_t used = 0;
@@ -525,6 +542,12 @@ void InterBoardEndpoint::serviceOnce(std::uint64_t now, bool live_clock) {
                     return InterBoardCodec::encodeRefereeFragment(fragment, seq, bytes, cap);
                 });
         }
+        if (outgoing.motor_status.known_mask != 0u)
+            append(MessageId::MotorStatus, [&](auto seq, auto *bytes, auto cap) {
+                auto status = outgoing.motor_status;
+                status.role = config_.role;
+                return InterBoardCodec::encodeMotorStatus(status, seq, bytes, cap);
+            });
         if (used) {
             const int ret = transport_.send(batch, used, config_.tx_timeout_ms);
             if (ret == 0) {

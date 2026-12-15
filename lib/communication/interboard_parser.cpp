@@ -32,6 +32,8 @@ int messageIndex(MessageId id) {
         return 7;
     case MessageId::RefereeData:
         return 8;
+    case MessageId::MotorStatus:
+        return 9;
     default:
         return -1;
     }

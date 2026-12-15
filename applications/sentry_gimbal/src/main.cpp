@@ -834,6 +834,21 @@ int main() {
 #endif
             }
         }
+        const auto fls = friction_left.snapshot();
+        const auto frs = friction_right.snapshot();
+        const auto ds = dial.snapshot();
+        std::uint32_t local_motor_online = 0;
+        if (ys.feedback_fresh)
+            local_motor_online |= 1u << 9;
+        if (ps.feedback_fresh)
+            local_motor_online |= 1u << 10;
+        if (fls.feedback_fresh)
+            local_motor_online |= 1u << 11;
+        if (frs.feedback_fresh)
+            local_motor_online |= 1u << 12;
+        if (ds.feedback_fresh)
+            local_motor_online |= 1u << 13;
+        endpoint.setMotorStatus(kGimbalMotorMask, local_motor_online);
         endpoint.setStatus(status);
         const auto reason = !setup_ready || link_error || onboard_error || (vision_selected && head_error)
                                 ? installed::DiagnosticReason::InitFailed
@@ -1031,9 +1046,6 @@ int main() {
             diagnostics.publish(Variable::HeadImuReason, static_cast<std::uint32_t>(head_reason), sample_us);
             diagnostics.publish(Variable::PeerOnline, peer_state.online, sample_us);
 
-            const auto fls = friction_left.snapshot();
-            const auto frs = friction_right.snapshot();
-            const auto ds = dial.snapshot();
             const bool fl_vel_valid = fls.feedback_fresh && bool(fls.feedback.valid & motor::FeedbackVelocity);
             const bool fr_vel_valid = frs.feedback_fresh && bool(frs.feedback.valid & motor::FeedbackVelocity);
             const bool d_vel_valid = ds.feedback_fresh && bool(ds.feedback.valid & motor::FeedbackVelocity);
@@ -1046,6 +1058,14 @@ int main() {
             diagnostics.publish(Variable::VisionActive, vision_active, sample_us);
             diagnostics.publish(Variable::PeerCrcErrors, peer_state.parser_stats.crc_errors, sample_us);
             diagnostics.publish(Variable::PeerRejectedFrames, peer_state.rejected_frames, sample_us);
+            const std::uint32_t peer_known =
+                peer_state.online ? (peer_state.peer_motor_status.known_mask & kChassisMotorMask) : 0u;
+            const std::uint32_t peer_online =
+                peer_state.online ? (peer_state.peer_motor_status.online_mask & peer_known) : 0u;
+            diagnostics.publish(Variable::VehicleMotorStatus,
+                                packVehicleMotorStatus(kGimbalMotorMask | peer_known,
+                                                       local_motor_online | peer_online),
+                                sample_us);
         }
 #endif
         const bool consumed = diagnostics.gimbalResponse(

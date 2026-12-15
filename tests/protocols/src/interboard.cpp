@@ -215,4 +215,40 @@ ZTEST(protocol_interboard, test_reference_v4_rejects_non_reference_yaw_mode) {
     zassert_equal(InterBoardCodec::encodeBigYawRequest(r, 1, bytes.data(), bytes.size()), -EINVAL);
 }
 
+ZTEST(protocol_interboard, test_motor_status_round_trip_and_packing) {
+    using namespace skywalker::communication;
+    using namespace skywalker::robotics;
+    InterBoardLink link(BoardRole::ChassisController);
+    const int hsize = heartbeat(1, 555);
+    zassert_ok(link.processRxBytes(bytes.data(), hsize, 10));
+
+    MotorOnlineStatus status{};
+    status.role = BoardRole::GimbalController;
+    status.known_mask = kGimbalMotorMask;
+    status.online_mask = (1u << 9) | (1u << 11) | (1u << 13);
+    std::array<std::uint8_t, kMaxFrame> frame{};
+    const int n = InterBoardCodec::encodeMotorStatus(status, 2, frame.data(), frame.size());
+    zassert_equal(n, 22);
+    zassert_ok(link.processRxBytes(frame.data(), n, 15));
+
+    MotorOnlineStatus observed{};
+    zassert_ok(link.latestMotorStatus(observed));
+    zassert_equal(observed.role, BoardRole::GimbalController);
+    zassert_equal(observed.known_mask, kGimbalMotorMask);
+    zassert_equal(observed.online_mask, status.online_mask);
+
+    // Reject online bits outside known_mask.
+    MotorOnlineStatus bad = status;
+    bad.online_mask |= 1u << 0;
+    zassert_equal(InterBoardCodec::encodeMotorStatus(bad, 3, frame.data(), frame.size()), -EINVAL);
+
+    const std::uint32_t packed = packVehicleMotorStatus(kGimbalMotorMask, status.online_mask);
+    zassert_equal((packed >> (0 * 2)) & 0x3u, 0u);  // Chassis unknown
+    zassert_equal((packed >> (9 * 2)) & 0x3u, 1u);  // Small yaw online
+    zassert_equal((packed >> (10 * 2)) & 0x3u, 2u); // Pitch offline
+    zassert_equal((packed >> (11 * 2)) & 0x3u, 1u); // Left friction online
+    zassert_equal((packed >> (12 * 2)) & 0x3u, 2u); // Right friction offline
+    zassert_equal((packed >> (13 * 2)) & 0x3u, 1u); // Dial online
+}
+
 ZTEST_SUITE(protocol_interboard, nullptr, nullptr, nullptr, nullptr, nullptr);

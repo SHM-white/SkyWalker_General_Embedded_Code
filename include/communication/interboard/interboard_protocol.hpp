@@ -13,7 +13,8 @@ enum class MessageId : std::uint16_t {
     BigYawRequest = 0x0402,
     BigYawFeedback = 0x0403,
     GimbalImuYaw = 0x0404, // Reference v4 heading sample, 32B payload.
-    RefereeData = 0x0201   // Chassis -> gimbal, fragmented original referee frame.
+    RefereeData = 0x0201,  // Chassis -> gimbal, fragmented original referee frame.
+    MotorStatus = 0x0501   // Bidirectional local motor online/known bitmasks, 8B payload.
 };
 inline constexpr std::uint8_t kInterBoardProtocolVersion = 4;
 constexpr std::size_t kMaxPayload = 128, kMaxFrame = 142;
@@ -31,7 +32,7 @@ struct InterBoardFrame {
 };
 std::uint16_t interboardCrc16(const std::uint8_t *data, std::size_t size);
 int messageIndex(MessageId id);
-constexpr std::size_t kMessageCount = 9;
+constexpr std::size_t kMessageCount = 10;
 constexpr std::size_t kRefereeFrameCapacity = 256, kRefereeFragmentCapacity = 100;
 struct RefereeRelayFrame {
     std::array<std::uint8_t, kRefereeFrameCapacity> bytes{};

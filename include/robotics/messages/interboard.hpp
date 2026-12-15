@@ -98,6 +98,35 @@ struct GimbalImuYaw {
     std::uint64_t receiver_boot_id = 0, sender_boot_id = 0; // sender is NOT on 0x0404 wire
     MessageStamp stamp{}; // TX production / RX arrival. Source age is never refreshed on retry.
 };
+// Whole-vehicle 14-motor online status bit layout (shared by interboard + SirinLink):
+//   0..3: swerve steer 0..3 (FL, FR, RL, RR)  [Chassis]
+//   4..7: swerve drive 0..3 (FL, FR, RL, RR)  [Chassis]
+//   8:    big yaw                             [Chassis]
+//   9:    small yaw                           [Gimbal]
+//   10:   pitch                               [Gimbal]
+//   11:   friction left                       [Gimbal]
+//   12:   friction right                      [Gimbal]
+//   13:   dial (feeder)                       [Gimbal]
+inline constexpr std::size_t kVehicleMotorCount = 14;
+inline constexpr std::uint32_t kVehicleMotorMaskAll = (1u << kVehicleMotorCount) - 1u;
+inline constexpr std::uint32_t kChassisMotorMask = 0x01FFu;
+inline constexpr std::uint32_t kGimbalMotorMask = 0x3E00u;
+struct MotorOnlineStatus {
+    BoardRole role = BoardRole::Unknown;
+    std::uint32_t known_mask = 0;
+    std::uint32_t online_mask = 0;
+    MessageStamp stamp{};
+};
+inline std::uint32_t packVehicleMotorStatus(std::uint32_t known_mask, std::uint32_t online_mask) {
+    // 2 bits per motor (bits 0..27): 0=unknown, 1=online, 2=offline.
+    std::uint32_t packed = 0;
+    for (std::size_t i = 0; i < kVehicleMotorCount; ++i) {
+        const std::uint32_t bit = 1u << i;
+        const std::uint32_t state = (known_mask & bit) ? ((online_mask & bit) ? 1u : 2u) : 0u;
+        packed |= state << (i * 2);
+    }
+    return packed;
+}
 inline bool forwardedFresh(const MessageStamp &s, std::uint32_t age_ms, std::uint64_t now_ms,
                            std::uint32_t timeout_ms) {
     return isFresh(s, now_ms, timeout_ms) && age_ms <= timeout_ms && now_ms - s.timestamp_ms <= timeout_ms - age_ms;

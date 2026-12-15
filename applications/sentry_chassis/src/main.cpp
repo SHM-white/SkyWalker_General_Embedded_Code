@@ -265,6 +265,18 @@ int main() {
         endpoint.setBigYawFeedback(big_axis.feedback());
         const auto feedback = big_axis.feedback();
         const auto big_motor = big_drive.snapshot();
+        const motor::MotorSnapshot steer_snaps[4] = {s0.snapshot(), s1.snapshot(), s2.snapshot(), s3.snapshot()};
+        const motor::MotorSnapshot drive_snaps[4] = {d0.snapshot(), d1.snapshot(), d2.snapshot(), d3.snapshot()};
+        std::uint32_t local_motor_online = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (steer_snaps[i].feedback_fresh)
+                local_motor_online |= 1u << i;
+            if (drive_snaps[i].feedback_fresh)
+                local_motor_online |= 1u << (i + 4);
+        }
+        if (big_motor.feedback_fresh)
+            local_motor_online |= 1u << 8;
+        endpoint.setMotorStatus(kChassisMotorMask, local_motor_online);
         // Retain short interruptions across the 20 ms diagnostic sampling period.
         // Enabling -> withdrawn also counts, even before the first Active state.
         if ((big_was_requested && !big_status.requested) || (big_was_active && !feedback.armed)) {
@@ -428,8 +440,6 @@ int main() {
             diagnostics.publish(Variable::MotorBigYawFault, static_cast<std::uint32_t>(big_motor.last_fault.reason),
                                 sample_us);
 
-            const motor::MotorSnapshot steer_snaps[4] = {s0.snapshot(), s1.snapshot(), s2.snapshot(), s3.snapshot()};
-            const motor::MotorSnapshot drive_snaps[4] = {d0.snapshot(), d1.snapshot(), d2.snapshot(), d3.snapshot()};
             constexpr Variable steer_vars[4] = {Variable::SwerveSteer0Angle, Variable::SwerveSteer1Angle,
                                                 Variable::SwerveSteer2Angle, Variable::SwerveSteer3Angle};
             constexpr Variable drive_vel_vars[4] = {Variable::SwerveDrive0Vel, Variable::SwerveDrive1Vel,
@@ -477,6 +487,14 @@ int main() {
             diagnostics.publish(Variable::LinkTxDrops, diagnostics.linkTxDrops(), sample_us);
             diagnostics.publish(Variable::PeerCrcErrors, rx.parser_stats.crc_errors, sample_us);
             diagnostics.publish(Variable::PeerRejectedFrames, rx.rejected_frames, sample_us);
+            const std::uint32_t peer_known =
+                rx.online ? (rx.peer_motor_status.known_mask & kGimbalMotorMask) : 0u;
+            const std::uint32_t peer_online =
+                rx.online ? (rx.peer_motor_status.online_mask & peer_known) : 0u;
+            diagnostics.publish(Variable::VehicleMotorStatus,
+                                packVehicleMotorStatus(kChassisMotorMask | peer_known,
+                                                       local_motor_online | peer_online),
+                                sample_us);
         }
 #endif
 #endif

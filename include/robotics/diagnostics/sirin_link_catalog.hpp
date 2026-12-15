@@ -65,6 +65,7 @@ enum class Variable : std::uint16_t {
     LinkTxDrops,
     PeerCrcErrors,
     PeerRejectedFrames,
+    VehicleMotorStatus,
 
     Count,
 };
@@ -123,6 +124,7 @@ enum class Variable : std::uint16_t {
     VisionActive,
     PeerCrcErrors,
     PeerRejectedFrames,
+    VehicleMotorStatus,
 
     Count,
 };

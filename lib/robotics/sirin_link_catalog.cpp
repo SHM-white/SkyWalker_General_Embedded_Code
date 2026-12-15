@@ -67,6 +67,7 @@ constexpr CatalogEntry kCatalog[] = {
     {"link.tx_drops",            "-",     kUint32,  4,   50},
     {"peer.crc_errors",          "-",     kUint32,  4,   50},
     {"peer.rejected_frames",     "-",     kUint32,  4,   50},
+    {"vehicle.motor_status",     "-",     kUint32,  4,   50},
 };
 #else
 constexpr CatalogEntry kCatalog[] = {
@@ -123,6 +124,7 @@ constexpr CatalogEntry kCatalog[] = {
     {"vision.active",        "-",     kBool,    1,  100},
     {"peer.crc_errors",      "-",     kUint32,  4,   50},
     {"peer.rejected_frames", "-",     kUint32,  4,   50},
+    {"vehicle.motor_status", "-",     kUint32,  4,   50},
 };
 #endif
 constexpr std::size_t kCatalogSize = sizeof(kCatalog) / sizeof(kCatalog[0]);

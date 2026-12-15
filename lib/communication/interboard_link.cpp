@@ -34,6 +34,7 @@ void InterBoardLink::accept(const FrameMeta &m, const std::uint8_t *p, std::size
             big_yaw_request_ = {};
             big_yaw_feedback_ = {};
             gimbal_imu_ = {};
+            motor_status_ = {};
         }
     }
     else if (!heartbeat_.stamp.valid) {
@@ -118,6 +119,9 @@ void InterBoardLink::accept(const FrameMeta &m, const std::uint8_t *p, std::size
     }
     case MessageId::BigYawFeedback:
         ret = InterBoardCodec::decodeBigYawFeedback(m, p, n, big_yaw_feedback_);
+        break;
+    case MessageId::MotorStatus:
+        ret = InterBoardCodec::decodeMotorStatus(m, p, n, motor_status_);
         break;
     case MessageId::RefereeData: {
         RefereeFragment fragment{};
@@ -208,6 +212,12 @@ int InterBoardLink::latestGimbalImuYaw(robotics::GimbalImuYaw &out) const {
     if (!gimbal_imu_.stamp.valid)
         return -EAGAIN;
     out = gimbal_imu_;
+    return 0;
+}
+int InterBoardLink::latestMotorStatus(robotics::MotorOnlineStatus &out) const {
+    if (!motor_status_.stamp.valid)
+        return -EAGAIN;
+    out = motor_status_;
     return 0;
 }
 }

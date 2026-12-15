@@ -36,6 +36,7 @@ public:
         robotics::BigYawRequest big_yaw_request{};
         robotics::BigYawFeedback big_yaw_feedback{};
         robotics::GimbalImuYaw gimbal_imu{};
+        robotics::MotorOnlineStatus peer_motor_status{};
         bool operator_control_valid = false;
         std::uint64_t local_boot_id = 0;
         State state = State::NotStarted;
@@ -70,6 +71,7 @@ public:
     void submitGimbalImuYaw(const robotics::GimbalImuYaw &);
     void submitBigYaw(const robotics::BigYawRequest &);
     void setBigYawFeedback(const robotics::BigYawFeedback &);
+    void setMotorStatus(std::uint32_t known_mask, std::uint32_t online_mask);
     Snapshot snapshot() const;
     // Manual single-thread step for deterministic tests and unmigrated samples.
     // Ignored once start() owns the transport.
@@ -101,6 +103,7 @@ private:
         robotics::BigYawRequest big_yaw_request{};
         robotics::BigYawFeedback big_yaw_feedback{};
         robotics::GimbalImuYaw gimbal_imu{};
+        robotics::MotorOnlineStatus motor_status{};
     };
     Config config_;
     InterBoardTransport &transport_;

@@ -29,6 +29,7 @@ public:
         big_yaw_request_ = {};
         big_yaw_feedback_ = {};
         gimbal_imu_ = {};
+        motor_status_ = {};
     }
     bool peerOnline(std::uint64_t now_ms, std::uint32_t timeout_ms = 200) const;
     int latestGimbalImuYaw(robotics::GimbalImuYaw &) const;
@@ -39,6 +40,7 @@ public:
     int latestOperatorControl(robotics::OperatorControl &) const;
     int latestBigYawRequest(robotics::BigYawRequest &) const;
     int latestBigYawFeedback(robotics::BigYawFeedback &) const;
+    int latestMotorStatus(robotics::MotorOnlineStatus &) const;
     const InterBoardParser::Stats &stats() const {
         return parser_.stats();
     }
@@ -59,6 +61,7 @@ private:
     robotics::BigYawRequest big_yaw_request_{};
     robotics::BigYawFeedback big_yaw_feedback_{};
     robotics::GimbalImuYaw gimbal_imu_{};
+    robotics::MotorOnlineStatus motor_status_{};
     std::array<std::uint64_t, 8> retired_boots_{};
     std::size_t retired_count_ = 0; // Full history fails closed until local reboot.
     std::uint32_t rejected_ = 0;

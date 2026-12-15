@@ -29,5 +29,7 @@ public:
                                        robotics::ChassisConstraint &);
     static int decodeChassisFeedback(const FrameMeta &, const std::uint8_t *, std::size_t,
                                      robotics::ChassisFeedbackSummary &);
+    static int encodeMotorStatus(const robotics::MotorOnlineStatus &, std::uint32_t, std::uint8_t *, std::size_t);
+    static int decodeMotorStatus(const FrameMeta &, const std::uint8_t *, std::size_t, robotics::MotorOnlineStatus &);
 };
 }
