@@ -1,9 +1,12 @@
 # 公共电机模型：Motor、CanBus 与 Group
 
-> **定位**：`Motor` 管一根轴的意图、反馈和命令，`CanBus` 管一条物理 CAN，`Group` 对固定成员批量启停。  
-> **权威源码**：[Motor](../../../include/drivers/motor/motor.hpp) · [状态与命令实现](../../../drivers/motor/motor.cpp) · [CanBus](../../../include/drivers/motor/can_bus.hpp) · [收发实现](../../../drivers/motor/can_bus.cpp) · [Group](../../../drivers/motor/group.cpp)  
-> **线程 / 周期 / 单位**：每总线一个 I/O 线程，应用线程更新全部轴后每周期发布一次。时戳与超时用 ms，输出轴用 rad、rad/s，DJI 用 A，DM 用 N·m。  
-> **核心不变量**：运行请求、实际激活、命令有效性和位置参考相互独立。单轴故障不会通过 `Group` 传播。
+`Motor` 管一根轴的意图、反馈和命令，`CanBus` 管一条物理 CAN，`Group` 对固定成员批量启停。
+
+每总线一个 I/O 线程，应用线程更新全部轴后每周期发布一次。时戳与超时用 ms，输出轴用 rad、rad/s，DJI 用 A，DM 用 N·m。
+
+运行请求、实际激活、命令有效性和位置参考相互独立。单轴故障不会通过 `Group` 传播。
+
+**源码**　[Motor](../../../include/drivers/motor/motor.hpp) · [状态与命令实现](../../../drivers/motor/motor.cpp) · [CanBus](../../../include/drivers/motor/can_bus.hpp) · [收发实现](../../../drivers/motor/can_bus.cpp) · [Group](../../../drivers/motor/group.cpp)
 
 ## 从装配到发布
 
@@ -23,7 +26,7 @@
 
 ## MotorState 逐轴状态机与恢复路径
 
-`enable()` 可在首帧之前调用。图中的实线描述本轴状态变化。`Fault` 专指驱动报告的故障，普通命令过期只改变可发输出。
+`enable()` 可在首帧之前调用。图中列出常见状态变化。`DriveFault` 对应 `Fault`。`UnexpectedDisabled` 记录在 `last_fault`，状态转为 `Disabled`。普通命令过期只影响可发输出。
 
 ```mermaid
 stateDiagram-v2
@@ -31,7 +34,7 @@ stateDiagram-v2
     state "Disabled（未激活）" as Disabled
     state "Enabling（DM 等待确认）" as Enabling
     state "Active（允许输出）" as Active
-    state "Fault（DM 驱动故障）" as Fault
+    state "Fault（DM 故障）" as Fault
     [*] --> Offline
     Offline --> Disabled : 未请求运行且收到正常反馈
     Offline --> Enabling : DM 已请求运行并到达重试时间
@@ -47,7 +50,7 @@ stateDiagram-v2
     Enabling --> Offline : 尝试超时且反馈过期
     Enabling --> Disabled : 尝试超时且反馈正常或用户取消
     Active --> Offline : 反馈超时或总线恢复
-    Active --> Disabled : 用户 disable() 或意外失能
+    Active --> Disabled : 用户取消运行且反馈新鲜，或 DM 超过宽限期后意外失能
     note right of Fault
         disable() 取消清错和重试
         保留故障状态直到收到正常反馈
@@ -58,7 +61,7 @@ stateDiagram-v2
 - **用户停止**。意图从真变假时，`disable()` 作废旧命令、取消握手、安排停止。反馈过期时可回到 `Offline`。已停时重复调用不会清掉停用后写入的新目标。
 - **总线故障**。TX 错误、控制器异常或 RX 溢出可让整条 CAN 进入 `Recovering`。I/O 线程保存恢复现场，等待在途回调结束，重启并确认控制器可用，再按原写入时间检查最新发布。
 
-## 四个代次与 CanBus::commit() 发布流水线
+## 四个代次与 CanBus::commit() 发布流程
 
 ```mermaid
 flowchart LR
@@ -79,7 +82,7 @@ flowchart LR
     M --> L["提交前锁内复查状态与代次"]
     N --> L
     L -->|"条件变化"| I
-    L -->|"通过"| T["锁外 can_send(K_NO_WAIT)<br/>回调记录 last_tx"]
+    L -->|"通过"| T["锁外 can_send(K_NO_WAIT)<br/>通过 last_tx 观测结果"]
 ```
 
 | 代次 | 推进时机 | 谁检查 |
@@ -119,7 +122,11 @@ return axis.setCurrent(current_a, sampled.enable_generation);
 | DJI | 20 | 10 | 100 | 100 |
 | DM J4310 | 50 | 20 | 3000 | 100 |
 
-`BusOptions` 默认单帧完成超时 2 ms，恢复重试间隔 100 ms。[Kconfig](../../../drivers/motor/Kconfig) 默认允许 3 条总线、每总线 16 轴、每组 16 个成员，每条总线 RX 队列深度 32，线程栈 3072 字节，优先级 5。
+| 配置来源 | 参数 | 默认值 |
+| --- | --- | --- |
+| `BusOptions` | `tx_timeout_ms` / `recovery_retry_ms` | 2 ms / 100 ms |
+| [Kconfig](../../../drivers/motor/Kconfig) | 总线数 / 每总线轴数 / 每组成员数上限 | 3 / 16 / 16 |
+| Kconfig | 每总线 RX 队列深度 / I/O 线程栈 / 优先级 | 32 / 3072 B / 5 |
 
 ## 停止进度与错误定位
 
@@ -132,6 +139,8 @@ return axis.setCurrent(current_a, sampled.enable_generation);
 | `TxComplete` | 对应停止帧 TX 成功。DJI 到此为止 |
 | `DriveConfirmed` | DM 在停止 TX 完成之后回报 `Disabled` |
 | `Unreachable` | DM 从首次停止 TX 完成起超过协议等待上限仍未确认，可继续重试 |
+
+### 按返回值排查
 
 | 返回值 | 优先检查 |
 | --- | --- |

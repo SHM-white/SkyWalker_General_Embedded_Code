@@ -1,8 +1,8 @@
 # 架构与构建
 
-> **定位**：从 Zephyr module 找到驱动、算法、协议和正式应用的装配位置。  
-> **权威源码**：[module.yml](../../zephyr/module.yml) · [根 CMake](../../CMakeLists.txt) · [驱动 Kconfig](../../drivers/Kconfig) · [库 Kconfig](../../lib/Kconfig)  
-> **关键参数 / 不变量**：设备树选物理设备，Kconfig 选编译能力，应用创建实例并持有生命周期。
+> **定位**　从 Zephyr 模块入口追踪构建配置，再沿命令和 CAN 两条路径定位运行代码。  
+> **权威源码**　[module.yml](../../zephyr/module.yml) · [根 CMake](../../CMakeLists.txt) · [驱动 Kconfig](../../drivers/Kconfig) · [库 Kconfig](../../lib/Kconfig)  
+> **关键参数 / 不变量**　设备树选物理设备，Kconfig 选编译能力，应用创建实例并持有生命周期。
 
 ## 五层软件架构
 
@@ -21,17 +21,28 @@ flowchart TD
     D --> Z
 ```
 
-[west.yml](../../west.yml) 固定依赖版本，`zephyr/module.yml` 注册 board_root、dts_root、Kconfig 和 CMake。应用通过 `find_package(Zephyr)` 接入模块。配置排查沿三条线进行。
+[west.yml](../../west.yml) 固定依赖版本，[zephyr/module.yml](../../zephyr/module.yml) 注册 `board_root`、`dts_root`、Kconfig 和 CMake。应用通过 `find_package(Zephyr)` 接入模块。配置排查沿三条线进行。
 
 | 要回答的问题 | 从哪里查到最终结果 |
 | --- | --- |
 | 外设存在吗 | board DTS → app.overlay 及其 include → `zephyr/zephyr.dts` |
 | 功能编进去了吗 | [根 Kconfig](../../Kconfig) → 驱动和库依赖 → conf 列表 → `zephyr/.config` |
-| 谁真正启动它 | 应用 CMake 的 target_sources → main → App 构造器和 `init()`。标定入口为 [active_vehicle.hpp](../../include/robotics/vehicle/active_vehicle.hpp) |
+| 谁真正启动它 | 应用 CMake 的 `target_sources` → `main()` → App 构造器和 `init()`。标定入口为 [active_vehicle.hpp](../../include/robotics/vehicle/active_vehicle.hpp) |
+
+### 正式应用的配置顺序
+
+[云台 CMake](../../applications/sentry_gimbal/CMakeLists.txt) 和[底盘 CMake](../../applications/sentry_chassis/CMakeLists.txt) 分别设置 `CONF_FILE`。从左到右读取配置，再看生成的 `zephyr/.config`。
+
+| 目标 | 共享配置 | 角色配置 | 应用配置 |
+| --- | --- | --- | --- |
+| `sentry_gimbal` | [base.conf](../../config/vehicle/installed/base.conf) | [gimbal.conf](../../config/vehicle/installed/gimbal.conf) | [prj.conf](../../applications/sentry_gimbal/prj.conf) |
+| `sentry_chassis` | [base.conf](../../config/vehicle/installed/base.conf) | [chassis.conf](../../config/vehicle/installed/chassis.conf) | [prj.conf](../../applications/sentry_chassis/prj.conf) |
+
+共享层关闭 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS`，两份角色配置都启用诊断和 SirinLink。底盘另选底盘变量目录。
 
 ## Kconfig 能力表
 
-以下写符号原名，在 conf 中为可设置项加 `CONFIG_` 前缀。choice 名标识选择组，实际设置其中一个选项。
+表中列出原始符号。在 `.conf` 中给可设置项加 `CONFIG_` 前缀。对 `choice` 组，只设置组内的具体选项。
 
 ### 驱动和控制
 
@@ -43,13 +54,14 @@ flowchart TD
 | 状态灯 | `SKYWALKER_STATUS_LED` | C++、LED_STRIP、多线程，[led-strip](../../drivers/led/Kconfig) |
 | 蜂鸣器 | `SKYWALKER_STATUS_BUZZER` | C++、多线程，实际发声还需 PWM 与 buzzer0，见[驱动配置](../../drivers/buzzer/Kconfig) |
 | 控制与电机环 | `SKYWALKER_LIB_CONTROL`、`SKYWALKER_LIB_MOTOR_CONTROL` | 后者需要 C++、电机驱动和至少一个电机族 |
-| 估计与矩阵 | `SKYWALKER_ATTITUDE_EKF`、`SKYWALKER_LIB_KALMAN_FILTER`、`SKYWALKER_LIB_MATRIX` | 姿态 EKF 独立。线性 Kalman 选择控制库和矩阵，矩阵选择 CMSIS-DSP |
+| 估计与矩阵 | `SKYWALKER_ATTITUDE_EKF`、`SKYWALKER_LIB_KALMAN_FILTER`、`SKYWALKER_LIB_MATRIX` | 姿态 EKF 依赖 C++ 并选择控制库。线性 Kalman 选择控制库和矩阵，矩阵选择 CMSIS-DSP |
 
 ### 通信、机器人与诊断
 
 | 用途 | 核心符号 | 使用位置 |
 | --- | --- | --- |
 | 通信基础 | `SKYWALKER_LIB_COMMUNICATION`、`SKYWALKER_UART_TRANSPORT` | UART 传输选择 UART_ASYNC_API |
+| 板间后端 | `SKYWALKER_INTERBOARD_RS485`、`SKYWALKER_INTERBOARD_CAN` | 均需板间协议和熵源，分别依赖 UART 传输与 CAN |
 | 遥控与导航 | `SKYWALKER_REMOTE_DR16`、`SKYWALKER_REMOTE_RECEIVER`、`SKYWALKER_NAVIGATION_RECEIVER` | DR16 与 AA/06 导航接收 |
 | 视觉 | `SKYWALKER_VISION`、`SKYWALKER_VISION_AB`、`SKYWALKER_VISION_RECEIVER` | 正式云台使用 USB CDC ACM |
 | 裁判与板间 | `SKYWALKER_REFEREE`、`SKYWALKER_INTERBOARD`、`SKYWALKER_INTERBOARD_ENDPOINT` | 裁判默认 RM2027。端点还需 ENTROPY_GENERATOR |

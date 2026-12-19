@@ -1,9 +1,10 @@
 # 板载声光指示：StatusLed、StatusBuzzer 与 BoardIndicator
 
-> **定位**：车辆诊断线程提交状态，`BoardIndicator` 分别选择灯效和提示音，两个驱动在后台播放。  
-> **权威源码**：[StatusLed](../../../include/drivers/led/status_led.hpp) · [StatusBuzzer](../../../include/drivers/buzzer/status_buzzer.hpp) · [灯光映射](../../../include/robotics/vehicle/led_status.hpp) · [BoardIndicator](../../../include/robotics/vehicle/board_indicator.hpp)  
-> **线程 / 周期 / 单位**：每个可用播放器一个低优先级线程，默认优先级 12。诊断线程周期调用 `update()`。步长 ms、频率 Hz、占空比 %、RGB 每通道 8 位。  
-> **核心不变量**：声光只展示诊断，不能授予运动权限。开机后 450 ms 内，`update()` 只允许 `EStop` 和 `InitFault` 抢占开机音。
+应用通过 `BoardIndicator::update()` 提交诊断状态，`StatusLed` 和 `StatusBuzzer` 各自在后台播放。声光状态只用于诊断，运动权限由控制逻辑决定。
+
+播放器线程默认优先级为 12。步长用 ms、频率用 Hz、占空比用 %，RGB 每通道 8 位。`start()` 设置 450 ms 开机音保护窗口，期间仅 `EStop` 和 `InitFault` 可抢占，灯效照常更新。
+
+**源码**　[StatusLed](../../../include/drivers/led/status_led.hpp) · [StatusBuzzer](../../../include/drivers/buzzer/status_buzzer.hpp) · [灯光映射](../../../include/robotics/vehicle/led_status.hpp) · [BoardIndicator](../../../include/robotics/vehicle/board_indicator.hpp)
 
 ## 声光状态映射与开机音抢占
 
@@ -27,14 +28,16 @@ flowchart TD
 
 `start()` 对可用设备调用 `diagnostics.event()` 记录各自启动结果。Boot 曲谱合计 300 ms，450 ms 是从设置截止点起算的保护窗口。被窗口拦下的普通提示音不会排队，到期后需要下一次 `update()` 才会提交当时的状态。
 
-下表按优先级从上到下读取。`emergency_stop` 需显式传入。`execution_error` 仅在小于 0 时覆盖普通原因。
+### 诊断原因与声光输出
+
+先判断显式传入的 `emergency_stop`，再判断 `execution_error < 0`，最后按 `DiagnosticReason` 选择声光状态。
 
 | 条件或 `DiagnosticReason` | `LedStatus` 与灯效 | `BuzzerSignal` 与声音 |
 | --- | --- | --- |
 | `emergency_stop=true` | `EStop` 红常亮 | `EStop` 4000 Hz 双响，1.2 s 循环 |
-| 执行错误、`InitFailed`、`Configuration` | `Fault` 红灯亮灭各 150 ms | `InitFault` 高低音交替循环 |
+| `execution_error < 0`、`InitFailed`、`Configuration` | `Fault` 红灯亮灭各 150 ms | `InitFault` 3800 / 2200 Hz 交替循环 |
 | `TransportError` | `Initializing` 蓝短闪 | `InitFault`，可抢占开机音 |
-| `RemoteStale`、`PeerStale` | `LinkLost` 琥珀双闪 | `LinkLost` 3200 Hz 双响，3 s 循环 |
+| `RemoteStale`、`PeerStale` | `LinkLost` 琥珀双闪（亮 120 ms、灭 120 ms、亮 120 ms、灭 640 ms） | `LinkLost` 3200 Hz 双响，3 s 循环 |
 | `FeedbackStale`、`ImuStale` | `Recovering` 蓝灯亮灭各 350 ms | `SensorFault` 2800 Hz 三响，3 s 循环 |
 | `CycleInvalid` | `Initializing` 蓝短闪 | `SensorFault` |
 | `CommandStale` | `Recovering` 蓝闪 | `Silent` |
@@ -48,8 +51,8 @@ flowchart TD
 
 | 设备 | [MC02 设备树](../../../boards/damiao/dm_mc02/dm_mc02.dts) | [Type-C 设备树](../../../boards/rm_typec/rm_typec.dts) |
 | --- | --- | --- |
-| `led-strip` | SPI6 驱动 WS2812，MOSI 为 PA7，播放器更新第一个像素 | 缺少该别名时使用空实现 |
-| `buzzer0` | MLT-5020 无源蜂鸣器，TIM12_CH2 / PB15。240 MHz 经 240 分频得 1 MHz 计数时钟，谐振频率 4 kHz，默认周期 250 µs | TIM4_CH3 / PD14，默认周期 1 ms，发声时按音符改周期 |
+| `led-strip` | SPI6 驱动 WS2812，MOSI 为 PA7，播放器更新第一个像素 | 板上 RGB 使用 PWM，缺少 `led-strip` 时本播放器为空实现 |
+| `buzzer0` | PWM 蜂鸣器，TIM12_CH2 / PB15。240 MHz 经 240 分频得 1 MHz 计数时钟，谐振频率 4 kHz，默认周期 250 µs | TIM4_CH3 / PD14，默认周期 1 ms，发声时按音符改周期 |
 
 - [LED 开关](../../../drivers/led/Kconfig) `CONFIG_SKYWALKER_STATUS_LED` 依赖 C++、多线程和 `CONFIG_LED_STRIP`，还要求 `led-strip` 别名指向启用节点。默认栈 `CONFIG_SKYWALKER_STATUS_LED_STACK_SIZE=2048` 字节。
 - [蜂鸣器开关](../../../drivers/buzzer/Kconfig) `CONFIG_SKYWALKER_STATUS_BUZZER` 依赖 C++、多线程。实际 PWM 路径还要求 `IS_ENABLED(CONFIG_PWM)` 且 `buzzer0` 可用。默认栈 `CONFIG_SKYWALKER_STATUS_BUZZER_STACK_SIZE=1024` 字节。
@@ -90,6 +93,8 @@ void report(DiagnosticReason reason, bool active, bool estop, int error) {
 }
 ```
 
-实例、曲谱和步骤数组均使用静态生命周期。实驱动重复启动返回 `-EALREADY`，启动前播放返回 `-EAGAIN`，空曲谱或零时长步骤返回 `-EINVAL`。用 `panel.setBuzzerMuted()` 统一静音，排障时读 `panel.isBuzzerMuted()`、`panel.led().lastError()` 和 `panel.buzzer().lastError()`。直接调用播放器会绕过车辆层的窗口判断。
+实例、曲谱和步骤数组均使用静态生命周期。实驱动重复启动返回 `-EALREADY`，启动前播放返回 `-EAGAIN`，空曲谱或零时长步骤返回 `-EINVAL`。用 `panel.setBuzzerMuted(true)` 统一静音，排障时读 `panel.isBuzzerMuted()`、`panel.led().lastError()` 和 `panel.buzzer().lastError()`。直接调用播放器会绕过车辆层的窗口判断。
+
+## 相关文档
 
 [声光诊断速查表](../../guides/debugging.md) · [独立蜂鸣器样例](../../../samples/status_buzzer/README.md) · [独立 LED 样例](../../../samples/status_led/)

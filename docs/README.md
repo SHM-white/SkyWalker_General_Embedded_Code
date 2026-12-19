@@ -1,36 +1,24 @@
 # SkyWalker 文档中心
 
-> **定位**：按工程任务找主线手册，按运行现象跳到负责该行为的源码。  
-> **权威源码**：[应用入口](../applications/) · [实车配置](../config/vehicle/installed/) · [公共接口](../include/) · [实现](../lib/)  
-> **关键参数 / 不变量**：云台 1 ms，底盘 2 ms，板间按消息独立调度。现行行为以目标配置和源码为准。
+> **定位**　首次烧录从无电机样例开始。联调时先按板卡角色查接线，再按现象定位源码。  
+> **权威源码**　[应用入口](../applications/) · [实车配置](../config/vehicle/installed/) · [公共接口](../include/) · [实现](../lib/)  
+> **关键参数 / 不变量**　云台 1 ms，底盘 2 ms，板间按消息独立调度。两板诊断口均为 UART7 921600 8N1。
 
-**主线文档**覆盖入门、应用、协议、模块、API 和调试。[docs/dev 历史设计档案](dev/README.md)保留方案、调参和排障过程，查当前参数、接口和行为请从下表进入源码。
+[设计与排障档案](dev/README.md)保留历史方案和调参过程。当前行为以目标固件的配置和实现为准。
 
 ## 按任务选路线
-
-```mermaid
-flowchart LR
-    A["现在想解决什么？"] --> B["首次上手"]
-    A --> C["读懂运行流程"]
-    A --> D["定位接口或改动"]
-    A --> E["实车排障"]
-    B --> F["环境 → 板卡 → 无电机样例"]
-    C --> G["双主控 → 主循环 → 模块联动"]
-    D --> H["权威源码速查 → 模块 → API"]
-    E --> I["声光 → 两板通道 → 协议时效"]
-```
 
 | 任务 | 推荐阅读顺序 |
 | --- | --- |
 | 换机器或首次烧录 | [开发容器](getting-started/devcontainer.md) → [快速开始](getting-started/quickstart.md) → [板级支持](getting-started/boards.md) |
-| 找合适的样例 | [样例索引](getting-started/samples.md) → [21 个固定上车工程](../samples/bringup/README.md) |
+| 找合适的样例 | [样例索引](getting-started/samples.md) → [分阶段上车工程](../samples/bringup/README.md) |
 | 读懂整车 | [架构与构建](getting-started/architecture.md) → [双主控应用](applications/dual-controller.md) → [主循环与告警](applications/main-loop-flow.md) → [模块联动](applications/module-integration.md) |
 | 接入另一块控制板 | [板间 v4](protocols/interboard-v4.md) → [传输后端](modules/communication/interboard-transports.md) → [无输出观察](../samples/bringup/gimbal_link_observe/README.md) |
 | 查拨杆或遥测 | [云台模式与 32 路响应](../applications/sentry_gimbal/README.md) · [底盘 49 路与停机原因](../applications/sentry_chassis/README.md) |
 | 换车型或外设 | [车型标定](guides/vehicle-calibration.md) → [实车资源与 DMAMUX](../config/vehicle/installed/README.md) |
 | 现场异常 | [声光与遥测](guides/debugging.md) → [故障排查](guides/troubleshooting.md) → [UART DMA](guides/uart-dma.md) |
 
-## AI Agent 与开发者权威源码速查
+## 按运行行为查源码
 
 下表链接直达公共声明、配置和实现。先选问题所属行，再对照调用方确认实际启用的分支。
 
@@ -38,7 +26,7 @@ flowchart LR
 | --- | --- | --- |
 | 云台启动、九步循环 | [gimbal_app.hpp](../applications/sentry_gimbal/src/gimbal_app.hpp) | [gimbal_app.cpp](../applications/sentry_gimbal/src/gimbal_app.cpp)，1 kHz，板间控制提交 2 ms |
 | 底盘启动、六步循环 | [chassis_app.hpp](../applications/sentry_chassis/src/chassis_app.hpp) | [chassis_app.cpp](../applications/sentry_chassis/src/chassis_app.cpp)，500 Hz，轮组和大 Yaw 独立执行 |
-| 角色与引脚 | [dm_mc02.dts](../boards/damiao/dm_mc02/dm_mc02.dts) · [common.overlay](../config/vehicle/installed/common.overlay) | [gimbal.overlay](../config/vehicle/installed/gimbal.overlay) · [chassis.overlay](../config/vehicle/installed/chassis.overlay)，两板 USART1 与 USART10 分工不同 |
+| 角色与引脚 | [dm_mc02.dts](../boards/damiao/dm_mc02/dm_mc02.dts) · [common.overlay](../config/vehicle/installed/common.overlay) | [gimbal.overlay](../config/vehicle/installed/gimbal.overlay) · [chassis.overlay](../config/vehicle/installed/chassis.overlay)，云台 USART10 与底盘 USART1 相连 |
 | 构建开关 | [drivers/Kconfig](../drivers/Kconfig) · [lib/Kconfig](../lib/Kconfig) | [base.conf](../config/vehicle/installed/base.conf) → 角色 conf → [云台 prj.conf](../applications/sentry_gimbal/prj.conf) 或 [底盘 prj.conf](../applications/sentry_chassis/prj.conf) |
 | 车型、零点和方向 | [vehicle_calibration.hpp](../include/robotics/vehicle/vehicle_calibration.hpp) · [active_vehicle.hpp](../include/robotics/vehicle/active_vehicle.hpp) | [profiles/sentry.hpp](../include/robotics/vehicle/profiles/sentry.hpp) 给出实际默认值，区分轮位数组与 ID 顺序 |
 | 解锁、RC 丢失 | [rc_control_adapter.hpp](../include/robotics/command/rc_control_adapter.hpp) · [startup_action.hpp](../include/robotics/vehicle/startup_action.hpp) | [GimbalApp 构造与授权](../applications/sentry_gimbal/src/gimbal_app.cpp)，正式配置默认自主，手动与导航失联处理不同 |
@@ -53,13 +41,23 @@ flowchart LR
 | 电机位图与裁判分片 | [interboard.hpp](../include/robotics/messages/interboard.hpp) · [receiver_sources.hpp](../include/robotics/command/receiver_sources.hpp) | `0x0501` 两个 u32LE，`0x0201` 每片最多 100 B，由 [receiver_sources.cpp](../lib/robotics/receiver_sources.cpp) 恢复源时间 |
 | 诊断与提示 | [diagnostics_config.hpp](../include/robotics/vehicle/diagnostics_config.hpp) · [board_indicator.hpp](../include/robotics/vehicle/board_indicator.hpp) | [vehicle_diagnostics.cpp](../lib/robotics/vehicle_diagnostics.cpp) 管 UART7 模式，字段见[云台遥测](../applications/sentry_gimbal/src/gimbal_telemetry.cpp)与[底盘遥测](../applications/sentry_chassis/src/chassis_telemetry.cpp) |
 
-查板间实现可直接搜索 `lib/communication/interboard_*.cpp`。控制与大 Yaw 反馈按 2 ms 调度，底盘摘要 20 ms，心跳与电机状态 50 ms。UART7 的默认 20 ms 诊断采样独立于这些节拍。
+### 正式应用的调度周期
 
-### 改代码前必查
+| 周期 | 任务或消息 |
+| --- | --- |
+| 1 ms | 云台主循环 |
+| 2 ms | 底盘主循环、行走控制、大 Yaw 请求与反馈、载体航向 |
+| 10 ms | `CommandManager` 默认仲裁周期 |
+| 20 ms | 板间约束与底盘摘要。UART7 默认也每 20 ms 采样，独立调度 |
+| 50 ms | 板间心跳与电机状态 |
+
+板间周期表示消息何时可以发送。抓包时还要看[发送条件与源年龄](protocols/interboard-v4.md)。
+
+## 改代码前的检查清单
 
 - [ ] **目标**。确认应用、板卡、角色 overlay、conf 合并顺序和当前车型。对照生成的 `zephyr.dts` 与 `.config`。
 - [ ] **所有权**。哪个线程拥有输入、执行器和输出口？每条电机 CAN 只建一个 CanBus，同轮暂存完成后提交一次。
-- [ ] **时间**。先读快照再 `beginCycle()`。区分 µs 与 ms、源年龄与接收年龄、帧序号与生产序号。
+- [ ] **时间**。先读输入快照再调用 `beginCycle()`。区分 µs 与 ms、源年龄与接收年龄、帧序号与生产序号。
 - [ ] **授权**。检查 session、revision、模式、Boot ID、输入过期和对端重启。单轴故障独立恢复，不能给旧命令续期。
 - [ ] **单位**。标注方向、零点、传动比、世界系与关节系，区分 DJI 电流 A 和 MIT 力矩 N·m。
 - [ ] **内存和观测**。正式应用系统堆池为 0，长寿命对象静态持有，H7 UART DMA 缓冲单独 `__nocache`。确认诊断 schema 与主机一致。

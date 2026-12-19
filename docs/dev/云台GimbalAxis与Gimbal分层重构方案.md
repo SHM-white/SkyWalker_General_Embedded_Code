@@ -1,10 +1,16 @@
 # 云台 GimbalAxis 与 Gimbal 分层重构方案
 
-> 实施状态：`GimbalAxis` 已在 `include/robotics/gimbal/gimbal_axis.hpp` 和 `lib/robotics/gimbal_axis.cpp` 实现。双轴 `Gimbal` 尚未实现；大小 yaw 协调仍需明确机械拓扑和反馈来源。本文保留双轴层及协调器的未完成方案，单轴设计章节仅作背景参考。
-
-## 1. 状态与确定的方向
-
-方案基线：2026-09-29，提交 `3fd4af1`。该基线早于 `GimbalAxis` 实现。当前源码已有 `GimbalAxis`，但没有 `Gimbal` 或 `DualYawCoordinator`；本文后续实现步骤需据此跳过已完成部分。双轴方案及硬件行为仍未验证。
+云台按单轴执行、双轴编排和大小 Yaw 分配拆分。2026-09-29 的草案（`3fd4af1`）用 `Gimbal` 和 `DualYawCoordinator` 表达后两项职责。正式应用采用下表中的类型。
+  
+  | 职责 | 现行入口 | 阅读重点 |
+  |---|---|---|
+  | 单轴 | [GimbalAxis](../../include/robotics/gimbal/gimbal_axis.hpp) · [实现](../../lib/robotics/gimbal_axis.cpp) | 管理目标参考与单轴状态 |
+  | 小 Yaw 和 Pitch | [GimbalExecutor](../../include/robotics/gimbal/gimbal_executor.hpp) | 持有 `yaw_`、`pitch_`，通过 `update()` 接收执行输入 |
+  | 大小 Yaw 配合 | [DualYawMotionAllocator](../../include/robotics/gimbal/dual_yaw_motion_allocator.hpp) · [应用调用](../../applications/sentry_gimbal/src/gimbal_app.cpp) | 分配运动并通过板间链路提交大 Yaw 请求 |
+  
+  ## 1. 原方案的分层目标
+  
+  下文保留旧方案的接口草图和硬件假设。尤其是 `Group` 联锁与同板三轴图，均为原设计选项。跨板实现参见[双 Yaw 方案](双Yaw速度加速度分配与视觉轨迹控制方案.md)。
 
 采用两层库代码：
 
@@ -13,7 +19,7 @@
 
 Motor 与 CanBus 由应用持有。应用负责连接设备、生成命令、决定运动许可，以及在控制周期末统一提交总线。Gimbal 负责执行双轴控制和共同启停。
 
-首版 Gimbal 固定为 yaw/pitch 两轴，直接消费现有 GimbalCommand。当前单轴台架和 sentry_gimbal 继续使用独立 GimbalAxis，不虚构第二台电机，不引入可选轴、动态轴列表或继承框架。
+首版 Gimbal 固定为 yaw/pitch 两轴，直接消费现有 GimbalCommand。原方案让单轴台架和 sentry_gimbal 继续使用独立 GimbalAxis，不虚构第二台电机，不引入可选轴、动态轴列表或继承框架。
 
 本方案把 Group 的拥有权与双轴编排移入 Gimbal。单轴封装已完成；剩余设计围绕双轴生命周期、Group 协调和大小 yaw 目标分配展开。
 
@@ -21,17 +27,17 @@ Motor 与 CanBus 由应用持有。应用负责连接设备、生成命令、决
 
 ```mermaid
 flowchart TD
-    App[应用：设备连接、输入映射、安全决策、总线提交] --> G[Gimbal]
-    G --> Y[私有 yaw GimbalAxis]
-    G --> P[私有 pitch GimbalAxis]
-    G --> Group[私有 motor::Group]
-    Y --> YPos[私有 PositionMotor]
-    P --> PPos[私有 PositionMotor]
-    YPos --> YM[外部 yaw Motor]
-    PPos --> PM[外部 pitch Motor]
+    App["应用：设备连接、输入映射、安全决策、总线提交"] --> G["Gimbal"]
+    G --> Y["私有 yaw GimbalAxis"]
+    G --> P["私有 pitch GimbalAxis"]
+    G --> Group["私有 motor::Group"]
+    Y --> YPos["私有 PositionMotor"]
+    P --> PPos["私有 PositionMotor"]
+    YPos --> YM["外部 yaw Motor"]
+    PPos --> PM["外部 pitch Motor"]
     Group --> YM
     Group --> PM
-    App --> Bus[外部 CanBus]
+    App --> Bus["外部 CanBus"]
     Bus --> YM
     Bus --> PM
 ```
@@ -333,7 +339,7 @@ enable_issued 留在应用用于识别“上次请求中断，需要新一轮操
 
 main 不再处理每轴 begin/reset/update、参考初始化或直接 Group 调用。剩余代码描述本应用何时允许运动；若后续还需缩短 main，可将原遥控门控移入样例的 remote_gimbal_policy.hpp，首版不为此扩展公共 Gimbal API。
 
-## 7. 现有逻辑归属
+## 7. 原有逻辑归属
 
 | 现有行为                                      | 新位置                          |
 | --------------------------------------------- | ------------------------------- |
@@ -352,7 +358,7 @@ main 不再处理每轴 begin/reset/update、参考初始化或直接 Group 调�
 
 已有 GimbalLocalSafety 可用于应用许可判断，但命令超时策略含 Hold，而当前双轴样例超时禁用；首版不强行替换。
 
-## 8. 文件清单与实施顺序
+## 8. 草案文件清单与实施顺序
 
 遵循 implementation-first：先连续完成整个迁移，再集中构建和检查，不为每个小方法增加细粒度测试。
 
@@ -460,14 +466,14 @@ GimbalCommand.yaw 应在联动模式中表示一个明确坐标系下的末端 y
 
 ```mermaid
 flowchart TD
-    Aim[末端 yaw/pitch 意图 + 坐标系] --> G[Gimbal 组合与生命周期]
-    Feedback[大/小 yaw 实际角度与速度、时间戳、参考代次] --> C[DualYawCoordinator]
-    Pose[需要世界稳向时：可信姿态反馈] --> C
+    Aim["末端 yaw/pitch 意图 + 坐标系"] --> G["Gimbal 组合与生命周期"]
+    Feedback["大/小 yaw 实际角度与速度、时间戳、参考代次"] --> C["DualYawCoordinator"]
+    Pose["需要世界稳向时：可信姿态反馈"] --> C
     G --> C
-    C --> B[大 yaw GimbalAxis]
-    C --> S[小 yaw GimbalAxis]
-    G --> P[pitch GimbalAxis]
-    B --> Group[同板三电机 Group]
+    C --> B["大 yaw GimbalAxis"]
+    C --> S["小 yaw GimbalAxis"]
+    G --> P["pitch GimbalAxis"]
+    B --> Group["同板三电机 Group"]
     S --> Group
     P --> Group
 ```

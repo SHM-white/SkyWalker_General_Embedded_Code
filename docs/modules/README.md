@@ -1,9 +1,16 @@
 # 公共模块地图
 
-> **定位**：从源码目录找到模块手册、API 和可运行的样例，沿依赖关系定位数据生产者与调用者。  
-> **权威源码**：[公共头文件](../../include/) · [设备驱动](../../drivers/) · [算法与服务](../../lib/) · [应用装配](../../applications/)  
-> **线程 / 周期 / 单位**：应用安排控制周期，驱动和接收服务管理各自的 I/O。控制步长用 s，电机时戳用 ms，IMU 时戳用 µs。  
-> **核心不变量**：每个物理接口有唯一的启停所有者。读快照时检查字段有效性，同一电机总线的目标由应用统一发布。
+按源码目录查找模块手册、API 和样例，或从依赖图追踪数据的生产者与使用者。
+
+应用安排控制周期，每个物理接口由一个所有者负责启停。同一电机总线每周期统一提交一次。读取快照时逐字段检查有效性。
+
+| 时间量 | 单位 |
+| --- | --- |
+| 控制步长 `dt_s` | 秒 |
+| 电机反馈 `timestamp_ms` | 毫秒 |
+| IMU 采集戳 `time_us` | 微秒 |
+
+**源码**　[公共头文件](../../include/) · [设备驱动](../../drivers/) · [算法与服务](../../lib/) · [应用装配](../../applications/)
 
 ## 五层依赖
 
@@ -23,6 +30,7 @@ flowchart BT
     Base --> Link
     Math -->|"姿态与温控"| Dev
     Link -->|"RS485 串口"| Dev
+    Link --> App
     Math --> Axis
     Dev --> Axis
     Dev --> Robot
@@ -41,7 +49,7 @@ flowchart BT
 | `drivers/motor/dji/` | [DJI 共享电流帧](drivers/motor-dji.md) | [DJI](../api/motor-dji.md) | [速度环](../../samples/motor/dji_speed_control/src/main.cpp) |
 | `drivers/motor/dm/` | [达妙 J4310](drivers/motor-dm.md) | [DM](../api/motor-dm.md) | [MIT](../../samples/motor/dm_mit_control/src/main.cpp) |
 | `drivers/imu/`、`include/core/` | [IMU 采集、坐标与温控](drivers/imu.md) | [IMU](../api/imu.md) · [惯性参考](../api/inertial.md) | [双 IMU](../../samples/imu/dual_imu/README.md) |
-| `drivers/led/`、`drivers/buzzer/`、`include/robotics/vehicle/` | [板载声光指示 (LED / 蜂鸣器)](drivers/indicators.md) | [板级接口](../api/boards.md) · [诊断](../api/telemetry.md) | [灯](../../samples/status_led/) · [蜂鸣器](../../samples/status_buzzer/README.md) |
+| `drivers/led/`、`drivers/buzzer/`、`include/robotics/vehicle/` | [板载声光指示（LED / 蜂鸣器）](drivers/indicators.md) | [板级接口](../api/boards.md) · [诊断](../api/telemetry.md) | [灯](../../samples/status_led/) · [蜂鸣器](../../samples/status_buzzer/README.md) |
 | `lib/control/`（C） | [PID、前馈与串级控制](control/algorithms.md) | [PID](../api/pid.md) | [纯 C 调用](../../samples/control/src/main.c) |
 | `lib/control/`（C++） | [速度与位置电机控制](control/motor-control.md) | [电机控制](../api/motor-control.md) | [位置环](../../samples/motor/dji_position_control/src/main.cpp) |
 | `lib/control/`、`lib/matrix/` | [姿态 EKF、线性 Kalman 与矩阵](drivers/kalman-matrix.md) | [Kalman](../api/kalman.md) | [板载 IMU](../../samples/imu_test/) |
@@ -56,4 +64,6 @@ flowchart BT
 - 查询函数签名和返回值用 [API 索引](../api/README.md)，迁移已有调用用[电机迁移指引](../guides/motor-migration.md)。
 - 现场排障先查[声光诊断速查表](../guides/debugging.md)，维护手册时参考[文档同步清单](../maintenance.md)。
 
-**实板验证范围**：本组手册依据仓库源码和设备树编写。具体板卡的接线、驱动持久参数、传感器方向、温控与实际时序仍需在对应硬件上确认。
+## 实板确认项
+
+源码与设备树描述预期配置。接线、驱动持久参数、传感器方向、温控与实际时序仍需在对应板卡上确认。

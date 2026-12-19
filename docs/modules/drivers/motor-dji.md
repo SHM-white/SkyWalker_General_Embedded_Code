@@ -1,9 +1,12 @@
 # DJI CAN 电机驱动
 
-> **定位**：配置 M3508、M2006 或 GM6020，按标准 CAN ID 和槽位定位共享电流命令与单轴反馈。  
-> **权威源码**：[型号配置](../../../include/drivers/motor/dji_motor.hpp) · [帧接口](../../../include/drivers/motor/dji_protocol.hpp) · [编解码](../../../drivers/motor/dji/dji_protocol.cpp) · [反馈换算](../../../drivers/motor/motor.cpp) · [共享帧构建](../../../drivers/motor/can_bus.cpp)  
-> **线程 / 周期 / 单位**：应用周期写 **A**，总线 I/O 线程收发。输出轴位置 rad、速度 rad/s，默认命令 10 ms、反馈 20 ms 超时。  
-> **核心不变量**：逐槽判断输出资格。GM6020 仅支持电流模式，确认固件配置后才可设 `current_mode_confirmed = true`。
+配置 M3508、M2006 或 GM6020，按标准 CAN ID 和槽位定位共享电流命令与单轴反馈。
+
+应用周期写 **A**，总线 I/O 线程收发。输出轴位置 rad、速度 rad/s，默认命令 10 ms、反馈 20 ms 超时。
+
+逐槽判断输出资格。GM6020 仅支持电流模式，确认固件配置后才可设 `current_mode_confirmed = true`。
+
+**源码**　[型号配置](../../../include/drivers/motor/dji_motor.hpp) · [帧接口](../../../include/drivers/motor/dji_protocol.hpp) · [编解码](../../../drivers/motor/dji/dji_protocol.cpp) · [反馈换算](../../../drivers/motor/motor.cpp) · [共享帧构建](../../../drivers/motor/can_bus.cpp)
 
 ## 型号与 ID
 
@@ -13,7 +16,14 @@
 | `m2006` / `M2006C610` | 1–8 | `0x200 + id` | 10 / 10000 | 36 | 无 |
 | `gm6020` / `GM6020Current` | 1–7 | `0x204 + id` | 3 / 16384 | 1 | 有 |
 
-`current_limit_a` 必须为正且不超过协议满幅。`gear_ratio` 为电机轴转数除以输出轴转数，按实际传动填写。`dji::describe()` 可查 ID 与槽位，完整配置由 `CanBus::start()` 校验。例如 GM6020 ID 1 与 M3508 ID 5 的反馈都是 `0x205`，同总线会报 `-EADDRINUSE`。
+| 配置项 | 约束 |
+| --- | --- |
+| `current_limit_a` | 有限正数，不能超过型号的协议满幅。默认 0，须显式填写 |
+| `gear_ratio` | 电机轴转数除以输出轴转数。M3508 和 M2006 按实际传动填写，`gm6020()` 固定为 1 |
+| `encoder_zero_ticks` | GM6020 单圈零点，取值 0–8191 |
+| `current_mode_confirmed` | GM6020 默认 `false`，确认电流模式后设为 `true` |
+
+`dji::describe()` 返回 ID 与槽位，`CanBus::start()` 校验完整配置。例如 GM6020 ID 1 与 M3508 ID 5 的反馈都是 `0x205`，同总线会报 `-EADDRINUSE`。
 
 ## CAN 共享帧的四槽打包与单槽隔离
 
@@ -52,11 +62,11 @@ I/O 线程为同一命令 ID 只建一个发送单元。即使由某轴 `disable
 
 ## 选用位置字段
 
-先检查 `snapshot().feedback_fresh` 和 `feedback.valid` 的对应位。调试原始值时看 `native_dji_feedback_valid` 与 `native_dji_feedback`，同一轴时间戳未严格递增的帧会被拒绝。
+先保存一次 `snapshot()`，在同一副本上检查 `feedback_fresh` 和 `feedback.valid` 的对应位。调试原始值时看 `native_dji_feedback_valid` 与 `native_dji_feedback`，同一轴时间戳未严格递增的帧会被拒绝。
 
 | 字段 | 坐标与计算 | 断流后 |
 | --- | --- | --- |
-| `position_rad` | 三型号首帧为 0。相邻编码器差大于 4096 减 8192，小于 −4096 加 8192。累计 tick 再乘 `2π / (8192 × gear_ratio)` | 连续参考失效后等待可信 `reseedPosition()`，同时检查 `position_reference_valid` |
+| `position_rad` | 三型号首帧为 0。相邻编码器差大于 4096 减 8192，小于 −4096 加 8192，恰为 ±4096 时保留原符号。累计 tick 再乘 `2π / (8192 × gear_ratio)` | 连续参考失效后等待可信 `reseedPosition()`，同时检查 `position_reference_valid` |
 | `absolute_position_rad` | 仅 1:1 GM6020。将 `encoder − encoder_zero_ticks` 折到 `[-4096,4096)`，乘 `2π / 8192` 得 `[-π,π)`。固定零点范围 0–8191 | 有新鲜 `FeedbackAbsolutePosition` 即可重建最近目标，无需恢复多圈计数 |
 
 ## 最小 C++20 调用

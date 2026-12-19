@@ -1,9 +1,12 @@
-# 来源适配与手动映射：接口与调用参考
+# 命令来源适配与手动映射
 
-> **定位**：定义 `ICommandSource` / `IPermissionSource` 扩展契约、五种内置接收器适配器、遥控状态机 `RcControlAdapter` 与归一化映射器 `ManualCommandMapper`。  
-> **头文件 / 命名空间**：`include/robotics/command/{command_source,receiver_sources,rc_control_adapter,manual_command_mapper}.hpp`（`skywalker::robotics`）。  
-> **Kconfig / 线程边界**：按适配器分别依赖 `CONFIG_SKYWALKER_REMOTE_RECEIVER` / `VISION_RECEIVER` / `NAVIGATION_RECEIVER` / `REFEREE` / `INTERBOARD_ENDPOINT`；所有源与接收器须静态存活，`start()` 由启动线程调用一次，`sample()` 与 `nextOperatorFrame()` 仅由 `CommandManager` 后台线程独占调用；`RcControlAdapter` 由单应用线程拥有。  
-> **核心单位与约定**：保留源原始生产时间戳，不以读取时刻覆盖；`ManualCommandMapper` 输出 `[-1, 1]` 归一化意图，限速与许可交由 `CommandArbiter` 施加。
+三个运动来源和两种许可来源把接收器数据交给 `CommandManager`。`RcControlAdapter` 维护解锁与档位状态，`ManualCommandMapper` 映射操作意图，`CommandArbiter` 施加限速与许可约束。
+
+| 项目 | 约定 |
+| --- | --- |
+| 命名空间与构建 | `skywalker::robotics`。内置接收器适配随 `CONFIG_SKYWALKER_COMMAND_SERVICE` 编译，各来源的附加条件见下表 |
+| 线程与寿命 | 来源与接收器静态存活。启动线程调用一次 `start()`，后台线程独占 `sample()` 和 `nextOperatorFrame()`。应用线程单独持有 `RcControlAdapter` |
+| 数据约定 | 保留原始生产时间戳。常规摇杆和键鼠意图归一化至 `[-1, 1]`，`ShooterSelectable` 另有角速度字段 |
 
 ## 职责与关联
 
@@ -12,7 +15,7 @@
 
 ## 接口契约
 
-### 1. `ICommandSource`、`IPermissionSource` 与 `sourceStamp()`
+### `ICommandSource`、`IPermissionSource` 与 `sourceStamp()`
 
 ```cpp
 virtual SourceRole ICommandSource::role() const = 0;
@@ -32,9 +35,9 @@ core::Stamp sourceStamp(const CommandSnapshot &frame, ControlSource source);
 | --- | --- |
 | `sample()` 返回值 | `0`：写入完整样本（即使离线/无效也须完整写出）并替换缓存；`-EAGAIN`：保留上次缓存并记录 `sample_error=-EAGAIN`；其他负值：清空该源有效缓存。role 与 variant 不匹配被 `CommandManager` 视为 `-EINVAL`。 |
 | `nextOperatorFrame()` | 可选的完整帧事件队列接口，默认返回 `-ENOTSUP`（仅快照源）。仅 `CommandManager` 后台线程每轮最多消费 32 帧；无新帧返回 `-EAGAIN`；其他错误立即撤销当前鼠标发射意图。 |
-| `sourceStamp()` | 按实际选中的 `ControlSource` 取出对应生产时间戳（`Remote/KeyboardMouse` 取遥控原始戳、`Vision` 取 `selected_vision.stamp`、`Autonomous` 取导航戳、`LocalBehavior` 取 `decision.local_gimbal_stamp`），绝不借用仲裁时刻。 |
+| `sourceStamp()` | 按实际选中的 `ControlSource` 取出对应生产时间戳（`Remote/KeyboardMouse` 将遥控毫秒戳转为微秒，离线时置无效、`Vision` 取 `selected_vision.stamp`、`Autonomous` 取导航戳、`LocalBehavior` 取 `decision.local_gimbal_stamp`），绝不借用仲裁时刻。 |
 
-### 2. 内置命令来源：`RemoteSource` / `VisionSource` / `NavigationSource`
+### 内置命令来源：`RemoteSource` / `VisionSource` / `NavigationSource`
 
 ```cpp
 explicit RemoteSource(communication::RemoteReceiver &receiver);
@@ -55,11 +58,11 @@ int NavigationSource::sample(SourceSample &out) override;
 
 | 适配器 | 固定角色 | 编译条件 | 行为要点 |
 | --- | --- | --- | --- |
-| `RemoteSource` | `Operator` | `CONFIG_SKYWALKER_REMOTE_RECEIVER` | `sample()` 拷贝 `RemoteState` 并执行读者侧过期检查（将 `-EAGAIN` 转为保留语义）；`nextOperatorFrame()` 从遥控接收队列逐帧取出以保留拨杆/鼠标边沿；`dropped_available=true`。 |
+| `RemoteSource` | `Operator` | `CONFIG_SKYWALKER_REMOTE_RECEIVER` | `sample()` 从快照缓存复制 `RemoteState`。接收器返回 `-EAGAIN` 时，适配器在 `sample_error` 保留该值并返回 `0`。`nextOperatorFrame()` 从遥控接收队列逐帧取出以保留拨杆/鼠标边沿；`dropped_available=true`。 |
 | `VisionSource` | `Aim` | `CONFIG_SKYWALKER_VISION_RECEIVER` | 从 `VisionReceiver::snapshot()` 提取原始 `Measurement<AimCommand>` 与 UART/丢包诊断；`dropped_available=true`。 |
-| `NavigationSource` | `Navigation` | `CONFIG_SKYWALKER_NAVIGATION_RECEIVER` | 从 `NavigationReceiver`（AA/06 协议）提取 `navigation::Command` 及其原始时间戳与接收诊断。 |
+| `NavigationSource` | `Navigation` | `CONFIG_SKYWALKER_NAVIGATION_RECEIVER` | 从 `NavigationReceiver`（AA/06 协议）提取 `navigation::Command` 及其原始时间戳与接收诊断，`dropped_available=true`。 |
 
-### 3. 内置许可来源：`RefereePermissionSource` / `InterBoardRefereeSource`
+### 内置许可来源：`RefereePermissionSource` / `InterBoardRefereeSource`
 
 ```cpp
 explicit RefereePermissionSource(communication::RefereeReceiver &receiver);
@@ -74,13 +77,14 @@ void InterBoardRefereeSource::setFrameHandler(communication::RefereeParser::Fram
 
 | 适配器 | 编译条件 | 行为要点 |
 | --- | --- | --- |
-| `RefereePermissionSource` | `CONFIG_SKYWALKER_REFEREE && CONFIG_SKYWALKER_UART_TRANSPORT` | 适用于单板直连裁判串口；`start()` 返回 `0`，`sample()` 独占轮询 `receiver.poll(now_ms)`（应用不可并发轮询同一 receiver）；`dropped_available=false`。 |
-| `InterBoardRefereeSource` | `CONFIG_SKYWALKER_REFEREE && CONFIG_SKYWALKER_INTERBOARD_ENDPOINT` | 正式云台板使用；`endpoint` 须由应用在 `CommandManager::start()` 前先行启动，`start()` 返回 `0` 不重复启停板间线程。`sample()` 消费板间重组后的裁判原帧并更新内部 `RefereeService`；可通过 `setFrameHandler()` 将原始裁判帧转发至 `NavigationReceiver::forwardRefereeFrame()`。 |
+| `RefereePermissionSource` | `CONFIG_SKYWALKER_REFEREE && CONFIG_SKYWALKER_UART_TRANSPORT` | 适用于单板直连裁判串口；`start()` 调用 `receiver_.start()` 并透传结果。`sample()` 读取 `receiver_.snapshot()`，复制裁判状态、UART 错误、接收状态和丢包计数，`dropped_available=true`。 |
+| `InterBoardRefereeSource` | `CONFIG_SKYWALKER_REFEREE && CONFIG_SKYWALKER_INTERBOARD_ENDPOINT` | 正式云台板使用；`endpoint` 须由应用在 `CommandManager::start()` 前先行启动，`start()` 返回 `0` 不重复启停板间线程。`sample()` 每轮最多读取 8 帧，按 `receive_ms - source_age_ms` 更新 `RefereeService`。对端离线或 Boot ID 变化时重置服务。可通过 `setFrameHandler()` 将原始裁判帧转发至 `NavigationReceiver::forwardRefereeFrame()`。 |
 
-### 4. `RcControlAdapter` 与 `defaultRemoteReceiverConfig()`
+### `RcControlAdapter` 与 `defaultRemoteReceiverConfig()`
 
 ```cpp
 communication::RemoteReceiver::Config defaultRemoteReceiverConfig();
+RcControlAdapter();
 explicit RcControlAdapter(Config config);
 const RcControlState &RcControlAdapter::update(const RemoteState &remote, std::uint64_t now_ms, bool startup_no_action = false);
 void RcControlAdapter::withdraw();
@@ -97,13 +101,15 @@ static float RcControlAdapter::normalize(std::int16_t raw);
 | `input_timeout_ms` | `100` ms，与 `defaultRemoteReceiverConfig()` 的 `offline_timeout_ms=100` 协同；读取缓存不延长租期。 |
 | `hold_navigation_on_link_loss` | `true`：已解锁且处于左 `Middle` 导航档失联时置 `navigation_hold=true` 保持导航授权；手动档（左 `Up`）失联立即 `withdraw()` 撤权。 |
 | `enable_cruise_switches` | `false`（`GimbalApp` 显式设为 `true`）：左 `Middle` 下由右拨杆选择 `Navigation` / `Cruise` / `CruiseSpin`。 |
-| `semantic_startup_unlock` | `false`（`GimbalApp` 显式设为 `true`）：上电首帧改由调用方传入的 `startup_no_action` 判定一次性快捷解锁资格，而非仅看 ±33 原始归中。 |
-| `default_auto_on_boot` / `default_boot_autonomous` | `false` / `AutonomousMode::Navigation`（`GimbalApp` 设为 `true` + `Navigation`）：无遥控器上电默认进入自主导航，直到遥控左拨杆显式拨至 `Down` 才转入 `Safe`。 |
+| `semantic_startup_unlock` | `false`（云台设为 `true`）。决定一次性快捷解锁资格使用 `startup_no_action` 还是四轴与拨轮均在 ±33 内且满足右拨杆条件。默认自主上电另走独立分支。 |
+| `default_auto_on_boot` / `default_boot_autonomous` | `false` / `AutonomousMode::Navigation`（`GimbalApp` 设为 `true` + `Navigation`）：上电未收到有效遥控帧时保持默认自主模式。接收有效帧后，左 `Down` 进入 `Safe`，`Middle` 选择自主模式，`Up` 进入手动档。 |
 | `require_right_middle_to_arm` / `allow_auto` / `keyboard_mouse_selectable` | `true` / `false` / `false`；手动档须先经过一次右拨杆中位（`right_neutral_seen_`）才接受小陀螺或发射请求，防止解锁瞬间误触发。 |
 
-**注意**：`update()` 返回内部 `RcControlState` 只读引用，调用方应复制到局部变量，不可跨线程保留引用；`neutralHeldMs()` 仅保留诊断兼容，恒返回 `0`（已移除旧 500 ms 定时基线）。
+默认关闭 `default_auto_on_boot` 时，一次性快捷解锁资格用尽后，需先在安全档归中并满足右拨杆条件，再由左 `Down` 切至 `Middle`。`armReady()` 反映归中基线，`neutralHeldMs()` 为兼容诊断恒返回 `0`，无需等待旧版的 500 ms。
 
-### 5. `ManualCommandMapper`
+`update()` 返回内部 `RcControlState` 只读引用，调用方应复制到局部变量，不可跨线程保留引用。
+
+### `ManualCommandMapper`
 
 ```cpp
 explicit ManualCommandMapper(const Config &config);
@@ -118,14 +124,16 @@ int ManualCommandMapper::map(const RemoteState &remote, OperatorIntent &out) con
 | `analog_deadband` / `channel_range` | `0.03f` / `660`；`normalizeChannel()` 先钳制 `raw/range` 再线性去除死区，死区内输出精确 `0`。 |
 | `mouse_yaw_scale` / `mouse_pitch_scale` | `0.002f` / `0.002f`（正式云台 `manual_profile.hpp` 覆盖为 `0.08f` / `0.04f`）；`ShooterSelectable` 另用 `mouse_yaw_rate_per_unit=0.002f`、`mouse_pitch_rate_per_unit=0.0016f`。 |
 | `input_profile` | 默认 `RemoteInputProfile::KeyboardMouseSelectable`（可选 `PhysicalRemote`、`ShooterSelectable`）。 |
-| `merge_keyboard_mouse` | 默认 `false`（正式云台为 `true`）：开启后手动档不需右拨杆切换键鼠，按轴独立——摇杆离开死区优先摇杆，回中后交给键盘/鼠标。 |
+| `merge_keyboard_mouse` | 默认 `false`（正式云台为 `true`）：实车手动档合并键鼠。平移轴优先使用非零摇杆，回中后接收键盘。Yaw 和 Pitch 逐轴比较摇杆与鼠标归一化值的绝对值，取较大者，相等时取摇杆。 |
 | `auto_on_up` / `navigation_on_middle` / `cruise_on_middle` | 默认均为 `false`；正式云台通过 `CommandArbiter::Config` 与 `effectiveMapperConfig()` 开启 `navigation_on_middle` 和 `cruise_on_middle`，保持左 `Up` 为手动档。 |
 
-轴向映射约定：`left_y → vx`、`-left_x → vy`、`-right_x → yaw_rate`、`right_y → pitch_rate`；`Dr16Decoder` 默认 `decode_wheel=true`，正式云台把拨轮用作小陀螺模拟强度调节（而非直接映射 `wz`）。
+轴向映射约定：`left_y → vx`、`-left_x → vy`、`-right_x → yaw_rate`、`right_y → pitch_rate`；`defaultRemoteReceiverConfig()` 显式设置 `decoder.decode_wheel=true`，正式云台把拨轮用作小陀螺模拟强度调节（而非直接映射 `wz`）。
 
 ## 调用示例
 
-### 云台应用装配来源与 `RcControlAdapter`
+### 注册遥控来源与板间裁判回调
+
+示例只展示注册阶段。应用还需启动板间端点，随后调用 `commands.start()`。
 
 ```cpp
 #include <robotics/command/command_manager.hpp>
@@ -134,7 +142,7 @@ int ManualCommandMapper::map(const RemoteState &remote, OperatorIntent &out) con
 
 using namespace skywalker::robotics;
 
-void setupGimbalInputs(CommandManager &commands, RemoteSource &remote_src,
+int setupGimbalInputs(CommandManager &commands, RemoteSource &remote_src,
                        InterBoardRefereeSource &referee_src,
                        skywalker::communication::navigation::NavigationReceiver &nav_rx) {
     referee_src.setFrameHandler(
@@ -143,8 +151,8 @@ void setupGimbalInputs(CommandManager &commands, RemoteSource &remote_src,
             (void)rx.forwardRefereeFrame(bytes, size);
         },
         &nav_rx);
-    (void)commands.registerSource(remote_src);
-    (void)commands.bindPermissions(referee_src);
+    const int ret = commands.registerSource(remote_src);
+    return ret == 0 ? commands.bindPermissions(referee_src) : ret;
 }
 ```
 
@@ -154,7 +162,7 @@ void setupGimbalInputs(CommandManager &commands, RemoteSource &remote_src,
 - `SourceDiagnostics::dropped_available == false` 表示底层不统计丢包数，不可当成“确认零丢包”。
 - `RcControlAdapter::withdraw()` 仅应由用户停机、急停或真实输入/链路过期触发，电机或 CAN 恢复状态不可撤销操作员意图。
 
-## 正文与源码
+## 相关文档与源码
 
 - [命令后台服务](../modules/robotics/command-service.md) · [命令三源台架](../../samples/robotics/command_manager/README.md) · [云台应用拨杆说明](../../applications/sentry_gimbal/README.md)
 - [command_source.hpp](../../include/robotics/command/command_source.hpp) · [receiver_sources.hpp](../../include/robotics/command/receiver_sources.hpp) · [rc_control_adapter.hpp](../../include/robotics/command/rc_control_adapter.hpp) · [manual_command_mapper.hpp](../../include/robotics/command/manual_command_mapper.hpp)

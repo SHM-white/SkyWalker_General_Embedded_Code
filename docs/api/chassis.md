@@ -1,11 +1,15 @@
-# 舵轮底盘与功率缩放：接口与调用参考
+# 舵轮底盘与功率缩放
 
-> **定位**：覆盖 v4 云台系→车体系运动变换、四轮舵轮运动学与逐轮独立 cos³ 控制（`SwerveKinematics` / `SwerveModule` / `SwerveChassis`）、八电机硬件适配（`SwerveHardware`）、底盘执行器（`ChassisExecutor`）与启发式功率限幅（`ChassisPowerLimiter`）。  
-> **头文件 / 命名空间**：`include/robotics/chassis/{reference_v4_motion,swerve_hardware,chassis_executor,chassis_power_limiter}.hpp`、`include/robotics/swerve/{swerve_types,swerve_kinematics,swerve_module,swerve_chassis}.hpp`（`skywalker::robotics`）。  
-> **Kconfig / 线程边界**：`CONFIG_SKYWALKER_ROBOTICS_SWERVE=y`（依赖 `SKYWALKER_LIB_ROBOTICS`）；单一底盘执行线程（500 Hz）独占状态；八台电机与 `motor::Group` 须长于执行器寿命，每条物理 CAN（CAN1 舵向、CAN2 轮驱）由应用周期末各 `commit()` 一次。  
-> **核心单位与约定**：四轮数组固定顺序 `FL, FR, RL, RR`；坐标系 `+x` 前、`+y` 左、`+wz` 逆时针；线速度 m/s、角速度 rad/s、功率 W、缓冲能量 J；**无四轮全局对齐互锁**，单轴缺反馈仅使本轴输出无效。
+`ChassisExecutor` 将车体系命令分解到四个舵轮，根据本轮反馈计算舵向和驱动输出，再经功率缩放交给 `SwerveHardware` 暂存。板间 v4 命令由应用先从云台系转入车体系。
 
-## 底盘每周期执行管线
+| 项目 | 约定 |
+| --- | --- |
+| 构建与命名空间 | `skywalker::robotics`。`CONFIG_SKYWALKER_ROBOTICS_SWERVE` 依赖 `SKYWALKER_LIB_ROBOTICS`，编译硬件适配和执行器还需 `CONFIG_SKYWALKER_DRIVER_MOTOR` |
+| 线程与资源 | 500 Hz 底盘线程独占状态。八台电机和 `motor::Group` 须比执行器存活更久。每周期由应用分别提交 CAN1（舵向）和 CAN2（轮驱） |
+| 轮序与坐标 | `FL, FR, RL, RR` 依次为左前、右前、左后、右后。`+x` 向前、`+y` 向左、`+wz` 逆时针 |
+| 单位 | 线速度 m/s，角速度 rad/s，功率 W，缓冲能量 J |
+
+## 每周期执行顺序
 
 ```mermaid
 flowchart LR
@@ -14,11 +18,11 @@ flowchart LR
     subgraph Pipeline["ChassisExecutor 内部步骤"]
         direction TB
         Read["1. SwerveHardware::read(feedback)"] --> Kin["2. SwerveKinematics::solve()<br/>→ 4× SwerveModule::step() (逐轮 cos³)"]
-        Kin --> Pwr["3. ChassisPowerLimiter::step()<br/>(真实/估计功率与缓冲计算缩放)"]
+        Kin --> Pwr["3. 按配置选择功率缩放<br/>预算启用且数据齐全时调用 ChassisPowerLimiter::step()"]
         Pwr --> Stage["4. SwerveHardware::stage(output, steer_scale, drive_scale)"]
     end
-    Exec --> Pipeline
-    Pipeline --> Commit["应用分别调用 steer_bus.commit() / drive_bus.commit()"]
+    Exec --> Read
+    Stage --> Commit["应用分别调用 steer_bus.commit() / drive_bus.commit()"]
 ```
 
 - **输入 / 依赖**：[PID 与工具](pid.md)、[DJI 电机与共享 CAN](motor-dji.md)、[双主控板间通信](interboard.md)
@@ -26,22 +30,27 @@ flowchart LR
 
 ## 接口契约
 
-### 1. `referenceV4ChassisToBody()`
+### `referenceV4ChassisToBody()`
 
 ```cpp
-inline ChassisCommand referenceV4ChassisToBody(ChassisCommand input, bool encoder_valid, double encoder_rad, double forward_zero_rad, float joint_direction, float gear_ratio, float spin_forward_scale = .3f, float spin_lateral_scale = .4f, float spin_heading_lead_rad = 0.0f);
+inline ChassisCommand referenceV4ChassisToBody(
+    ChassisCommand input, bool encoder_valid, double encoder_rad,
+    double forward_zero_rad, float joint_direction, float gear_ratio,
+    float spin_forward_scale = .3f, float spin_lateral_scale = .4f,
+    float spin_heading_lead_rad = 0.0f);
 ```
 
 头文件：[reference_v4_motion.hpp](../../include/robotics/chassis/reference_v4_motion.hpp)。将板间 v4 下发的云台系平移命令（`+X` 前、`+Y` 左）按大 Yaw 机械角旋转到车体系。
 
 | 参数 / 边界 | 含义与关键约束 |
 | --- | --- |
-| `encoder_rad` | **必须传入 `MotorSnapshot::native_unwrapped_position_rad`**（连续展开原生坐标），不可传原始 ±PMAX 折叠角：DM-J4310 单周期跨度为 25 rad 而非 $2\pi$ 整数倍，跨圈取模会引入 $|25 - 4\cdot 2\pi| \approx 0.133\text{ rad}$ 方向跳变。 |
+| `encoder_rad` | **必须传入 `MotorSnapshot::native_unwrapped_position_rad`**（连续展开原生坐标），不可传原始 ±PMAX 折叠角：DM-J4310 单周期跨度为 25 rad 而非 $2\pi$ 整数倍，跨圈取模会引入 $\lvert 25 - 4\cdot 2\pi \rvert \approx 0.133\text{ rad}$ 方向跳变。 |
 | `forward_zero_rad` / `joint_direction` / `gear_ratio` | 大 Yaw 相对车体前向零点、安装符号（严格 ±1）与减速比；内部先计算连续机械角再对 $2\pi$ 取余。 |
-| `spin_forward_scale` / `spin_lateral_scale` / `spin_heading_lead_rad` | 仅当 `|wz_rad_s| > 1e-4`（小陀螺状态）生效：按设定比例缩放平移并减去超前角 `spin_rate * spin_heading_lead_s`（哨兵 `0.04 s`），抵消旋转滞后。 |
-| 编码器失效行为 | `encoder_valid=false` 或任一参数非法时，清零 `vx_m_s` 与 `vy_m_s`，但**保留合法旋转 `wz_rad_s`**，不阻断原地小陀螺。 |
+| `spin_forward_scale` / `spin_lateral_scale` | 两者均须在 [0, 1]。当 `abs(wz_rad_s) > 1e-4` 时，若 `abs(vy) > 1e-4` 则选横向系数，否则在 `abs(vx) > 1e-4` 时选前向系数。所选系数同时作用于两个平移分量。哨兵两项均为 1.0 |
+| `spin_heading_lead_rad` | 仅旋转时从机械角减去该值。应用传入 `spin_rate * cal.chassis.spin_heading_lead_s`，哨兵超前时间 0.04 s。优先取新鲜的车体陀螺角速度，失效时使用命令角速度 |
+| 无效输入 | `Disabled` 原样返回。其他模式下，编码器无效或变换参数非法时只清零 `vx_m_s` 和 `vy_m_s`，保留 `wz_rad_s`，允许原地旋转 |
 
-### 2. `SwerveKinematics` 与 `SwerveChassis`
+### `SwerveKinematics` 与 `SwerveChassis`
 
 ```cpp
 explicit SwerveKinematics(const Config &config);
@@ -60,7 +69,7 @@ int SwerveChassis::step(const ChassisCommand &command, const ChassisFeedback &fe
 - `SwerveKinematics::Config` 包含四轮安装坐标 `locations[4]`、`max_wheel_velocity_m_s`、静止/恢复速度迟滞阈值 `stationary_epsilon_m_s=0.01` 与 `resume_velocity_m_s=0.02`。
 - `SwerveChassis::step()` 持续解算四轮，不等待全轮反馈就绪；各轮 `steer_valid` / `drive_valid` 与 enable generation 独立决定 `ModuleOutput::steer_output_valid` / `drive_output_valid`。
 
-### 3. `SwerveModule`（逐轮 cos³ 缩速，无全局对齐互锁）
+### `SwerveModule`（逐轮 cos³ 缩速，无全局对齐互锁）
 
 ```cpp
 explicit SwerveModule(const Config &config);
@@ -73,10 +82,13 @@ int SwerveModule::finishDrive(const ModuleFeedback &feedback, float dt_s, Module
 
 头文件：[swerve_module.hpp](../../include/robotics/swerve/swerve_module.hpp)。单轮舵向/轮驱解算核心：
 
-- 完成最短转向路径、180° 翻转迟滞（默认 `flip_enter_error_rad ≈ 95°`、`flip_exit_error_rad ≈ 85°`）、转向目标斜率限制（`steer_target_rate_rad_s=4`）、静止策略（`IdleBehavior::{Hold, Coast}`）与局部绝对角展开（不再存在旧 `steer_continuous_rad`）。
-- **逐轮 $\cos^3$ 驱动补偿**：`cosine_compensation` 默认 `true`，按本轮对齐误差对驱动目标施加 $\cos^3$ 缩速；**没有四轮全体对齐互锁**，`drive_output_valid` 仅由本模块自身反馈与舵向结果决定，舵向与轮驱各自独立恢复。
+| 处理阶段 | 行为与默认值 |
+| --- | --- |
+| `prepare()` | 局部展开绝对角，选择最短转向路径。180° 翻转的进入和退出阈值为 `flip_enter_error_rad`（约 95°）和 `flip_exit_error_rad`（约 85°）。`steer_target_rate_rad_s=4`，静止策略默认为 `IdleBehavior::Hold`，可选 `Coast` |
+| 对齐补偿 | `cosine_compensation=true` 时按本轮误差 $e$ 缩放驱动目标，比例为 $\max(\cos e, 0)^3$，余弦值不超过 `1e-6` 时取零。零比例仍是有效的零速目标 |
+| `finishDrive()` | 正常运动时，本轮舵向输出无效或驱动目标非有限会使本轮驱动输出无效。缺少轮驱反馈不阻止舵向恢复，各轮无需等待全车对齐 |
 
-### 4. `SwerveHardware`
+### `SwerveHardware`
 
 ```cpp
 SwerveHardware(const std::array<motor::Motor *, 8> &motors, motor::Group &group, const Config &config);
@@ -91,9 +103,9 @@ float SwerveHardware::absoluteCurrentSumA() const;
 std::uint64_t SwerveHardware::oldestFeedbackMs() const;
 ```
 
-头文件：[swerve_hardware.hpp](../../include/robotics/chassis/swerve_hardware.hpp)。按固定索引 `0..3`（舵向 FL/FR/RL/RR）、`4..7`（轮驱 FL/FR/RL/RR）注入八台电机指针与批量组。`stage()` 按轴携带 `enable_generation` 暂存缩放后电流并统计绝对电流总和 `absoluteCurrentSumA()`，**不提交 CAN 总线**。
+头文件：[swerve_hardware.hpp](../../include/robotics/chassis/swerve_hardware.hpp)。按固定索引 `0..3`（舵向 FL/FR/RL/RR）、`4..7`（轮驱 FL/FR/RL/RR）注入八台电机指针与批量组。`read()` 汇总新鲜、有效且有限的反馈电流绝对值，结果由 `absoluteCurrentSumA()` 返回。`stage()` 按轴携带 `enable_generation` 暂存缩放后的电流，作废无效轴的输出。CAN 提交由应用负责。
 
-### 5. `ChassisExecutor` 与 `ChassisPowerLimiter`
+### `ChassisExecutor` 与 `ChassisPowerLimiter`
 
 ```cpp
 ChassisExecutor(SwerveHardware &hardware, const SwerveChassis::Config &chassis, const Config &config);
@@ -117,8 +129,9 @@ int ChassisPowerLimiter::step(const ChassisPowerInput &input, float dt_s, Chassi
 
 | 配置项（`ChassisExecutor::Config`） | 默认值与边界 |
 | --- | --- |
-| 时效上限 | `command_timeout_ms=100`、`source_timeout_us=100000`、`max_cycle_us=20000`、`measurement_timeout_us=300000`、`permission_timeout_ms=300`。 |
-| 功率闭环策略 | `require_power_budget=false`、`power_model_calibrated=false`、`allow_estimated_power=false`；未标定模型时仅当允许估计回退才按 `estimate_idle_power_w + estimate_w_per_abs_amp * I_sum` 估算，绝不把功率预算冒充实测功率。 |
+| 时效 | `command_timeout_ms=100`、`max_cycle_us=20000`、`measurement_timeout_us=300000`、`permission_timeout_ms=300`。配置还声明 `source_timeout_us=100000`，当前 `update()` 按 `command.stamp` 检查命令时效 |
+| 功率预算 | `require_power_budget=false` 时舵向和轮驱缩放均为 1。启用后缓存最近有效的功率上限，缺少上限、新鲜缓冲能量或有效功率测量时沿用上次比例（初始为 1） |
+| 功率估算 | `power_model_calibrated`、`allow_estimated_power` 默认均为 `false`。启用估算要求模型已标定且 `estimate_w_per_abs_amp > 0`，否则 `begin()` 失败。允许回退且测量无效时按 `estimate_idle_power_w + estimate_w_per_abs_amp * I_sum` 估算。预算不能代替实测功率 |
 | `ChassisPowerLimiter::Config` | 台架启发式限幅器：`recovery_per_s=0.5`、`buffer_reserve_j=10`，依据 `measured_power_w`、`power_limit_w`、`buffer_energy_j` 输出 `[0, 1]` 的 `effort_scale`；非法数值或周期返回 `-EINVAL`。 |
 
 ## 调用示例
@@ -151,11 +164,11 @@ const auto yaw_tx = big_bus.commit();
 - 电机恢复按轴独立进行，`motor::Group` 仅用于批量使能/禁用，不形成跨轴故障传播。
 - `ChassisPowerLimiter` 是台架启发式模型，当前默认 `kSentryCalibration.confirmations.power_model = false`，不可直接当作赛场功率合规验收。
 
-## 正文与源码
+## 相关文档与源码
 
 - [执行器架构](../modules/robotics/executors.md) · [单舵轮样例](../../samples/robotics/swerve/README.md) · [四轮舵轮样例](../../samples/robotics/four_swerve/README.md)
 - [reference_v4_motion.hpp](../../include/robotics/chassis/reference_v4_motion.hpp) · [swerve_types.hpp](../../include/robotics/swerve/swerve_types.hpp) · [swerve_kinematics.hpp](../../include/robotics/swerve/swerve_kinematics.hpp)
 - [swerve_module.hpp](../../include/robotics/swerve/swerve_module.hpp) · [swerve_chassis.hpp](../../include/robotics/swerve/swerve_chassis.hpp) · [swerve_hardware.hpp](../../include/robotics/chassis/swerve_hardware.hpp)
-- [chassis_power_limiter.hpp](../../include/robotics/chassis/chassis_power_limiter.hpp) · [chassis_executor.hpp](../../include/robotics/chassis/chassis_executor.hpp) · [chassis_executor.cpp](../../lib/robotics/chassis_executor.cpp)
+- [chassis_power_limiter.hpp](../../include/robotics/chassis/chassis_power_limiter.hpp) · [chassis_executor.hpp](../../include/robotics/chassis/chassis_executor.hpp) · [chassis_executor.cpp](../../lib/robotics/chassis_executor.cpp) · [swerve.cpp](../../lib/robotics/swerve.cpp)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)

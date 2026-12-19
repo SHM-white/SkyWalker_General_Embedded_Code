@@ -1,14 +1,16 @@
 # 双 Yaw 速度、加速度分配与视觉轨迹控制方案
 
-日期：2026-11-13。
+大 Yaw 承担持续转向，小 Yaw 补偿快速变化和跟踪误差。`DualYawMotionAllocator` 已接入正式云台。本文保留 2026-11-13 回滚基线、约束推导和当时的接口建议。
+  
+  | 环节 | 现行入口 | 关键条件 |
+  |---|---|---|
+  | 分配 | [云台应用](../../applications/sentry_gimbal/src/gimbal_app.cpp) · [分配器](../../lib/robotics/dual_yaw_motion_allocator.cpp) | `dual_yaw_.update(alloc_input, tick.now_us)` 接收关节、载体、对端状态和视觉参考 |
+  | 发送 | [云台遥测](../../applications/sentry_gimbal/src/gimbal_telemetry.cpp) | I7 bit 17 表示通道授权，bit 18 还要求航向新鲜。I29 是最近提交的速率 |
+  | 执行 | [底盘应用](../../applications/sentry_chassis/src/chassis_app.cpp) | `heading_follower_.step()` 将世界航向跟随请求转换为关节速率，交给大 Yaw 执行器 |
+  
+  协议和应用接线见[大 Yaw 接口](../api/big-yaw.md)与[云台应用说明](../../applications/sentry_gimbal/README.md)。下文的“当前”以原提案时点为准。
 
-> **状态更正（2026-11-15 复核）**：`DualYawMotionAllocator` 已实现并接入正式云台（`main.cpp` 中每周期 `dual_yaw.update()`）；本文“尚未接入正式控制链路”的表述和部分参数已过时。当前行为见[大 Yaw 接口](../api/big-yaw.md)与[云台应用 README](../../applications/sentry_gimbal/README.md)。
-
-原状态：设计提案，尚未接入正式控制链路。
-
-本文对应当前回滚后的 `sentry_gimbal` / `sentry_chassis`，说明下一版如何实现“大 Yaw 承担持续、较低加速度的运动，小 Yaw 承担快速、小范围瞄准和跟踪误差补偿”。本次仅新增文档，不修改业务代码、不构建、不烧录。
-
-此前的 [双 Yaw 加速度协同控制实施方案](SkyWalker_双Yaw加速度协同控制_实施方案.md) 是 11 月 11 日基线下的历史方案，其中视觉启用状态、参数和接入路径不能直接当作当前状态。回滚背景见 [双 Yaw 回滚与控制分工分析](archive/双Yaw回滚与控制分工分析.md)。本文件作为本轮讨论的设计依据，不覆盖历史记录。
+此前的 [双 Yaw 加速度协同控制实施方案](SkyWalker_双Yaw加速度协同控制_实施方案.md) 是 11 月 11 日基线下的历史方案，其中视觉启用状态、参数和接入路径不能直接当作当前状态。回滚背景见 [双 Yaw 回滚与控制分工分析](archive/双Yaw回滚与控制分工分析.md)。
 
 ## 1. 目标、边界与预期行为
 
@@ -39,7 +41,7 @@
 - 不在未测量惯量、摩擦和转矩响应前添加加速度到电流的直接前馈。
 - 不把原先的大改代码整体重新启用。可复用的数据结构与算法必须按本文职责重新接入。
 
-## 2. 当前代码与目标方案的差别
+## 2. 回滚基线与目标方案的差别
 
 | 环节 | 当前回滚后的行为 | 下一版需要的行为 |
 | --- | --- | --- |
@@ -53,7 +55,7 @@
 
 当前 `manualCenteringConfig()` 的回中速度上限为 0.6 rad/s、加速度为 0.8 rad/s²；`big_yaw_native_acceleration_rad_s2` 为 20 rad/s²。它们位于不同层，不能把前者当成最终电机加速度保证，也不能把后者当成实测可用能力。
 
-当前代码中仍存在 `DualYawMotionAllocator` 文件，不代表正式应用正在使用它。实施时以应用调用路径为准。
+回滚基线保留了 `DualYawMotionAllocator` 文件。正式应用后来恢复了调用，入口见文首。
 
 ## 3. 坐标、零点与单位合同
 
@@ -90,7 +92,7 @@ s = direction_s * (q_s - q_center)
 | `yaw_center_rad` | 小 Yaw 的工作中心 | 大 Yaw 对底盘前向、IMU 航向零点 |
 | 外置 CAN IMU 的参考系 | 视觉绝对方向解释 | 电机编码器零点 |
 
-当前工作区大 Yaw 前向零点为 `0.048638f`。它由机械前向对齐时的 I17=0.048638 rad、旧 I18=-152.901703°计算得到，只表明该次编码器参考下的对齐关系。
+[默认哨兵标定](../../include/robotics/vehicle/profiles/sentry.hpp)的大 Yaw 前向零点为 `0.048638f`。它由机械前向对齐时的 I17=0.048638 rad、旧 I18=-152.901703°计算得到，只表明该次编码器参考下的对齐关系。
 
 DM 原始位置跨 ±12.5 rad 时，软件通过 ±25 rad 展开保持连续。它不是“每机械一圈修正一次”，计数也不跨 MCU 重启保存。重新上电后机械对齐位置的换系角是否稳定仍需实测，双 Yaw 分配器不能修复失去参考的编码器零点。
 
@@ -110,21 +112,21 @@ DM 原始位置跨 ±12.5 rad 时，软件通过 ±25 rad 展开保持连续。�
 
 ```mermaid
 flowchart TD
-    RC[遥控摇杆] --> Arb[现有输入仲裁与权限]
-    KM[遥控通道键鼠] --> Arb
-    Vision[视觉角度 速度 加速度] --> Arb
-    Arb --> Ref[输入适配与连续轨迹生成]
-    Ref --> Alloc[双 Yaw 分配与行程约束]
-    Alloc --> Big[大 Yaw 世界速度意图]
-    Alloc --> Head[头部姿态闭环与小 Yaw 补偿]
-    Big --> Chassis[底盘稳向 自转补偿 最终关节约束]
-    Chassis --> BM[大 Yaw 执行器]
-    Head --> SM[小 Yaw 执行器]
-    BM --> Measure[实测载体运动与关节反馈]
+    RC["遥控摇杆"] --> Arb["现有输入仲裁与权限"]
+    KM["遥控通道键鼠"] --> Arb
+    Vision["视觉角度 速度 加速度"] --> Arb
+    Arb --> Ref["输入适配与连续轨迹生成"]
+    Ref --> Alloc["双 Yaw 分配与行程约束"]
+    Alloc --> Big["大 Yaw 世界速度意图"]
+    Alloc --> Head["头部姿态闭环与小 Yaw 补偿"]
+    Big --> Chassis["底盘稳向 自转补偿 最终关节约束"]
+    Chassis --> BM["大 Yaw 执行器"]
+    Head --> SM["小 Yaw 执行器"]
+    BM --> Measure["实测载体运动与关节反馈"]
     SM --> Measure
     Measure --> Alloc
-    IMU[外置 CAN IMU] --> Head
-    IMU --> Feedback[视觉姿态回传]
+    IMU["外置 CAN IMU"] --> Head
+    IMU --> Feedback["视觉姿态回传"]
 ```
 
 分配器不能直接读取未通过仲裁的视觉缓存，也不能绕过遥控授权。切换来源时根据实测状态重新衔接轨迹，不能继续积分上一来源的状态。

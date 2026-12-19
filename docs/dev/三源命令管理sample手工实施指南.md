@@ -1,14 +1,24 @@
 # 三源命令管理 sample 手工实施指南
 
-> 状态说明：本指南的 sample 实施工作已完成。当前入口为 [samples/robotics/command_manager/README.md](../../samples/robotics/command_manager/README.md)，实现接口见[命令来源注册与后台仲裁服务记录](命令来源注册与后台仲裁服务实施指南.md)。本文保留原设计决策和逐步施工材料；其中“尚未写入源码”等语句是当时状态，不是当前状态。
+这个样例只观察遥控、视觉 AB 和裁判许可如何影响最终命令。终端或 VOFA 展示仲裁结果，样例不驱动电机。接线和运行见[样例说明](../../samples/robotics/command_manager/README.md)。
+  
+  ## 现行接口与原方案对照
+  
+  | 2026-09-30 方案 | [现行样例入口](../../samples/robotics/command_manager/src/main.cpp) |
+  |---|---|
+  | `InputSources::poll()` 汇总三路数据 | `registerSource()` 注册 `ArmedRemoteSource` 和 `VisionSource`，`bindPermissions()` 单独绑定裁判许可 |
+  | 主循环调用 `manager.step()` | `start()` 启动后台仲裁，由服务采集并发布 |
+  | 逐项传入遥测 | `snapshot(frame)` 成功后读取同一份 `CommandSnapshot`，从 `decision.command` 取最终命令 |
+  
+  “三源”按物理输入计数。`Navigation` 是服务支持的另一种命令角色，样例没有注册它。错误码和快照语义见[后台仲裁服务](命令来源注册与后台仲裁服务实施指南.md)。
+  
+  ## 原版样例的设计边界
+  
+  以下保留首版规则、代码草案及验收方法。同步调用示例用于解释仲裁次序，不能直接替换后台服务。
 
-日期：2026-09-30。目标目录建议为 `samples/robotics/command_manager/`。
+采用 MC02 作为第一块验证板。原定策略为“遥控决定 Safe/Manual/Auto；Manual 遥控底盘与云台；Auto 遥控底盘、视觉云台，右摇杆操作可立即抢占云台；裁判逐机构限制输出”。回中 200 ms 后等待新视觉帧再交回视觉，是本指南采用的默认返回策略。sample 不依赖先前报告中的电机、整机安全或 IMU 改造。
 
-本文安排一个专门观察命令管理的独立 sample：真实遥控器、视觉 AB 串口和裁判串口输入，终端或 VOFA 输出最终仲裁结果。本文是手工实施指南；以下新增接口、文件与代码尚未写入业务源码，也未构建或刷写。
-
-采用 MC02 作为第一块验证板。按你选择的策略，“遥控决定 Safe/Manual/Auto；Manual 遥控底盘与云台；Auto 遥控底盘、视觉云台，右摇杆操作可立即抢占云台；裁判逐机构限制输出”。回中 200 ms 后等待新视觉帧再交回视觉，是本指南采用的默认返回策略。sample 不依赖先前报告中的电机、整机安全或 IMU 改造。
-
-## 1. 最终调用方式与职责
+## 1. 原版同步调用与职责
 
 希望主循环最终只表达以下三步，优先级判断放在正式命令库中：
 
@@ -23,13 +33,13 @@ telemetry.emit(frame, decision, ret);
 
 ```mermaid
 flowchart LR
-    RC[RemoteReceiver] --> INPUT[InputSources：值快照]
-    V[VisionReceiver：RX only] --> INPUT
-    R[AsyncUart + RefereeService] --> INPUT
-    INPUT --> M[CommandManager：选择目标并按许可裁剪]
-    M --> D[CommandDecision：候选 / 最终命令 / 原因]
-    D --> T[终端日志]
-    D --> F[USB CDC / VOFA]
+    RC["RemoteReceiver"] --> INPUT["InputSources：值快照"]
+    V["VisionReceiver：RX only"] --> INPUT
+    R["AsyncUart + RefereeService"] --> INPUT
+    INPUT --> M["CommandManager：选择目标并按许可裁剪"]
+    M --> D["CommandDecision：候选 / 最终命令 / 原因"]
+    D --> T["终端日志"]
+    D --> F["USB CDC / VOFA"]
 ```
 
 裁判系统当前提供的是输出许可与功率额度，不产生 yaw/vx 目标。“最终命令”指命令层最终仲裁值；真实应用以后还需交给已有全局/局部执行安全层确认硬件状态。这里不模拟底盘 Ready 或心跳来通过执行安全检查。
@@ -180,7 +190,7 @@ void updateAutoOverride(OperatorIntent &, const CommandInputs &, core::TimeUs no
 | out 的 stamp | 本次决策时间/本地决策 sequence，不能代替输入新鲜度；输入 stamp 保持原值 |
 | 旧 overload | 现有应用和 `command_safety` 保持原调用方式、正常行为，手动目标生成与新入口复用 helper |
 
-## 5. CommandManager 实现方法
+## 5. 原版 CommandManager 同步仲裁方案
 
 ### 5.1 先抽取共享手动目标生成
 

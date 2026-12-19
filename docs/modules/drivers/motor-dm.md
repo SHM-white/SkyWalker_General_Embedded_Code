@@ -1,9 +1,10 @@
 # 达妙 J4310 CAN 电机驱动
 
-> **定位**：`J4310_2EC_V1_1` 的 MIT、PosVel、Velocity 三种持久模式，含反馈路由、故障握手和协议角展开。  
-> **权威源码**：[配置工厂](../../../include/drivers/motor/dm_motor.hpp) · [协议枚举](../../../include/drivers/motor/dm_protocol.hpp) · [帧编解码](../../../drivers/motor/dm/dm_protocol.cpp) · [角度与确认](../../../drivers/motor/motor.cpp) · [协议调度](../../../drivers/motor/can_bus.cpp)  
-> **线程 / 周期 / 单位**：应用周期写目标，总线线程异步握手。输出轴用 rad、rad/s，力矩用 **N·m**。默认反馈 50 ms、命令 20 ms、单次协议等待 3000 ms、重试间隔 100 ms。  
-> **核心不变量**：持久模式、PMAX、VMAX、TMAX 必须与驱动器一致。清错和使能分别等待对应 TX 之后的真实反馈。
+本页说明 `J4310_2EC_V1_1` 三种持久模式的配置、反馈路由、故障握手和协议角展开。
+
+应用周期写目标，总线线程异步握手。输出轴用 rad、rad/s，力矩用 N·m。持久模式和 PMAX、VMAX、TMAX 须与驱动器一致。清错与使能分别等待对应 TX 完成后的反馈。
+
+**源码**　[配置工厂](../../../include/drivers/motor/dm_motor.hpp) · [协议枚举](../../../include/drivers/motor/dm_protocol.hpp) · [帧编解码](../../../drivers/motor/dm/dm_protocol.cpp) · [角度与确认](../../../drivers/motor/motor.cpp) · [协议调度](../../../drivers/motor/can_bus.cpp)
 
 ## 选模式和配置
 
@@ -26,7 +27,14 @@ static Motor joint{dm::j4310Mit({
 })};
 ```
 
-这些量程是[样例](../../../samples/motor/dm_mit_control/src/main.cpp)的示例值。三个协议量程均需有限且为正，软件上限满足 `0 < torque_limit_nm ≤ TMAX`。`setTorque()` 产生仅含前馈力矩的 MIT 命令，其余工程量为零。`setMit()` 的软件上限约束 `torque_ff_nm`，驱动器内部的 Kp、Kd 还会产生额外作用。
+本段沿用 [MIT 样例](../../../samples/motor/dm_mit_control/src/main.cpp)的协议量程，示例软件上限 `torque_limit_nm` 单独设为 1 N·m，样例源码为 10 N·m。三个协议量程均需有限且为正，软件上限满足 `0 < torque_limit_nm ≤ TMAX`。`setTorque()` 产生仅含前馈力矩的 MIT 命令，其余工程量为零。`setMit()` 的软件上限约束 `torque_ff_nm`，驱动器内部的 Kp、Kd 还会产生额外作用。
+
+| `Timing` 参数 | 默认值 | 用途 |
+| --- | ---: | --- |
+| `feedback_timeout_ms` | 50 ms | 判断反馈新鲜度 |
+| `command_timeout_ms` | 20 ms | 检查目标写入年龄 |
+| `enable_timeout_ms` | 3000 ms | 单次协议等待上限 |
+| `retry_interval_ms` | 100 ms | 协议重试间隔 |
 
 ## 位布局与共享 master_id
 
@@ -48,6 +56,8 @@ static Motor joint{dm::j4310Mit({
 `DriveStatus` 的 `0x0` 为 `Disabled`，`0x1` 为 `Enabled`。`0x8–0xE` 依次为过压、欠压、过流、MOS 过温、电机过温、通信丢失、过载。其余值映射为 `Unknown`，也按故障处理。查看 `native_drive_status_valid` 和 `native_temperatures_valid` 后再读原始状态和两路温度。
 
 ## 协议恢复与 ±PMAX 展开角
+
+### 特殊帧与确认顺序
 
 特殊帧沿用当前模式的控制 ID，DLC 为 8，B0–B6 均为 `FF`。
 
@@ -85,7 +95,9 @@ flowchart TD
     Keep["disable() / reseedPosition()<br/>均保留原始角和跨度计数"] -.-> Angle
 ```
 
-同一毫秒内也能用回调序号判先后。清错探测可发 `Disable`，使能探测用中性目标。MIT 各工程量置零，Velocity 速度置零，PosVel 使用已知原生位置和零速度上限，缺少位置就跳过。进入 `Active` 后有 100 ms 宽限，随后再收到 `Disabled` 会记录 `UnexpectedDisabled`。用户取消运行时中止自动尝试，详见[停止进度](motor.md)。
+DM 允许同一毫秒内的多帧反馈，`callback_order` 必须递增，接收时间不能回退。清错探测可发 `Disable`，使能探测用中性目标。MIT 各工程量置零，Velocity 速度置零，PosVel 使用已知原生位置和零速度上限，缺少位置就跳过。进入 `Active` 后有 100 ms 宽限，随后再收到 `Disabled` 会记录 `UnexpectedDisabled`。用户取消运行时中止自动尝试，详见[停止进度](motor.md)。
+
+### 区分三种位置读数
 
 | 位置读数 | 本例 PMAX = 12.5 rad 时的含义 |
 | --- | --- |
@@ -94,5 +106,7 @@ flowchart TD
 | `feedback.position_rad` | 首帧相对位置为 0，正常时累计修正过的差分。参考丢失后需由已知连续坐标重设 |
 
 展开计数在反馈间断时也保留，但相邻读数无法辨识超过半跨度的真实运动。间断或设备重启后要独立判断坐标是否仍可信。
+
+## 相关文档
 
 [DM API](../../api/motor-dm.md) · [原生速度](../../../samples/motor/dm_velocity_control/) · [原生位置速度](../../../samples/motor/dm_position_control/) · [MIT 软件速度环](../../../samples/motor/dm_mit_velocity_control/) · [MIT 软件位置环](../../../samples/motor/dm_mit_position_control/)

@@ -1,42 +1,36 @@
 # 小 Yaw 机械中心标定
 
-> **2026-11-15 复核**：中心标定思路仍可复用，但数据流已改为 `dualYawAllocatorConfig()` 的 `joint_center_rad`/`center_*`；`YawCenteringController` 已作废。当前中心值见 `calibration.hpp`。
+标定小 Yaw 时，先在机械中心读取关节反馈，再把该角度写入所选车型的 `yaw_center_rad`。这个值供双 Yaw 分配器计算回中偏差，松手时小 Yaw 不会独立执行位置命令。
 
-## 当前情况与目标
+## 标定基准
 
-当前 `include/robotics/vehicle/calibration.hpp` 用 `(yaw_min_rad + yaw_max_rad) * 0.5f` 作为 `yaw_center_rad`，因此大 Yaw 跟随的目标是**软件限位的中点**。改为现场测得的机械中心后，大 Yaw 在其他条件满足时会跟随小 Yaw，使小 Yaw 相对于大 Yaw 趋近该中心；这不是给小 Yaw 直接下一个机械位置目标。遥控松手也不表示小 Yaw 独立地向该位置转动。
+| 参数 | 默认哨兵值 | 含义 |
+| --- | ---: | --- |
+| `small_yaw.encoder_zero_ticks` | 5670 | GM6020 编码器零点，传动比 1 |
+| `yaw_low_ticks` / `yaw_high_ticks` | 5770 / 7340 | 软件限位，约 0.0767～1.2809 rad |
+| `yaw_center_rad` | 0.35 rad | 独立标定值，旧软件中点为 6555 tick，约 0.6788 rad |
+| `center_deadband_rad` / `vision_center_deadband_rad` | 0.0087 / 0.10 rad | 普通与视觉回中死区 |
 
-数据流：机械中心标定值 → `yaw_center_rad` → `manualCenteringConfig().center_rad` → `YawCenteringController` 计算 `小 Yaw 反馈角 - 中心角` → 大 Yaw 世界角速度请求。正式应用还用板载载体角速度补偿小 Yaw；回中依赖实时遥控授权、板间连接、载体航向和电机反馈有效。
-
-以下以当前仓库正式应用 `applications/sentry_gimbal`、GM6020、传动比 1 和现有软件限位为前提。指定的附件快照在当前环境不可读取，下面的行号和值来自工作区版本；如果实际固件的标定或应用不同，要以现场版本为准。
+[车型标定](../../include/robotics/vehicle/profiles/sentry.hpp)经 [`dualYawAllocatorConfig()`](../../include/robotics/vehicle/manual_profile.hpp) 写入 `joint_center_rad`。分配器结合关节反馈与载体运动生成大 Yaw 世界速率请求。正式应用已不走旧 `YawCenteringController` 路径。
 
 ## 1. 测量机械中心
 
 1. 撤销遥控运行授权并断开电机动力，固定或支撑机构。手动缓慢将云台对准你定义的机械中心，例如小 Yaw 头部与大 Yaw 载体的结构中心线重合；确认该位置在安全行程内。
-2. 在保持电机不输出的条件下通电读取有效反馈。正式云台诊断 VOFA 通道 9 是小 Yaw `feedback.position_rad`，单位 rad；通道 6 `valid` 应为 1。记录稳定的读数 `机械中心反馈角`，以及通电启动位置和测量条件。不要把通道 8 目标角或通道 17 中心偏差当作反馈角。
+2. 保持电机无输出，通电读取[云台遥测](../../applications/sentry_gimbal/src/gimbal_telemetry.cpp)。VOFA `I0=113` 时，确认 `I7` 的 bit 15 有效，记录稳定的 `I14`（关节反馈，rad）、启动位置和测量条件。也可读取有效的 SirinLink `gimbal.joint_angle`。`I9` 是头部目标角，`I17` 是速度参考。
 3. 若只能取得 GM6020 原始编码器 tick，工作区当前的 `small_yaw.encoder_zero_ticks` 为 5670，单圈 8192 tick；当测得的 tick 与零点的差在 `[-4096, 4095]` 内，且与限位处于相同连续参考分支时，中心角为 `(实测 tick - 5670) * 6.283185307179586 / 8192` rad。例如**假设**测得 6500 tick，结果约为 0.6366 rad；6500 只是算例，不是本车实测值。驱动绝对角对差值按 8192 环绕到 `[-4096, 4095]`，有限位轴再以该绝对角建立连续位置参考，后续连续位置可能跨圈；跨圈、超过半圈或连续参考分支不确定时不要直接套用差值，应确认启动参考及整个安全行程的坐标一致。
 
-当前软件限位为 tick 5770～7340，即约 0.0767～1.2809 rad；原中点是 6555 tick，约 0.6788 rad。它们是源码配置值，不代表实测的机械安全端点。如果机械中心不在现有软件限位内，先停机核实物理中心、参考分支及安全端点；不要为了通过编译盲目放宽限位。
+软件端点不能代替实测安全端点。中心超出限位时先停机核对物理中心、参考分支及安全行程，切勿为通过编译放宽限位。
 
 ## 2. 修改中心标定
 
-在 `include/robotics/vehicle/calibration.hpp` 中，保留 `small_yaw.encoder_zero_ticks`、`yaw_low_ticks`、`yaw_high_ticks` 及它们算出的限位，将现有中心定义替换为测量结果，例如：
+先通过 [active_vehicle.hpp](../../include/robotics/vehicle/active_vehicle.hpp) 确认实际车型。默认哨兵在 `profiles/sentry.hpp` 的 `cal.gimbal` 初始化列表中设置中心。保留零点和两端限位，替换现有字段即可。`calibration.hpp` 仅导出活动车型的配置。
 
 ```cpp
-// 实测机械中心的反馈角（rad）；以下数值仅为示例，必须替换为本车读数。
-inline constexpr float yaw_center_rad = 0.6366f;
+// 算例：6500 tick，实际使用时替换为该车的测量结果。
+.yaw_center_rad = 0.6366f,
 ```
 
-如果需要保留 tick 记录，可在确认参考分支后改为：
-
-```cpp
-// 6500 仅作演示，替换成机械中心处的实测 tick。
-inline constexpr int yaw_mechanical_center_ticks = 6500;
-inline constexpr float yaw_center_rad =
-    (yaw_mechanical_center_ticks - static_cast<int>(small_yaw.encoder_zero_ticks)) * two_pi / 8192.0f;
-```
-
-现有 `static_assert` 要求中心严格处于 `yaw_min_rad` 和 `yaw_max_rad` 之间。不要只改编码器零点：它改变的是整个反馈坐标基准，软件限位也随之变化，无法单独表达回中目标。当前实现不需要修改 `manualCenteringConfig()` 或回中控制器；共享配置也会影响使用该中心的双 Yaw 上车样例。
+若保留 tick 记录，可在同一参考分支上用 `(6500 - 5670) * two_pi / 8192.0f` 表示该值。[车型校验](../../include/robotics/vehicle/vehicle_calibration.hpp)要求 `yawMinRad() < yaw_center_rad < yawMaxRad()`。改动零点会同时移动整套反馈坐标与限位。所有读取该车型中心的样例也会受影响。
 
 ## 3. 编译与上车确认
 
@@ -47,9 +41,7 @@ west build -b dm_mc02/stm32h723xx applications/sentry_gimbal -d ../build/applica
 west flash -d ../build/applications/sentry_gimbal
 ```
 
-先支撑机构、清空活动范围并准备好停机；上电后先保持撤权，核对通道 9 在机械中心附近等于所填值。再按照正式应用的解锁流程，以小偏角分别从中心两侧观察：通道 17 应分别异号、在中心附近接近 0；大 Yaw 应使小 Yaw 相对中心的偏差减小。如果偏差增大、机构接近限位或有异常，立即撤权停机，检查安装方向、参考坐标和载体角速度补偿，不要直接扩大限位或提高增益。
-
-当前正式应用的停止死区为 0.003 rad，重新跟随阈值为 0.005 rad，且速度有斜坡；因此停止位置可能落在中心附近，不保证精确等于某一个读数。若大 Yaw 不动，先查授权、板间反馈、载体航向和小 Yaw 反馈是否有效，再查中心参数。此指南没有实测、编译或烧录记录。
+回中存在死区和速率限制，稳定值允许有小偏差。大 Yaw 不动作时，先查运行授权、板间反馈、载体航向和小 Yaw 反馈，再查中心参数。本指南不含实测、编译或烧录结果。
 
 ## 完成清单
 

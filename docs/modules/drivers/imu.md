@@ -1,9 +1,12 @@
 # IMU 独立采集源、姿态滤波与温控
 
-> **定位**：为板载 BMI088、外置 DM-IMU-L1 CAN 或 RS485 各建一个独立数据源，向控制线程提供带时间戳的快照。  
-> **权威源码**：[ImuSource](../../../include/drivers/imu/imu.hpp) · [快照类型](../../../include/drivers/imu/imu_types.hpp) · [ImuState](../../../drivers/imu/imu_state.cpp) · [ImuReceiver](../../../drivers/imu/imu_receiver.cpp) · [驱动实现](../../../drivers/imu/)  
-> **线程 / 周期 / 单位**：每源一个采集所有者，可多线程读。默认每轮服务后休眠 1000 µs。时间戳为本机单调时钟 µs，向量用 m/s²、rad/s，温度用 °C。  
-> **核心不变量**：按字段检查 `fresh_mask`。比较两个姿态时还要核对 `frame_id`、`epoch` 和姿态质量。
+为板载 BMI088、外置 DM-IMU-L1 CAN 或 RS485 各建一个独立数据源，向控制线程提供带时间戳的快照。
+
+每源一个采集所有者，可多线程读。默认每轮服务后休眠 1000 µs。时间戳为本机单调时钟 µs，向量用 m/s²、rad/s，温度用 °C。
+
+按字段检查 `fresh_mask`。比较两个姿态时还要核对 `frame_id`、`epoch` 和姿态质量。
+
+**源码**　[ImuSource](../../../include/drivers/imu/imu.hpp) · [快照类型](../../../include/drivers/imu/imu_types.hpp) · [ImuState](../../../drivers/imu/imu_state.cpp) · [ImuReceiver](../../../drivers/imu/imu_receiver.cpp) · [驱动实现](../../../drivers/imu/)
 
 ## 三类后端如何发布快照
 
@@ -12,8 +15,8 @@ flowchart TD
     Sensor["BMI088 · accel0 / gyro0<br/>分别读取与打时戳"] --> BMI["Bmi088Imu<br/>加速度、角速度、温度"]
     BMI -->|"两次读取成功且偏差合格"| EKF["可选 QuaternionEkf<br/>姿态、零偏与质量"]
     BMI -->|"可选平面航向"| Yaw["PlanarYawIntegrator<br/>独立校准与积分"]
-    Push["独占 CAN3 · ActiveReport<br/>模块主动上报"] --> Can["DmImuCanSource<br/>64 帧队列，按类型解码"]
-    Poll["独占 CAN3 · RequestReply<br/>主控轮询 RID"] --> Can
+    Push["独占 CAN（云台为 CAN3）· ActiveReport<br/>模块主动上报"] --> Can["DmImuCanSource<br/>64 帧队列，按类型解码"]
+    Poll["独占 CAN（云台为 CAN3）· RequestReply<br/>主控轮询 RID"] --> Can
     UART["RS485 · AsyncUart + DMA<br/>24 字节请求应答"] --> Serial["DmImuRs485Source<br/>解析、比例换算"]
     BMI --> State["各实例自己的 ImuState<br/>按 updated_mask 校验并发布"]
     Yaw --> State
@@ -29,7 +32,7 @@ flowchart TD
     Owner -.-> Serial
 ```
 
-图中三条分支分别实例化。`ImuReceiver` 只管理传入的一个源，不合并多台传感器的数据。
+每个 `ImuReceiver` 管理一个源。工作线程只调用一次 `source.init()`，即使初始化报错也继续调用 `service()`，以便 RS485 源在内部恢复 UART。
 
 | 调用 | 预期结果与诊断 |
 | --- | --- |
@@ -38,9 +41,9 @@ flowchart TD
 | `receiver.snapshot()` | 短锁复制、锁外计算年龄，无外设 I/O。`status()` 单独读取，与快照不保证同一时刻 |
 | 生命周期 | 使用接收线程后，由它独占源和加热器的初始化与服务。源、接收器、估计器、设备和 DMA 缓冲长期存活，无运行中销毁或重启接口 |
 
-### Snapshot 字段与有效期
+## Snapshot 字段与有效期
 
-`capabilities` 表示支持的字段，`stamp.valid` 表示已有有效测量，`fresh_mask` 表示此刻未过期。仅 `State::Running` 计算新鲜位，`Uninitialized` 和 `Fault` 时为零。年龄须在 `[0, limit]` 内。
+`capabilities` 表示支持的字段，`stamp.valid` 表示已有有效测量，`fresh_mask` 表示读取快照时尚未过期。仅 `State::Running` 计算新鲜位，`Uninitialized` 和 `Fault` 时为零。年龄须在 `[0, limit]` 内。
 
 | `sample` 字段 | 掩码 / 默认有效期 | 单位和使用条件 |
 | --- | --- | --- |
@@ -99,7 +102,7 @@ flowchart LR
 | [Config](../../../include/drivers/imu/dm_imu_can.hpp) 字段 | 默认值与约束 |
 | --- | --- |
 | `can`、`slave_id`、`feedback_id` | 传入可用设备。请求发到 `0x01`，接收 `0x11`，须为不同的标准 ID |
-| `mode` | `ActiveReport` 只收。`RequestReply` 用于被动模块，一次一个请求 |
+| `mode` | 默认 `ActiveReport` 只收。`RequestReply` 用于被动模块，一次一个请求 |
 | `attitude` | `Quaternion=4`，可选 `Euler=3`。只发布选定的姿态流 |
 | `request_interval_us`、`response_timeout_us` | 事务结束后至少等 1000 µs；TX 完成后应答窗口 50000 µs |
 | `max_retries`、`recovery_retry_us` | 默认重试 2 次，允许 0–3。控制器恢复重试 100000 µs |
@@ -118,9 +121,15 @@ flowchart LR
 
 ## DM-IMU-L1 RS485
 
-[RS485 源](../../../drivers/imu/dm_imu_rs485.cpp)通过 `AsyncUart` 轮询 2.x 固件，使用[固定 24 字节协议](../../../drivers/imu/dm_imu_protocol.cpp)。帧头 `A5 0D ID RID`，B4 为 0，B5 起为小端 float32，B21 为响应码，末尾 `00 5A`，无 CRC。收发器须抑制本机回显。
+[RS485 源](../../../drivers/imu/dm_imu_rs485.cpp)通过 `AsyncUart` 轮询[协议头文件](../../../include/drivers/imu/dm_imu_protocol.hpp)注明的 2.0.3.0 固件，使用[固定 24 字节协议](../../../drivers/imu/dm_imu_protocol.cpp)。帧头 `A5 0D ID RID`，B4 为 0，B5 起为小端 float32，B21 为响应码，末尾 `00 5A`，无 CRC。收发器须抑制本机回显。
 
-默认 ID 1，RID 按 3（四元数）→ 1（角速度）→ 0（加速度）轮询。组帧超时 20 ms，应答超时 50 ms，最多重试 2 次，事务间隔 1 ms。两个向量比例系数默认均为 1，先换算再旋转。UART 块时间戳只有 ms 精度，换算成 µs 后仍保留该精度。
+| RS485 参数 | 默认值或处理方式 |
+| --- | --- |
+| `protocol.id` / RID 顺序 | ID 为 1，依次请求 3（四元数）、1（角速度）、0（加速度） |
+| `assembly_timeout_us` / `response_timeout_us` | 组帧 20 ms，应答 50 ms |
+| `max_retries` / 事务间隔 | 默认重试 2 次，可配置 0–3 次。事务结束后等 1 ms |
+| `acceleration_scale` / `angular_velocity_scale` | 默认均为 1，先按比例换算再旋转 |
+| 到达时间 | UART 块时间戳的精度为 ms，换算成 µs 后仍保留该精度 |
 
 ## ImuHeater 与板级 PWM
 
@@ -131,7 +140,7 @@ flowchart LR
 
 [温控器](../../../drivers/imu/imu_heater.cpp)从 `PWM_DT_SPEC_GET(DT_ALIAS(imu_heater))` 接收配置。`init()` 先写零占空比。默认目标 50 °C，控制周期 100 ms，温度超时 200 ms，PID 输出 duty 为 0–1。这个超时比快照温度的 1 s 更短。
 
-即使本轮未更新，接收线程也检查温度。过期、非有限、低于 −40 °C、达到 65 °C、时间倒退或 PID/PWM 错误都会触发清历史并尝试关闭。查 `heater_error` 和 `heater_disable_error` 区分原始错误与关断失败，后者发生时 duty 保留上次记录。
+加热器初始化成功后，即使本轮没有新测量，接收线程也会检查温度。过期、非有限、低于 −40 °C、达到 65 °C、时间倒退或 PID/PWM 错误都会触发清历史并尝试关闭。查 `heater_error` 和 `heater_disable_error` 区分原始错误与关断失败，后者发生时 duty 保留上次记录。
 
 ## 编译选择
 
@@ -144,5 +153,7 @@ flowchart LR
 | `CONFIG_SKYWALKER_IMU_DM_CAN` | 依赖 `CONFIG_CAN`。应用用 `CONFIG_SKYWALKER_IMU_DM_CAN_PASSIVE` 选择被动模式，默认 n |
 | `CONFIG_SKYWALKER_IMU_DM_CAN_SLAVE_ID` / `CONFIG_SKYWALKER_IMU_DM_CAN_FEEDBACK_ID` | 应用配置地址，实例最终使用传入的 `Config` |
 | `CONFIG_SKYWALKER_IMU_DM_RS485` | 依赖 `CONFIG_SKYWALKER_UART_TRANSPORT`，选择 `CONFIG_SKYWALKER_IMU_DM_PROTOCOL` |
+
+## 相关文档
 
 [IMU API](../../api/imu.md) · [单独检查头部 IMU](../../../samples/bringup/gimbal_head_imu/README.md) · [双 IMU](../../../samples/imu/dual_imu/README.md) · [惯性参考 API](../../api/inertial.md)

@@ -1,11 +1,21 @@
 # 速度与位置电机控制：VelocityMotor 与 PositionMotor
 
-> **定位**：把单轴 `MotorSnapshot` 和当前目标送入纯 C 控制内核，暂存带采样代次的电流或力矩。`PositionMotor` 还可切换到外部陀螺速度反馈。  
-> **权威源码**：[VelocityMotor](../../../include/control/velocity_motor.hpp) · [PositionMotor](../../../include/control/position_motor.hpp) · [单位与诊断枚举](../../../include/control/motor_common.hpp) · [控制器实现](../../../lib/control/motor_control.cpp)  
-> **线程 / 周期 / 单位**：每轴一个执行写者，应用每周期调用一次选定路径，再按物理 CAN 发布。位置 rad、速度 rad/s、加速度 rad/s²、`dt_s` 为 s，输出为 A 或 N·m。  
-> **核心不变量**：`update() == 0` 可以表示已接收目标但正在等待。看 `output_valid` 判断是否暂存新输出，看总线状态判断是否发出。
+把单轴 `MotorSnapshot` 和当前目标送入纯 C 控制内核，暂存带采样代次的电流或力矩。`PositionMotor` 还可切换到外部陀螺速度反馈。
 
-## 选控制器与绑定输出
+每轴由一个执行线程写入，每拍只选一条控制路径。位置、速度、加速度分别用 rad、rad/s、rad/s²，`dt_s` 用 s，输出用 A 或 N·m。
+
+**源码**　[VelocityMotor](../../../include/control/velocity_motor.hpp) · [PositionMotor](../../../include/control/position_motor.hpp) · [单位与诊断枚举](../../../include/control/motor_common.hpp) · [控制器实现](../../../lib/control/motor_control.cpp)
+
+## 从目标到总线发送
+
+| 阶段 | 判断依据 |
+| --- | --- |
+| 接收目标 | `update() == 0` 包含等待状态。查看 `target_sequence` 和 `issue` |
+| 暂存输出 | `output_valid == true` 表示本次成功暂存，首拍可能为零 |
+| 发布批次 | 同一总线的各轴更新完后调用一次 `bus.commit()`，记录返回的 `error` 和 `sequence` |
+| 观测发送 | 结合 `bus.status().last_tx` 的用途、序号和错误定位最近一次传输，详见[公共电机模型](../drivers/motor.md) |
+
+## 选择控制器与绑定输出
 
 | 目标来源 | 控制入口 | 必需反馈与用途 |
 | --- | --- | --- |
@@ -19,7 +29,7 @@
 | `configure()` 检查项 | 要求 |
 | --- | --- |
 | `effort_unit` | DJI 用 `EffortUnit::Ampere`，要求 `CommandCurrent`。DM MIT 用 `EffortUnit::NewtonMeter`，要求 `CommandTorque`。`Unspecified` 无效；DM 原生 Velocity / PosVel 直接走[驱动接口](../drivers/motor-dm.md) |
-| 环路限幅 | 每个已启用速度环的 `effort_abs_max` 在 0 与电机软件上限之间。外环输出上下限必须落在内环速度请求范围内 |
+| 环路限幅 | 每个已启用速度环的 `effort_abs_max` 须满足 `0 ≤ effort_abs_max ≤ 电机软件上限`。外环输出上下限必须落在内环速度请求范围内 |
 | 时间范围 | 编码器串级两个 PID 的 dt 区间必须有交集。外置路径单独采用 `external_velocity.regulator.feedback` 的范围 |
 | 可选路径 | `has_external_velocity=true` 才校验并启用外部速度环。`external_acceleration_effort_gain` 有限且非负；`mit_damping_kd` 在 0–5 内，正值要求 DM MIT 力矩输出 |
 | 写入身份 | 默认使用控制器自身地址。已绑定不同身份返回 `-EBUSY`，重复配置返回 `-EALREADY`。共享 `execution_owner` 时同一执行线程每拍只选一个控制器写值 |
@@ -30,7 +40,9 @@
 
 ```mermaid
 flowchart TD
-    Snap["采样一次 MotorSnapshot<br/>校验配置、输入和 dt"] --> Gate{"本轴参考可用、字段有效且新鲜<br/>Active 且周期合格？"}
+    Snap["采样一次 MotorSnapshot"] --> Inputs{"配置、目标、dt 数值合法？"}
+    Inputs -->|"否"| Error["返回负错误码，查看 error 和 issue"]
+    Inputs -->|"是"| Gate{"本轴参考可用、字段有效且新鲜<br/>Active 且周期合格？"}
     Gate -->|"等待"| Wait["作废旧计算输出，清本轴历史<br/>issue 说明原因，output_valid = false"]
     Gate -->|"通过"| Gen{"enable_generation 或<br/>reference_generation 变化？"}
     Gen -->|"是"| Reset["按新反馈重建所选环路历史<br/>禁止沿用前一代积分"]
@@ -221,6 +233,8 @@ int updateHead(bool imu_usable, float request, float gyro, float physical_angle,
 | 速度环 `filtered_velocity_rad_s`、`velocity_reference_rad_s`、`regulator.feedback.saturated` | 在速度控制器读 `output`，位置控制器读 `output.velocity`。区分滤波延迟、斜坡限速和 PID 饱和 |
 | `motor.enable_generation`、`motor.reference_generation` | 解释激活变化、位置重建和历史清空。驱动并发约定见[公共电机模型](../drivers/motor.md) |
 
+### 按 ControlIssue 排查
+
 | `ControlIssue` | 返回值 / 排查方向 |
 | --- | --- |
 | `None` | 正常更新时返回 0，仍需看有效标志 |
@@ -229,5 +243,7 @@ int updateHead(bool imu_usable, float request, float gyro, float physical_angle,
 | `InvalidPeriod` | 非有限或负 dt 返回 `-EINVAL`。有限非负但超出适用 PID 窗口时等待，含 dt 为 0 |
 | `NotConfigured`、`InvalidTarget` | 未配置为 `-EACCES`。检查数值、速度请求上限、外置路径开关和目标序号 |
 | `OutputRejected` | 内核或暂存失败，读取 `error`，核对限幅、单位和写入身份 |
+
+## 相关文档
 
 [电机控制 API](../../api/motor-control.md) · [PID API](../../api/pid.md) · [DJI API](../../api/motor-dji.md) · [DM API](../../api/motor-dm.md) · [惯性云台样例](../../../samples/robotics/inertial_gimbal/README.md) · [电机恢复样例](../../../samples/motor/recovery/README.md)
