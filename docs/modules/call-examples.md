@@ -1,235 +1,317 @@
 # 封装模块调用示例
 
-本页展示公共封装对象的实际调用顺序。代码聚焦模块 API；型号、控制器参数、设备树 alias 和错误日志应结合链接样例配置。模块与其引用对象、UART DMA 缓冲、设备回调上下文都应保持足够长的生命周期。
+> **定位**：汇总 SkyWalker 各公开封装模块（电机、控制器、IMU、通信接收器、板间端点、命令服务、机构执行器与周期调度/指示器）的现行 C++20 标准调用模板与对象生命周期约束。  
+> **权威源码**：[Motor / CanBus](../../include/drivers/motor/can_bus.hpp) · [ImuReceiver](../../include/drivers/imu/imu_receiver.hpp) · [RemoteReceiver](../../include/communication/remote/remote_receiver.hpp) · [RefereeReceiver](../../include/communication/referee/referee_receiver.hpp) · [NavigationReceiver](../../include/communication/navigation/navigation_receiver.hpp) · [InterBoardEndpoint](../../include/communication/interboard/interboard_endpoint.hpp) · [VisionReceiver](../../include/communication/vision/vision_receiver.hpp) · [PeriodicLoop](../../include/core/periodic_loop.hpp) · [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp)  
+> **线程 / 周期 / 协议速率**：所有对象及其 `__nocache` DMA 缓冲均须静态构造并存活至重启；后台工作线程按 500 µs–10 ms 异步生产快照，主控制线程通过 `PeriodicLoop`（云台 1 ms / 底盘 2 ms）驱动同步闭环。  
+> **核心不变量**：严格遵守“静态构造 → 装配注册 → 启动后台与总线 → 执行器 `begin()` → 周期循环（先采样再计时 → 更新暂存 → 每条 CAN 提交一次 → 遥测与指示）”的顺序；不得在 ISR 调用任何线程上下文 API。
 
-## 1. Motor、Group、CanBus
+## 标准对象生命周期与周期调度模板
 
-初始化构造合法 Motor 配置，attach 全部成员，再 start 物理总线。Group 仅批量启停，成员不需要共同在线。
+```mermaid
+flowchart TD
+    S1["1. 静态对象与存储声明<br/>• Motor / CanBus / Group / 控制器 / 执行器<br/>• 接收器 / Endpoint / CommandManager<br/>• AsyncUart::DmaBuffers __nocache (不写初始化器)"] --> S2["2. 启动前装配与绑定 (单线程顺序执行)<br/>• referee.setFrameHandler() / referee_source.setFrameHandler()<br/>• commands.registerSource() & bindPermissions()<br/>• bus.attach(motors...)"]
+    S2 --> S3["3. 启动后台线程与物理总线<br/>• diagnostics.start() & indicator.start()<br/>• endpoint.start() / commands.start() / imu.start() / referee.start()<br/>• bus.start()"]
+    S3 --> S4["4. 配置控制器与机构执行器<br/>• VelocityMotor/PositionMotor::configure()<br/>• gimbal.begin() / shooter.begin() / chassis.begin() / big_yaw.begin()<br/>• regulator_enable(power1) (确认接线后)"]
+    S4 --> Loop
 
-~~~cpp
+    subgraph Loop["5. PeriodicLoop 主控制循环 (云台 1 ms / 底盘 2 ms)"]
+        L1["acquireSnapshots()<br/>先一次性采样 IMU / CAN / Endpoint / Remote 快照<br/>(确保更高优先级中断时间戳不超前于本拍 now_us)"] --> L2["tick = loop.beginCycle(max_cycle_us)<br/>计算单调时间与 dt_valid"]
+        L2 --> L3["策略与执行 update()<br/>• setOperatorGate() / setPlantState()<br/>• 分配器 / 执行器暂存 Motor 目标<br/>• 向 InterBoardEndpoint 提交发送值"]
+        L3 --> L4["集中总线提交<br/>每条物理 CanBus 仅调用一次 commit()"]
+        L4 --> L5["状态上报与指示<br/>• endpoint.setStatus() / setMotorStatus()<br/>• indicator.update() & diagnostics 发布<br/>• loop.sleepUntilNext()"]
+        L5 --> L1
+    end
+```
+
+## 1. `Motor`、`Group`、`CanBus`
+
+先用合法配置构造全部 `Motor`，经 `bus.attach()` 绑定后再 `bus.start()`。`Group` 仅提供批量 `enable()` / `disable()` 与在线统计，不要求成员同时在线。
+
+```cpp
 if (run_requested) {
     const int enabled = axes.enable();
     const int first = left.setCurrent(left_current_a);
     const int second = right.setCurrent(right_current_a);
-    // 分别记录调用错误，继续处理其他成员。
+    // 分别记录调用错误，继续处理其他成员
+    (void)enabled; (void)first; (void)second;
 } else {
     axes.disable();
 }
 const auto publication = bus.commit();
 const auto counts = axes.status();
-~~~
+```
 
-enable 返回 0 表示意图保存，setter 返回 0 表示合法目标接受，不表示机械已运动。离线/故障/恢复不拒绝目标，底层独立重试。明确停止取消旧命令；总线恢复不撤销输入意图。
+`enable()` / setter 返回 `0` 表示意图或合法目标已保存，不代表机械已动作；单轴掉线或恢复期不拒绝合法目标，底层驱动独立重试。
 
-## 2. VelocityMotor 与 PositionMotor
+## 2. `VelocityMotor` 与 `PositionMotor`
 
-attach/start 后 configure，然后持续 update，不使用 ready/preflight 或 active 门控。
+在 `bus.attach()` 与 `bus.start()` 完成后执行 `configure()`，随后每周期持续调用 `update()`，无需外部 `ready` 门控。
 
-~~~cpp
+```cpp
 if (run_requested) {
     (void)drive.enable();
     const int accepted = axis.update(target_rad_s, dt_s);
+    (void)accepted;
 } else {
     (void)drive.disable();
 }
-const auto sent = bus.commit();
+const auto publication = bus.commit();
 const auto telemetry = axis.telemetry();
-// telemetry.target_sequence / output_valid / issue 分别观察目标与实际计算。
-~~~
+// 通过 telemetry.target_sequence / output_valid / issue 区分等待期与有效暂存
+```
 
-普通离线等待返回 0。恢复首周期自动从反馈初始化并提交带执行版本的零输出。有限异常周期跳过积分，不撤销用户意图。位置参考模式见[控制器文档](control/motor-control.md)。
+电机离线等待期间 `update()` 返回 `0` 且 `output_valid = false`；恢复首拍自动按当前反馈重建历史。完整位置参考与外置陀螺速度环用法见[电机控制文档](control/motor-control.md)。
 
-## 3. ImuReceiver
+## 3. `ImuReceiver`
 
-ImuReceiver 持有 ImuSource 的采集责任，可选同时拥有 ImuHeater 的更新责任。start 返回 0 只表示 worker 已启动；数据有效性看 fresh_mask，初始化与服务错误看 status。
+`ImuReceiver` 独占其 `ImuSource`（以及可选的 `ImuHeater`）的采集与更新责任；`start()` 后禁止其他线程再调用 `source.init()` / `service()` 或 `heater.update()`。
 
-~~~cpp
+```cpp
 #include <drivers/imu/imu_receiver.hpp>
 
-static imu::ImuReceiver receiver(
-    source, {.poll_interval_us = 500, .priority = 5}, &heater);
+static skywalker::imu::ImuReceiver imu_rx(
+    source, {.poll_interval_us = 500, .priority = 2}, &heater);
 
 int startImu() {
-    return receiver.start();
+    return imu_rx.start();
 }
 
 void consumeImu() {
-    const auto sample = receiver.snapshot(); // 不触发采样或 I/O
-    if (sample.fresh_mask & imu::Orientation) {
-        const auto orientation = sample.sample.orientation.value;
-        // 把四元数和其原始 stamp 一起交给消费端。
+    const auto snap = imu_rx.snapshot(); // 非阻塞拷贝，不触发总线 I/O
+    if (snap.fresh_mask & skywalker::imu::Orientation) {
+        const auto q = snap.sample.orientation.value;
+        // 携带 snap.sample.orientation.stamp 一并交给下游
+        (void)q;
     }
-    const auto status = receiver.status();
-    // init_error / service_error / heater_error 与测量快照分别读取。
+    const auto st = imu_rx.status();
+    (void)st; // init_error / service_error / heater_error 独立观测
 }
-~~~
+```
 
-source、estimator、heater 和 DMA storage 必须比 receiver 活得更久。启动一个 Receiver 后，不要从其他线程再次调用对应 source.init/service 或 heater.update。完整 BMI088 + EKF + 温控和 DM RS485 构造见 samples/imu/dual_imu/src/main.cpp 与 [IMU 文档](drivers/imu.md)。
+完整 BMI088 + EKF 与 DM-IMU 示例见[IMU 文档](drivers/imu.md)与[双 IMU 样例](../../samples/imu/dual_imu/README.md)。
 
-## 4. RemoteReceiver
+## 4. `RemoteReceiver`
 
-RemoteReceiver 内部拥有 AsyncUart 与 RemoteService；start 后由内部 worker 读取 UART。每个消费者保留自己的零初始化 Snapshot，snapshot 争锁失败时保留旧副本，但仍按时间令过期遥控离线。
+`RemoteReceiver` 内部拥有 `AsyncUart` 与 `RemoteService`；每个消费线程持有自己的零初始化 `Snapshot`，争锁返回 `-EAGAIN` 时保留上一副本但仍按当前时钟校验 `online`。
 
-~~~cpp
-static communication::AsyncUart::DmaBuffers remote_dma __nocache;
-static communication::RemoteReceiver remote(
-    DEVICE_DT_GET(DT_ALIAS(remote_uart)), remote_dma, {});
-static communication::RemoteReceiver::Snapshot remote_snapshot{};
+```cpp
+#include <communication/remote/remote_receiver.hpp>
+#include <robotics/command/rc_control_adapter.hpp>
+
+static skywalker::communication::AsyncUart::DmaBuffers remote_dma __nocache;
+static skywalker::communication::RemoteReceiver remote(
+    DEVICE_DT_GET(DT_ALIAS(remote_uart)), remote_dma,
+    skywalker::robotics::defaultRemoteReceiverConfig());
+static skywalker::communication::RemoteReceiver::Snapshot remote_snap{};
 
 int startRemote() {
     return remote.start();
 }
 
-void controlTick() {
-    (void)remote.snapshot(remote_snapshot);
-    const auto now_ms = static_cast<std::uint64_t>(k_uptime_get());
-    if (remote_snapshot.remote.online &&
-        robotics::isFresh(remote_snapshot.remote.stamp, now_ms, 100)) {
-        // 消费本帧输入，并保留来源时间戳。
+void controlTick(std::uint64_t now_ms) {
+    (void)remote.snapshot(remote_snap);
+    if (remote_snap.remote.online &&
+        skywalker::robotics::isFresh(remote_snap.remote.stamp, now_ms, 100)) {
+        // 消费本帧并保留 remote_snap.remote.stamp
     } else {
-        // 撤销依赖遥控的命令；不要把旧帧重新盖成当前时间。
+        // 撤销依赖遥控的手动命令，绝不刷新旧时间戳
     }
 }
-~~~
+```
 
-receiver 与 DMA 缓冲必须静态存活；同一 UART 不能再交给另一个 owner。更多参数和返回值见[通信模块文档](communication/communication.md)。
+## 5. `RefereeReceiver`
 
-## 5. RefereeReceiver
+`RefereeReceiver` 内置独立后台接收线程（1 ms 周期），支持在 `start()` 前绑定原始帧回调 `setFrameHandler()`（例如底盘端直接把完整裁判帧交由板间端点转发给云台）。读取状态统一走 `snapshot()`，**不再需要外部手动轮询**。
 
-RefereeReceiver 由调用线程轮询，内部封装 AsyncUart 的 service、初始化重试和 RefereeService 快照。要为其独占 UART 提供静态 DMA buffers；协议版本由构建期 Kconfig 选择（默认 RM2027）。
+```cpp
+#include <communication/referee/referee_receiver.hpp>
+#include <core/clock.hpp>
 
-~~~cpp
-static communication::AsyncUart::DmaBuffers referee_dma __nocache;
-static communication::RefereeReceiver referee(
+static skywalker::communication::AsyncUart::DmaBuffers referee_dma __nocache;
+static skywalker::communication::RefereeReceiver referee(
     DEVICE_DT_GET(DT_ALIAS(referee_uart)), referee_dma);
 
-void refereeTick() {
-    const auto state = referee.poll(k_uptime_get());
-    if (state.online) {
-        // 使用权限和功率字段时，再按各自 stamp 检查新鲜度。
-    }
-    if (referee.error() < 0) {
-        // 记录 UART / service 错误；下一轮 poll 按内部退避继续尝试。
+int startReferee(skywalker::communication::InterBoardEndpoint &link) {
+    int ret = referee.setFrameHandler(
+        [](const std::uint8_t *bytes, std::size_t size, void *ctx) {
+            auto &ep = *static_cast<skywalker::communication::InterBoardEndpoint *>(ctx);
+            (void)ep.submitRefereeFrame(bytes, size, skywalker::core::monotonicTimeUs() / 1000);
+        },
+        &link);
+    if (ret == 0)
+        ret = referee.start();
+    return ret;
+}
+
+void consumeReferee() {
+    const auto snap = referee.snapshot(); // 读时自动复核 online 超时
+    if (snap.referee.online) {
+        // 按各字段自身 stamp 校验权限与功率新鲜度
     }
 }
-~~~
+```
 
-不要重复创建 AsyncUart 去读取同一设备。完整裁判字段和协议边界见[通信模块文档](communication/communication.md)。
+## 6. `NavigationReceiver`
 
-## 6. InterBoardEndpoint
+云台端在 `USART1`（921600 8N1）运行 `NavigationReceiver`，后台接收 9 字节 `AA 06` 导航速度帧，并允许线程安全地向导航上位机非阻塞转发裁判原始帧：
 
-InterBoardEndpoint 将可选择的传输后端、板间 v4 编解码、peer 会话和线程安全值拷贝封装在一起。恰有一个通信线程调用 poll；生产者可通过短锁接口提交发送值，消费者取得 Snapshot 副本。UART、RS485 和 CAN 的初始化配置见[三种传输方式](communication/interboard-transports.md)。
+```cpp
+#include <communication/navigation/navigation_receiver.hpp>
 
-~~~cpp
+static skywalker::communication::AsyncUart::DmaBuffers nav_dma __nocache;
+static skywalker::communication::navigation::NavigationReceiver nav(
+    DEVICE_DT_GET(DT_ALIAS(navigation_uart)), nav_dma);
+
+int startNav() {
+    return nav.start();
+}
+
+void forwardRefereeToNav(const std::uint8_t *bytes, std::size_t size) {
+    (void)nav.forwardRefereeFrame(bytes, size); // 8 项有界队列，300 ms 过期丢弃
+}
+```
+
+## 7. `InterBoardEndpoint`
+
+正式应用调用 `start()` 启动独立板间工作线程（栈 4096B、优先级 6、`poll_period_ms = 1`），主控线程仅调用短锁 `submit*()` / `set*()` 与 `snapshot()`；确定性单元测试则跳过 `start()` 改由单一线程手动步进 `poll(now_ms)`（两种模式互斥）。
+
+```cpp
 #include <communication/interboard/configured_interboard_transport.hpp>
 #include <communication/interboard/interboard_endpoint.hpp>
+
+using namespace skywalker;
 
 static communication::AsyncUart::DmaBuffers link_dma __nocache;
 static communication::ConfiguredInterBoardTransport transport(
     {.kind = communication::InterBoardTransportKind::Uart,
-     .uart = DEVICE_DT_GET(DT_ALIAS(interboard_uart))}, &link_dma);
-static communication::InterBoardEndpoint link(
+     .uart = DEVICE_DT_GET(DT_ALIAS(interboard_uart))},
+    &link_dma);
+static communication::InterBoardEndpoint endpoint(
     transport,
-    {robotics::BoardRole::GimbalController, 100, 100});
+    {.role = robotics::BoardRole::GimbalController,
+     .control_period_ms = 2,
+     .imu_period_ms = 2});
 
-void linkTask() {
-    for (;;) {
-        link.poll(k_uptime_get());
-        k_sleep(K_MSEC(1));
-    }
+int startInterboard() {
+    return endpoint.start();
 }
 
-void commandTask(const robotics::ChassisCommand &command,
-                 const robotics::RefereeState &referee_state,
-                 const robotics::RunStatus &status) {
-    link.setReferee(referee_state);
-    link.setStatus(status);
-    link.submit(command);
+void publishGimbalOutputs(const robotics::ChassisCommand &wheel_cmd,
+                          const robotics::BigYawRequest &big_req,
+                          const robotics::GimbalImuYaw &heading_sample,
+                          const robotics::RunStatus &status,
+                          std::uint32_t online_mask) {
+    endpoint.submitGimbalImuYaw(heading_sample);
+    endpoint.submitBigYaw(big_req);
+    endpoint.submit(wheel_cmd);
+    endpoint.setMotorStatus(robotics::kGimbalMotorMask, online_mask);
+    endpoint.setStatus(status);
 }
 
 communication::InterBoardEndpoint::Snapshot readPeer() {
-    return link.snapshot();
+    return endpoint.snapshot(); // 后台线程模式下自动复核心跳与各字段年龄
 }
-~~~
+```
 
-底盘端把角色改为 ChassisController。端点按配置的命令与心跳超时发布 online/error；应用仍需检查 command、constraint、feedback 各自的时间戳和接收方 boot 与原始输入年龄。对象和 DMA 在所有线程期间保持存活。双主控使用细节见[模块联动](../applications/module-integration.md)。
+底盘端把 `role` 设为 `BoardRole::ChassisController`，调用 `setReferee()`、`setBigYawFeedback()`、`setStatus()` 与 `setMotorStatus()`。三种传输后端选型见[板间传输层](communication/interboard-transports.md)。
 
-## 7. VisionReceiver
+## 8. `VisionReceiver`
 
-VisionReceiver 把 UART worker、VisionLink 和指定协议实现组合起来。protocol、receiver 与 DMA 需要长期存活；start 只代表 worker 创建，snapshot 中的 aim_fresh 才反映视觉命令是否新鲜。
+`VisionReceiver` 组合 `AsyncUart`（USB CDC ACM 自动切 IRQ 回退）、`VisionLink` 与 `AbProtocol`。启用反馈上行时，须保留姿态与陀螺的原始采集时间戳并确保 `reference` 与协议配置一致。
 
-~~~cpp
+```cpp
+#include <communication/vision/ab_protocol.hpp>
+#include <communication/vision/vision_receiver.hpp>
+
 namespace vision = skywalker::communication::vision;
 
-static communication::AsyncUart::DmaBuffers vision_dma __nocache;
-static vision::AbProtocol protocol({.command_reference = {1, 1}});
-static vision::VisionReceiver receiver(
-    DEVICE_DT_GET(DT_ALIAS(vision_uart)), vision_dma, protocol, {});
-static vision::VisionReceiver::Snapshot vision_snapshot{};
+static skywalker::communication::AsyncUart::DmaBuffers vision_dma __nocache;
+static vision::AbProtocol vision_protocol({
+    .command_reference = {3, 1},
+    .allow_unknown_ballistics = true,
+});
+static vision::VisionReceiver vision_rx(
+    DEVICE_DT_GET(DT_ALIAS(vision_uart)), vision_dma, vision_protocol,
+    {.feedback_period_us = 2000});
 
 int startVision() {
-    return receiver.start();
+    return vision_rx.start();
 }
 
-void visionTick() {
-    vision_snapshot = receiver.snapshot();
-    if (vision_snapshot.link.aim_fresh) {
-        const auto aim = vision_snapshot.link.aim.value;
-        // 转交带有原始时间戳的 aim；模块不执行云台或射击。
+void visionTick(const vision::Feedback &feedback) {
+    (void)vision_rx.setFeedback(feedback);
+    const auto snap = vision_rx.snapshot();
+    if (snap.link.aim_fresh && snap.link.aim.value.control_requested) {
+        const auto &aim = snap.link.aim.value;
+        (void)aim; // 携带 snap.link.aim.stamp 进入仲裁与外推
     }
 }
-~~~
+```
 
-若启用反馈上行，先把带独立时间戳和 reference 的有效 Feedback 交给 setFeedback；不符合协议字段、有效期或时间偏差时，编码会返回错误，不会填造数据。具体 AB 帧语义见[视觉协议](communication/vision.md)。
+## 9. `CommandManager` 与 `CommandArbiter`
 
-## 8. 命令服务与同步仲裁
+`CommandManager` 通过 `registerSource()` / `bindPermissions()` 装配来源并在 `start()` 后由后台线程自动仲裁；执行线程通过 `setOperatorGate()` 推送解锁门控与档位选择并核对返回的 `revision`，再读取 `snapshot()` 或 `current()`。完整接入与同步 `CommandArbiter` 示例见[命令来源与后台仲裁服务](robotics/command-service.md)。
 
-当前 CommandManager 不提供 update(inputs)。它在 start() 后启动后台 worker，通过注册的 ICommandSource 和 IPermissionSource 采样并调用 CommandArbiter；执行/遥测线程读取 snapshot() 或 current()。具体注册代码、生命周期和错误语义见[命令来源与后台仲裁服务](robotics/command-service.md)。
+## 10. `GimbalAxis`、`SwerveChassis` 与 `ChassisPowerLimiter`
 
-若应用自行采集并调度，可直接使用 CommandArbiter::update(CommandInputs)。CommandInputs、CommandDecision 和 CommandArbiter 的同步调用入口也在上述页面。
+单轴云台与纯计算底盘封装均不拥有 CAN 总线，由应用或上层执行器负责使能与总线提交：
 
-## 9. GimbalAxis
-
-GimbalAxis 负责单轴机械目标与范围；调用方管理运行意图和 CAN 发布。本轴没有反馈不阻断其他轴。
-
-~~~cpp
+```cpp
+// GimbalAxis：按运行意图启停与更新，再集中提交每条 CAN
 if (run_requested) {
     (void)group.enable();
-    const int yaw_result = yaw.updateRate(yaw_rate_rad_s, dt_s);
-    const int pitch_result = pitch.updateRate(pitch_rate_rad_s, dt_s);
+    const int yr = yaw.updateRate(yaw_rate_rad_s, dt_s);
+    const int pr = pitch.updateRate(pitch_rate_rad_s, dt_s);
+    (void)yr; (void)pr;
 } else {
     group.disable();
 }
-const auto yaw_publish = yaw_bus.commit();
-if (split_buses) {
-    const auto pitch_publish = pitch_bus.commit();
-}
-~~~
+(void)yaw_bus.commit();
+(void)pitch_bus.commit();
+```
 
-poll 只观测/准备配置允许的可信参考，不产生启动许可。业务 Hold 可显式 reset 获取本轴位置；协议恢复不调用该操作重新定义目标。
-
-## 10. SwerveChassis 与 ChassisPowerLimiter
-
-SwerveChassis 是纯计算侧封装，反馈由硬件适配器组装。调用者先 validate，再持续传入命令、逐轴有效反馈和测得 dt_s，不等待全部设备上线。
-
-~~~cpp
-robotics::SwerveChassis chassis(chassis_config);
+```cpp
+// SwerveChassis + ChassisPowerLimiter：validate 后每拍解算并缩放 effort
+skywalker::robotics::SwerveChassis chassis(chassis_config);
+skywalker::robotics::ChassisPowerLimiter limiter{};
 int ret = chassis.validate();
 
-robotics::ChassisOutput output{};
+skywalker::robotics::ChassisOutput output{};
+skywalker::robotics::ChassisPowerDecision power{};
 if (ret == 0)
     ret = chassis.step(command, feedback, dt_s, output);
-
-robotics::ChassisPowerLimiter limiter{};
-robotics::ChassisPowerDecision power{};
 if (ret == 0)
-    ret = limiter.step(
-        {measured_power_w, referee_limit_w, buffer_energy_j},
-        dt_s, power);
-if (ret == 0) {
-    // 硬件层将 output 中的 effort 乘以 power.effort_scale，
-    // 然后暂存 Motor 命令并提交各物理 CAN。
-}
-~~~
+    ret = limiter.step({measured_power_w, referee_limit_w, buffer_energy_j}, dt_s, power);
+// 硬件适配器按 power.effort_scale 缩放并 stage()，最后每条 CAN commit() 一次
+```
 
-reset 失败、feedback 过期或周期异常时应撤销对应输出域。ChassisPowerLimiter 是台架启发式，需真实功率标定，不是比赛限功率合规认证。参考 lib/robotics/chassis_executor.cpp 和 samples/robotics/swerve/src/main.cpp。
+## 11. `PeriodicLoop` 与 `BoardIndicator`
+
+正式应用统一使用 `core::PeriodicLoop` 实现抗漂移绝对节拍调度，并用 `BoardIndicator` 同步驱动板载 WS2812 状态灯与蜂鸣器：
+
+```cpp
+#include <core/periodic_loop.hpp>
+#include <robotics/vehicle/board_indicator.hpp>
+
+static skywalker::robotics::vehicle::Diagnostics diagnostics{};
+static skywalker::robotics::vehicle::BoardIndicator indicator{};
+
+void runLoop() {
+    diagnostics.start("my_app", "gimbal");
+    indicator.start(diagnostics);
+
+    skywalker::core::PeriodicLoop loop(1000); // 1 ms (1 kHz)
+    for (;;) {
+        // 1. 先采集全部输入快照，再调用 beginCycle()
+        const auto tick = loop.beginCycle(20000);
+        // 2. 执行控制更新与 CAN commit()
+        // 3. 按本拍诊断原因更新 LED 与蜂鸣器（含 450 ms 开机提示宽限）
+        indicator.update(skywalker::robotics::vehicle::DiagnosticReason::Ready,
+                         /*active=*/true, /*emergency_stop=*/false, /*execution_error=*/0);
+        (void)tick;
+        loop.sleepUntilNext();
+    }
+}
+```
+
+[通信层总览](communication/communication.md) · [机器人层总览](robotics/robotics.md) · [机构执行器](robotics/executors.md) · [电机控制](control/motor-control.md) · [双主控主循环](../applications/main-loop-flow.md) · [API 索引](../api/README.md)

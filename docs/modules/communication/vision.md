@@ -1,87 +1,122 @@
-# 18 视觉独立模块与 AB 协议
+# 视觉链路与 AB 协议
 
-视觉模块由 VisionProtocol、VisionLink、VisionReceiver 组成，位于 include/communication/vision 和 lib/communication。公共数据只依赖 core 值类型；不持有 IMU、不包含机器人命令、不执行电机或射击。
+> **定位**：实现自瞄上位机与云台 MCU 之间的双向二进制链路（29B 下行目标 + 43B 上行姿态/弹道反馈）；纯通信值类型模块，不持有 IMU、不包含机器人命令，也不直接驱动电机或发射。  
+> **权威源码**：[AbProtocol](../../../include/communication/vision/ab_protocol.hpp) · [VisionLink](../../../include/communication/vision/vision_link.hpp) · [VisionReceiver](../../../include/communication/vision/vision_receiver.hpp) · [VisionTypes](../../../include/communication/vision/vision_types.hpp) · [AB 编解码实现](../../../lib/communication/vision_ab_protocol.cpp) · [云台自瞄接入](../../../applications/sentry_gimbal/src/gimbal_app.cpp)  
+> **线程 / 周期 / 协议速率**：`VisionReceiver` 后台线程（栈 4096B、优先级 6，1 ms 周期）；实车 `sentry_gimbal` 走 **USB CDC ACM（PA11/PA12）** + `AsyncUart` 自动 IRQ 模式（零 UART DMA 占用），上行姿态反馈周期 **2 ms（500 Hz）**；独立串口样例默认 115200 8N1。  
+> **核心不变量**：`mode = 0` 是合法停止帧，会覆盖旧活跃目标且 `aim_fresh` 可能为 `true`，消费者必须同时检查 `aim_fresh && control_requested`；AB 线协议不携带坐标参考元数据，上行 `Feedback.reference` 必须与本地约定 `command_reference` 一致否则返回 `-ESTALE`。
 
-## 使用
+## 1. 双向帧结构与云台自瞄外推链路
 
-~~~cpp
-static communication::AsyncUart::DmaBuffers dma __nocache;
-communication::vision::AbProtocol protocol({.command_reference={1,1}});
-communication::vision::VisionReceiver receiver(uart, dma, protocol, {});
-const int ret = receiver.start();
-const auto snapshot = receiver.snapshot();
-if (snapshot.link.aim_fresh) {
-    const auto command = snapshot.link.aim.value;
-    // 交给上层命令来源；本模块只表达 control_requested/fire_requested。
-}
-~~~
+在正式云台 `sentry_gimbal` 中，视觉端口通过设备树别名 `vision-uart = &cdc_acm_uart0` 绑定到板载全速 USB CDC ACM（`CONFIG_USB_DEVICE_STACK_NEXT=y`，产品名 `"SkyWalker Vision"`）。因 USB CDC ACM 仅支持中断 API，`AsyncUart` 初始化时自动切入 `enterIrqMode()`，完全不占用 STM32H7 紧缺的 UART DMA 通道。
 
-对象、protocol 和 DMA 必须在回调存在期间持续存活。start 返回 0 表示线程创建成功，实际 UART 初始化由 snapshot.state/uart_error 报告。start 只允许一次，无停止/析构后重新注册能力。
+```mermaid
+flowchart LR
+    subgraph Down["下行：视觉目标 -> 云台自瞄执行 (29B VisionToGimbal)"]
+        PC1["上位机自瞄节点<br/>29B: 'A' 'B' + mode(0/1/2) +<br/>yaw/pitch (pos, vel, acc) + CRC16"] -->|"USB CDC ACM<br/>(AsyncUart IRQ)"| ABDec["AbProtocol::consume()<br/>CRC16(0xFFFF/0x8408)<br/>半包超时 20 ms"]
+        ABDec --> VLink["VisionLink<br/>aim_timeout = 100 ms<br/>本地接收戳 + 序号"]
+        VLink --> VSrc["VisionSource -> CommandManager<br/>-> CommandArbiter 仲裁<br/>(校验新鲜度/参考/限幅)"]
+        VSrc --> Extrap["GimbalApp 延迟外推<br/>t = min(local_age + capture_latency, 50 ms)<br/>q(t) = q0 + v0*t + 0.5*a0*t^2<br/>v(t) = v0 + a0*t"]
+        Extrap --> Alloc["DualYawMotionAllocator<br/>拆分小 Yaw 行程包络与大 Yaw 意图"]
+        Extrap --> HeadCtrl["HeadImuVisionController<br/>头部世界姿态外环 + 软限位制动"]
+        Alloc --> HeadCtrl
+        HeadCtrl --> PosExt["PositionMotor::updateExternalVelocity()<br/>头部陀螺速度内环 (CAN1 / CAN2)"]
+    end
 
-VisionLink 可脱离 UART 单独使用：init 后，单一所有者调用 processRxBytes/discardPartial/encodeFeedback；其他线程可以 setFeedback 和 snapshot。构造不做 I/O。零长度输入周期推进半包超时；快照读取时按当前时钟判断已接受命令是否过期，即使接收线程卡住仍会过期。
+    subgraph Up["上行：头部姿态 -> 上位机反馈 (43B GimbalToVision · 2 ms)"]
+        HIMU["CAN3 外置头部 IMU<br/>Hamilton 四元数 wxyz (B->W)<br/>+ 机体角速度 gyro_rad_s"] --> SetFB["GimbalApp::stepVisionFeedbackAndFeeder()<br/>VisionLink::setFeedback()<br/>保留原始采集戳"]
+        SetFB --> CheckFB["VisionLink::encodeFeedback()<br/>校验姿态/陀螺 20 ms 有效<br/>& max_feedback_skew <= 20 ms"]
+        CheckFB --> ABEnc["AbProtocol::encodeFeedback()<br/>q -> ZYX Euler (yaw/pitch)<br/>body gyro -> Euler 角速度<br/>|cos(pitch)| < 0.01 返回 -ERANGE"]
+        ABEnc -->|"43B 帧 (2 ms / 500 Hz)<br/>USB CDC ACM IRQ TX"| PC2["上位机读取线程<br/>姿态同步与弹道解算"]
+    end
+```
 
-命令 sequence 是本地接受计数，不是远端采样序号。接收块 timestamp_ms 换算成 time_us 后仍只有毫秒粒度。mode=0 是合法停止消息，会清空目标并覆盖旧 active。aim_fresh 只判断消息时间是否新鲜，因此刚收到的停止消息也可能为 true；消费者必须同时检查 aim_fresh 与 aim.value.control_requested，停止消息的 control_requested 为 false。
+- **外推时间界限**：AB 协议帧本身不含上位机采样时间戳，`VisionLink` 使用本地接收块毫秒时间戳换算微秒。`GimbalApp::resolveGimbalCommand()` 按 `age_s = min(local_age_s + cal_.gimbal.vision_capture_latency_s, 0.05f)` 对 Yaw/Pitch 执行二阶外推（上限 50 ms），并将限幅后的加速度前馈送入 `HeadImuVisionController`（触发小 Yaw 行程保护时清零 Yaw 加速度前馈）。
+- **独立串口样例差异**：[视觉通信样例](../../../samples/communication/vision/README.md)使用硬件 UART（115200 8N1）验证收发与回显，不代表正式应用的 USB CDC ACM 设备映射或发射许可。
 
-## 正式云台中的接入位置
+## 2. AB 线协议字节规范
 
-当前 [sentry_gimbal](../../../applications/sentry_gimbal/README.md) 已创建 VisionReceiver 并注册 VisionSource，视觉目标经 CommandManager 仲裁后进入本地云台/发射链路；现场是否实际执行仍受来源有效期、模式、参考与执行条件约束。云台还按自身姿态与弹速有效性向 AB 上位机提供反馈，数据是否有效需按来源时间和参考判断，而不能由“链路已装配”推断已实测成功。
+通用约定：小端整数与 IEEE 754 `float32`；CRC16 初值 `0xFFFF`，右移反射多项式 `0x8408`，无最终异或，覆盖从 `'A'` (`0x41`) 开始至 CRC 前全部字节，CRC 低字节在前。该算法与 DM-IMU 的左移算法不同，且视觉模块不链接裁判 CRC 实现。
 
-独立 [视觉通信样例](../../../samples/communication/vision/README.md) 只用于验证协议收发；它不代表正式应用的 UART/USB 设备映射或发射许可。具体设备与实际装配以应用源码和 [双主控文档](../../applications/dual-controller.md) 为准。
+### 2.1 下行 `VisionToGimbal`（固定 29 字节）
 
-## 已确认的线协议
+| 偏移 | 类型 | 字段与含义 |
+| --- | --- | --- |
+| `0..1` | `byte[2]` | `0x41 0x42`（ASCII `'A'` `'B'`） |
+| `2` | `uint8` | `0` 不控制（停止）；`1` 控制但不请求开火；`2` 控制并请求开火；其他值拒绝 |
+| `3 / 7 / 11` | `float32 × 3` | `yaw` (rad)、`yaw_vel` (rad/s)、`yaw_acc` (rad/s²) |
+| `15 / 19 / 23` | `float32 × 3` | `pitch` (rad)、`pitch_vel` (rad/s)、`pitch_acc` (rad/s²) |
+| `27..28` | `uint16` | 前 27 字节 CRC16（小端） |
 
-2026-09-30 按用户指定的 [gimbal.hpp](https://github.com/SHM-white/RM2026-AutoAim/blob/main/io/gimbal/gimbal.hpp)、[gimbal.cpp](https://github.com/SHM-white/RM2026-AutoAim/blob/main/io/gimbal/gimbal.cpp)、[CRC 实现](https://github.com/SHM-white/RM2026-AutoAim/blob/main/tools/crc.cpp) 核对。这里的 AB 是用户本次选定的真实协议，不是旧 MCU API 兼容层。无导航、裁判混包功能。
+角度按 ZYX Euler 绝对角约定解释；`mode != 0` 时任意非有限值立即拒绝并计入 `rejected_commands`。示例（`mode=2`, `yaw=0.25`, `yaw_vel=0.5`, `yaw_acc=1`, `pitch=-0.2`, `pitch_vel=-0.3`, `pitch_acc=0.25`）：
 
-通用规则：115200 baud、8N1；float 为小端 IEEE 754 float32；整数小端；CRC 初值 FFFF，右移反射多项式 8408，无末尾异或，覆盖从 AB 开始到 CRC 前的所有字节，CRC 低字节先发。该 CRC 与 DM-IMU 的左移 1 位算法完全不同；视觉实现不链接 referee.cpp。
-
-下行 VisionToGimbal 固定 29 字节：
-
-| 偏移 | 类型 | 含义 |
-|---|---|---|
-| 0—1 | byte[2] | 41 42，即 AB |
-| 2 | uint8 | 0 不控制；1 控制但不请求开火；2 控制并请求开火 |
-| 3、7、11 | float32 | yaw、yaw_vel、yaw_acc |
-| 15、19、23 | float32 | pitch、pitch_vel、pitch_acc |
-| 27—28 | uint16 | 前 27 字节的 CRC |
-
-角度 rad、角速度 rad/s、角加速度 rad/s²；yaw/pitch 按 ZYX Euler 的绝对角约定解释。active 命令拒绝非有限值；未知 mode 拒绝。示例 mode=2、yaw=0.25、yaw_vel=0.5、yaw_acc=1、pitch=-0.2、pitch_vel=-0.3、pitch_acc=0.25：
-
-~~~text
+```text
 41 42 02 00 00 80 3E 00 00 00 3F 00 00 80 3F CD CC 4C BE 9A 99 99 BE 00 00 80 3E 39 77
-~~~
+```
 
-上行 GimbalToVision 固定 43 字节：
+### 2.2 上行 `GimbalToVision`（固定 43 字节）
 
-| 偏移 | 类型 | 含义 |
-|---|---|---|
-| 0—1 | byte[2] | AB |
-| 2 | uint8 | 0 Idle；1 AutoAim；2 SmallBuff；3 BigBuff |
-| 3、7、11、15 | float32 | 四元数 wxyz |
-| 19、23 | float32 | yaw、yaw_vel |
-| 27、31 | float32 | pitch、pitch_vel |
-| 35 | float32 | bullet_speed，m/s |
-| 39—40 | uint16 | bullet_count，累计次数，按 16 位值传输 |
-| 41—42 | uint16 | 前 41 字节 CRC |
+| 偏移 | 类型 | 字段与含义 |
+| --- | --- | --- |
+| `0..1` | `byte[2]` | `0x41 0x42`（ASCII `'A'` `'B'`） |
+| `2` | `uint8` | 模式：`0` Idle、`1` AutoAim、`2` SmallBuff、`3` BigBuff |
+| `3 / 7 / 11 / 15` | `float32 × 4` | Hamilton 四元数 `w, x, y, z`（表示机体到世界 `B -> W`） |
+| `19 / 23` | `float32 × 2` | `yaw` (rad)、`yaw_vel` (rad/s，ZYX Euler 导数) |
+| `27 / 31` | `float32 × 2` | `pitch` (rad)、`pitch_vel` (rad/s，ZYX Euler 导数) |
+| `35..38` | `float32` | `bullet_speed` (m/s，非负有限值) |
+| `39..40` | `uint16` | `bullet_count`（累计发弹数低 16 位） |
+| `41..42` | `uint16` | 前 41 字节 CRC16（小端） |
 
-Feedback 以有效四元数、body-frame gyro 和带独立时间戳的弹速/计数输入。yaw/pitch 由四元数推导；gyro 转成 ZYX Euler 角速度，不把 gyro.z/gyro.y 在任意姿态下直接当 yaw_vel/pitch_vel。pitch 接近 ±π/2 时返回 -ERANGE。
+`AbProtocol::encodeFeedback()` 由规范化四元数推导 `yaw` / `pitch`，并将机体系角速度 `gyro_rad_s` 严格转换为 ZYX Euler 角速度：
 
-上位机当前读线程实际用收到的 yaw/pitch 重建 roll=0 的四元数，直接使用 q 字段的代码被注释；因此不能以“上行含 q”推断它已使用完整三轴姿态。MCU 编码保持 q 和 Euler 来源一致。
+$$\dot{\psi} = \frac{\sin\phi \cdot \omega_y + \cos\phi \cdot \omega_z}{\cos\theta}, \qquad \dot{\theta} = \cos\phi \cdot \omega_y - \sin\phi \cdot \omega_z$$
 
-## 有效性、参考与反馈发送
+绝不把机体系 `gyro.z / gyro.y` 直接当作任意姿态下的欧拉角速度；当 $|\cos\theta| < 0.01$（接近 $\pm \pi/2$ 奇异点）时返回 `-ERANGE`。
 
-AB 帧没有 valid bits、frame_id、epoch 或会话序号。公开接口保留这些字段，不能伪装它们存在于线上：
+## 3. 参考会话边界、有效性校验与反馈发送
 
-- AbProtocol::Config.command_reference 是双方约定的固定本地参考。上行 Feedback.reference 必须与该配置相同，否则 -ESTALE；远端参考改变需要显式协调新配置，当前接收器没有热切换会话 API。
-- setFeedback 接收值副本，保留各字段原始测量时间，不在复制时刷新有效期。
-- encodeFeedback 检查姿态/角速度时间差和各字段有效期；AB 任一必要字段无效/过期时返回 -ENODATA，不发送填造值。未初始化 -EACCES、参数错误 -EINVAL、容量不足 -EMSGSIZE。
-- 默认 feedback_period_us=0，只接收。设为正数后接收线程定时编码并发送；忙时跳过，下一周期取最新值，无历史反馈队列。
-- fire_requested 是电平请求。latest 快照不保证保存“每条指令开一发”的离散事件，不提供射击执行语义。
+AB 线协议不含 `valid` 位、`frame_id`、`epoch` 或远端采样序号，所有安全边界由 `AbProtocol` 与 `VisionLink` 显式保护：
 
-core 单位为 m/s²、rad/s、rad；四元数为 Hamilton wxyz，表示 B→W。body-frame gyro 与 Euler 角导数不同。未来组装者把 IMU 快照复制成 Feedback 时，应按 fresh_mask 清除对应 valid，并检查参考一致性。
+| 机制 / 参数 | 默认值与行为 |
+| --- | --- |
+| `AbProtocol::Config::command_reference` | `{1, 1}`（实车使用 `cal_.imu.head_reference = {3, 1}`）；双方离线约定的参考系，上行 `Feedback.reference` 不匹配时返回 `-ESTALE` |
+| `AbProtocol::Config::assembly_timeout_us` | `20000`（20 ms）；零长度喂入推进半包超时并递增 `assembly_timeouts` |
+| `AbProtocol::Config::allow_unknown_ballistics` | 默认 `false`（缺少有效弹速/弹数时返回 `-ENODATA` 不填造）；正式云台瞄准阶段显式置 `true`，允许弹速/弹数以 `0` 编码，但姿态与陀螺始终强制有效 |
+| `VisionLink::Config` 有效期 | `aim_timeout_us = 100000` (100 ms)、`orientation_timeout_us = 20000`、`gyro_timeout_us = 20000`、`bullet_speed/count_timeout_us = 1000000`、`max_feedback_skew_us = 20000`（姿态与陀螺时间差超限返回 `-ESTALE`） |
+| `VisionReceiver::Config::feedback_period_us` | 默认 `0`（仅接收）；正式云台设为 `2000`（500 Hz）。发送忙或数据未就绪时跳过并计入 `tx_skipped`，无历史反馈队列 |
+| 停止语义与电平开火 | `mode = 0` 会将 `AimCommand` 清零覆盖旧目标；`fire_requested` 为电平请求而非离散单发事件，云台侧由 `ShooterExecutor::Config::feed_hold_ms`（120 ms）桥接稀疏开火请求 |
 
-## 实现边界与验收
+## 4. 最小 C++20 接入示例与 Kconfig
 
-启用 SKYWALKER_VISION 编译核心，SKYWALKER_VISION_AB 增加具体协议，SKYWALKER_VISION_RECEIVER 增加依赖 UART_TRANSPORT 的线程端点。关闭 REFEREE/REMOTE_DR16/INTERBOARD 仍可独立构建。
+```cpp
+#include <communication/vision/ab_protocol.hpp>
+#include <communication/vision/vision_receiver.hpp>
+namespace vision = skywalker::communication::vision;
 
-[视觉回显样例](../../../samples/communication/vision/README.md) 提供接线、VOFA 通道和发送器；[主流程验收](../../../tests/vision_imu/README.md) 覆盖流式收包、坏帧恢复、停止请求、过期和反馈编码。尚未实物验证 UART、上位机运行配置和坐标约定。
-更多对象生命周期与完整调用顺序见[封装模块调用示例](../call-examples.md)。
+static skywalker::communication::AsyncUart::DmaBuffers vision_dma __nocache;
+static vision::AbProtocol protocol({
+    .command_reference = {3, 1},
+    .allow_unknown_ballistics = true,
+});
+static vision::VisionReceiver receiver(
+    DEVICE_DT_GET(DT_ALIAS(vision_uart)), vision_dma, protocol,
+    {.feedback_period_us = 2000});
+
+int startVision() {
+    return receiver.start(); // 返回 0 表示后台线程已创建，不代表串口就绪
+}
+
+void consumeVision() {
+    const auto snap = receiver.snapshot(); // 读时按当前时钟复核 aim_fresh
+    if (snap.link.aim_fresh && snap.link.aim.value.control_requested) {
+        const auto &aim = snap.link.aim.value;
+        // 携带原始 snap.link.aim.stamp 交由上层仲裁与外推
+        (void)aim;
+    }
+}
+```
+
+- **对象生命周期**：`vision_dma`、`protocol` 与 `receiver` 必须静态存活至重启；`start()` 仅允许调用一次，不支持停止或销毁重建。
+- **独立使用 `VisionLink`**：需要自建传输线程或做离线协议测试时，可直接调用 `init()` / `processRxBytes()` / `discardPartial()` / `encodeFeedback()`（单一所有者），其他线程通过 `setFeedback()` / `snapshot()` 交换值副本。
+- **Kconfig 开关**：`CONFIG_SKYWALKER_VISION=y`、`CONFIG_SKYWALKER_VISION_AB=y`、`CONFIG_SKYWALKER_VISION_RECEIVER=y`（关闭 `REFEREE` / `REMOTE_DR16` / `INTERBOARD` 仍可独立构建）；USB CDC ACM 链路需同步启用 `CONFIG_USB_DEVICE_STACK_NEXT=y` 与 `CONFIG_CDC_ACM_SERIAL_INITIALIZE_AT_BOOT=y`。
+
+[通信层总览](communication.md) · [视觉 API](../../api/vision.md) · [视觉样例](../../../samples/communication/vision/README.md) · [视觉 IMU 回归测试](../../../tests/vision_imu/README.md) · [封装模块调用示例](../call-examples.md)

@@ -1,176 +1,161 @@
-# 13 通信层：UART、视觉、DR16、裁判与板间协议
+# 通信层总览：AsyncUart、DR16、裁判、导航、视觉与板间
 
-板间通信支持初始化时选择 UART、两线 RS485 或经典 CAN，业务调用统一使用 InterBoardEndpoint。接口、两种传输封装协议和 MC02 接线见[板间三种传输方式](interboard-transports.md)。
+> **定位**：统一封装异步串口 / USB CDC ACM / RS485 / 经典 CAN 的字节流传输、协议解析、后台接收线程与带时间戳的值快照发布；通信层绝不做机器人安全决策或电机控制。  
+> **权威源码**：[AsyncUart](../../../include/communication/async_uart.hpp) · [RemoteReceiver](../../../include/communication/remote/remote_receiver.hpp) · [RefereeReceiver](../../../include/communication/referee/referee_receiver.hpp) · [NavigationReceiver](../../../include/communication/navigation/navigation_receiver.hpp) · [VisionReceiver](../../../include/communication/vision/vision_receiver.hpp) · [InterBoardProtocol](../../../include/communication/interboard/interboard_protocol.hpp) · [InterBoardEndpoint](../../../include/communication/interboard/interboard_endpoint.hpp)  
+> **线程 / 周期 / 协议速率**：各接收器与 `InterBoardEndpoint` 各自拥有独立后台线程（默认 1 ms 轮询，优先级 6）；实车链路速率为板间 UART **1 Mbps**、导航 USART1 **921600**、诊断 UART7 **921600**、裁判 USART10 **115200**、DR16 UART5 **100000 8E1**、视觉 **USB CDC ACM**（IRQ 回退）。  
+> **核心不变量**：每个外设仅由单一通信线程拥有；回调只拷贝原始字节与时间戳，永不解析；读到 `-EOVERFLOW` 必须立即对协议解析器执行 `discardPartial()` 或 `invalidate()`；读取快照绝不续期原始时间戳。
 
-供独立云台/底盘实现使用的完整字节布局、物理单位、年龄/boot/序号与停止合同统一见[板间协议 v4](../../protocols/interboard-v4.md)。
+## 模块总览与实车端口映射
 
-实现位置：`lib/communication/`、`include/communication/`，既有机器人消息位于 `include/robotics/messages/`；视觉的独立值类型位于 `include/communication/vision/`。
+| 模块 | 传输后端与实车端口（MC02） | 上游输入 | 下游输出 | 样例 / 深入文档 |
+| --- | --- | --- | --- | --- |
+| `AsyncUart` | Zephyr Async DMA / IRQ FIFO 自动回退 | UART / USB CDC ACM 字节流 | 带毫秒戳与代次的 64B `RxChunk` | [UART DMA 说明](../../guides/uart-dma.md) |
+| `RemoteReceiver` | 云台 `UART5`（100000 8E1，RX DMA） | DR16 18 字节遥控帧 | 非消费 `Snapshot` + 32 帧 `nextFrame()` 队列 | [DR16 样例](../../../samples/communication/dr16/README.md) |
+| `RefereeReceiver` | 底盘 `USART10`（115200 8N1，DMA） | 裁判原始帧（默认 RM2027） | `RefereeState` 快照 + 原始帧回调转发 | [裁判样例](../../../samples/communication/referee/README.md) |
+| `NavigationReceiver` | 云台 `USART1`（921600 8N1，DMA） | 上位机 9B `AA 06` 速度指令 | `Command` 快照 + 裁判帧反向转发（TX） | [双主控应用](../../applications/dual-controller.md) |
+| `VisionReceiver` | 云台 `cdc_acm_uart0`（PA11/PA12，IRQ） | 上位机 29B AB 自瞄帧 | `AimCommand` 快照 + 43B 姿态反馈上行 | [视觉与 AB 协议](vision.md) |
+| `InterBoardEndpoint` | 云台 `USART10` ↔ 底盘 `USART1`（**1 Mbps 8N1**） | v4 十类业务帧（UART / RS485 / CAN） | 双板心跳、控制、航向、裁判分片与状态快照 | [板间三传输后端](interboard-transports.md) · [协议 v4](../../protocols/interboard-v4.md) |
 
-| 模块 | 上游 | 下游 | 示例 |
-|---|---|---|---|
-| `AsyncUart` | Zephyr UART / DMA 回调 | 带原始时间戳的字节块 | [板间样例](../../../samples/communication/interboard/README.md) |
-| `RemoteReceiver` | `AsyncUart` + DR16 解码 | 可复制的遥控快照 | [DR16 样例](../../../samples/communication/dr16/README.md) |
-| `VisionReceiver` | `AsyncUart` + `VisionLink` + AB codec | 带有效期的视觉请求值 | [视觉样例](../../../samples/communication/vision/README.md) / [协议](vision.md) |
-| `RefereeService` | 裁判字节流 | 权限、功率与在线状态 | [裁判样例](../../../samples/communication/referee/README.md) |
-| `InterBoardLink` | 板间帧 | 心跳、控制、约束和反馈快照 | [双主控应用](../../applications/dual-controller.md) |
+业务线程按需读取各接收器或端点的快照，并独立核对时间戳、会话身份与新鲜度。遥控到电机、双板协同到本地安全的完整调用链见[模块联动](../../applications/module-integration.md)。
 
-业务层消费快照并检查时间戳；通信回调本身不做机器人决策。遥控到电机、板间到本地安全的完整流程见 [模块联动](../../applications/module-integration.md)。
+## 1. `AsyncUart`：双缓冲 DMA 与 IRQ 自动回退
 
-## 1. `AsyncUart`
+`AsyncUart` 是所有串口与虚拟串口协议的统一边界：
 
-`AsyncUart` 是所有异步串口协议的传输边界：
+- **双缓冲 DMA 路径**：`DmaBuffers` 含两块 32 字节对齐的 128B RX 缓冲（`rx[2][128]`）与一块 256B TX 缓冲（`tx[256]`），在开启 D-Cache（如 STM32H7）时必须静态声明并带 `__nocache` 属性且不写初始化器（避免写入 `NOLOAD` 段）。
+- **自动 IRQ 回退（`enterIrqMode()`）**：当底层设备不支持 Zephyr Async API（如 `cdc_acm_uart0` USB CDC ACM 或未配置 DMA 通道的 UART），`uart_callback_set()` 或 `uart_rx_enable()` 返回 `-ENOSYS` / `-ENOTSUP` 时，`AsyncUart` 自动切换至中断 FIFO 模式（`irqCallback` / `drainIrq` / `fillIrq`），对外接口与代次语义完全一致，不消耗任何 UART DMA 通道。
+- **单所有者与溢出恢复**：每个实例仅由一个通信线程调用 `init()` / `service()` / `read()` / `send()`；回调仅切分为至多 64 字节的 `RxChunk` 写入 8 项 `k_msgq`。队列满、RX 停止或禁用均递增 `generation_`，`read()` 检测到代次变化返回 `-EOVERFLOW`，调用方必须立即丢弃半包。
 
-- UART callback 管理两块 128 字节 RX DMA buffer。
-- RX 数据被复制成最多 64 字节的 `RxChunk`，放入固定 8 项消息队列。
-- TX 使用 256 字节固定缓冲；发送忙时 `send()` 返回 `-EAGAIN`。
-- `service(now_ms)` 负责重新启用被禁用的 RX，并在发送超时后 abort。
-- `read()` 返回 `-EOVERFLOW` 表示队列丢失、RX 停止或代际变化。
+```mermaid
+flowchart LR
+    Init["init()<br/>检查设备就绪与消息队列"] --> Probe{"uart_callback_set()<br/>& uart_rx_enable()"}
 
-约定是一个通信线程拥有 `init/service/read/send`；callback 不执行 parser 和控制逻辑。读取出 `-EOVERFLOW` 后必须调用对应 parser 的 `discardPartial()`。
+    Probe -->|"返回 0<br/>硬件 UART DMA"| DmaRx["双缓冲 RX DMA<br/>dma_.rx[0..1] (2×128B)<br/>BUF_REQUEST / BUF_RELEASED 交替切换"]
+    Probe -->|"返回 -ENOSYS / -ENOTSUP<br/>USB CDC ACM / 无 DMA UART"| IrqMode["enterIrqMode()<br/>uart_irq_rx_enable()<br/>不占用 DMA 通道"]
 
-## 2. DR16
+    DmaRx -->|"UART_RX_RDY"| Slice["切分为 <=64B RxChunk<br/>打 k_uptime_get() 原始时间戳<br/>附带当前 generation_"]
+    IrqMode -->|"irqCallback -> drainIrq()"| Slice
 
-`Dr16Decoder` 解码固定 18 字节帧：四个摇杆通道、拨杆、鼠标、鼠标键和键盘 bitmask。默认按仓库 DT7/DR16 手册将最后两字节视为保留字段，不参与通道范围校验。配置默认值：
+    Slice --> Queue{"k_msgq_put(8项, K_NO_WAIT)"}
+    Queue -->|"入队成功"| Read["read(chunk)<br/>校验 observed_generation_"]
+    Queue -->|"队列满"| Drop["atomic_inc(generation_)<br/>atomic_inc(dropped_)"]
 
-- channel center=1024，合法范围 364–1684。
-- center deadband=0。
-- decode_wheel=true；当前默认解析最后两字节的拨轮扩展，仍需确认接收机支持；仅保留字节的接收机应显式关闭，关闭时 `analog.wheel=0`。
-- frame assembly gap=10 ms。
-- offline timeout=100 ms。
+    DmaRx -->|"UART_RX_STOPPED /<br/>UART_RX_DISABLED"| RxStop["atomic_inc(generation_)<br/>rx_disabled_ = 1"]
+    RxStop -->|"service(now_ms)<br/>100 ms 退避"| Restart["startRx() 重启 DMA"]
 
-`RemoteService::snapshot()` 返回 `RemoteState` 值拷贝；没有有效帧返回 `-EAGAIN`，已有快照但超时返回 `-ESTALE`，并将 `online=false`。
+    Read -->|"代次变化"| Overflow["返回 -EOVERFLOW<br/>更新 observed_generation_"]
+    Overflow --> Discard["上层解析器必须调用<br/>discardPartial() / invalidate()"]
+    Read -->|"代次一致"| Parser["送入协议解析器<br/>按 chunk.timestamp_ms 解析"]
 
-MC02 使用 UART5，C 板使用 USART3，均由板级 `remote-uart` 提供 100000 baud、8E1 和 RX DMA；实际遥控器链路还要确认电平反相和接线。
+    TxReq["send(buf, len, timeout_ms)"] --> TxCheck{"irq_mode_?"}
+    TxCheck -->|"DMA 模式"| DmaTx["拷贝至 dma_.tx[256]<br/>uart_tx()；超时由 service() abort"]
+    TxCheck -->|"IRQ 模式"| IrqTx["拷贝至 dma_.tx[256]<br/>uart_irq_tx_enable -> fillIrq()"]
+```
 
-[DR16 示例](../../../samples/communication/dr16/README.md) 使用 `RemoteReceiver` 接收，独立 VOFA 线程每 100 ms 输出 16 通道，包括在线标志、摇杆、拨杆、鼠标、键盘、帧序号和接收块数；console 显示初始化与错误变化。当前 decoder 默认死区为 0，各应用需要死区时显式配置。
+- `send()` 最大 256 字节、超时 1–1000 ms（默认 20 ms）；发送忙返回 `-EAGAIN`。DMA 模式下 `tx_busy_` 仅由 `UART_TX_DONE` 或 `UART_TX_ABORTED` 释放，`service(now_ms)` 超时触发 `uart_tx_abort()`；IRQ 模式下 `service()` 超时直接关闭 TX 中断并置 `tx_error_ = -ETIMEDOUT`。
+- `txError()` 在 `!txBusy()` 后返回最近一次发送结果，供上层传输层与统计计数使用。
 
-### `RemoteReceiver`：可复用接收线程
+## 2. DR16 遥控：`Dr16Decoder`、`RemoteService` 与 `RemoteReceiver`
 
-正式接口在 [remote_receiver.hpp](../../../include/communication/remote/remote_receiver.hpp)，实现在 [remote_receiver.cpp](../../../lib/communication/remote_receiver.cpp)。它组合 `AsyncUart`、`RemoteService` 和公共 `Latest<Snapshot>`，内部线程每轮最多读取 8 个 chunk，休眠 1 ms；发生 `-EOVERFLOW` 时丢弃半帧。解析使用 chunk 的原始时间戳，发布快照不会刷新有效帧时间或序号。
+`Dr16Decoder` 解码固定 18 字节 DR16 帧（四摇杆、左右三段拨杆、鼠标 XYZ 与左右键、键盘 bitmask 及可选拨轮扩展）：
 
-`dr16`、`command_safety`、`gimbal_control` 三个 sample 和 `applications/sentry_gimbal` 均使用此模块。业务线程只读取快照，拨杆映射、急停、命令和电机使能由各调用方决定。需要自行调度解析的程序仍可单独使用 RemoteService。
+- 通道中心 `1024`、合法范围 `364–1684`、默认 `center_deadband = 0`（应用层按需配置死区）。
+- `decode_wheel = true` 默认解析第 16–17 字节拨轮；若接收机将其作为保留字段，须显式关闭使 `analog.wheel = 0`。
+- `RemoteService` 默认 `assembly_gap_ms = 10`、`offline_timeout_ms = 100`，内部维护 32 项 `frames_` 原始帧队列供命令线程逐帧消费边沿事件。
+- 硬件映射：MC02 为 `UART5`，C 板为 `USART3`，均由 `remote-uart` alias 提供 **100000 baud、8E1** 与 RX DMA。
 
-| 接口/字段 | 语义 |
+`RemoteReceiver` 组合 `AsyncUart`、`RemoteService` 与 `Latest<Snapshot>`，后台线程（`CONFIG_SKYWALKER_REMOTE_RX_STACK_SIZE = 3072`、默认优先级 6）每 1 ms 最多读取 8 个 chunk，遇到 `-EOVERFLOW` 时调用 `service_.discardPartial()`（同时清空半帧与标记帧队列丢失）。
+
+| 接口 / 字段 | 语义 |
 | --- | --- |
-| `start()` | 0 表示接收线程已安排启动；配置非法返回 `-EINVAL`，重复启动返回 `-EALREADY`；不代表 UART 已初始化成功 |
-| `snapshot(out)` | 0 表示已复制快照；锁竞争返回 `-EAGAIN`，保留调用方旧值，但仍检查其在线有效期；本接口不返回 `-ESTALE` |
-| `state` | `NotStarted`、`Starting`、`Running`、`InitFailed`；Running 不等于遥控在线 |
-| `remote.online` | 按有效帧时间戳和 `offline_timeout_ms` 判定；读取时再次检查，接收线程停滞也不会使旧值永久在线 |
-| `uart_error` | UART 初始化或运行错误；运行 service 成功时清零，重试等待 `-EAGAIN` 不覆盖此前错误 |
-| `rx_chunks` / `resets` / `dropped` | 成功读取块数 / 接收连续性重置次数 / UART 队列丢块数；都不是有效帧计数 |
+| `start()` | 校验配置并创建后台线程；返回 0 不代表 UART 已就绪，非法配置 `-EINVAL`，重复启动 `-EALREADY` |
+| `snapshot(out)` | 多读者线程安全；争锁返回 `-EAGAIN` 时保留调用方旧值，但仍按 `offline_timeout_ms` 刷新其 `remote.online` |
+| `nextFrame(out)` | 单一命令线程消费原始解码帧与原始戳（用于鼠标单击/连点边沿检测）；ISR 调用返回 `-EWOULDBLOCK` |
+| `state` / `uart_error` | `NotStarted` / `Starting` / `Running` / `InitFailed`；初始化失败后每 100 ms 自动重试 |
+| `rx_chunks` / `resets` / `dropped` | 成功读块数 / `-EOVERFLOW` 断流重置次数 / UART 消息队列丢块数 |
 
-所有公开调用仅在线程上下文进行。多个消费者分别保留自己的零初始化 Snapshot；不要跨线程直接访问 RemoteService。UART 初始化失败后模块每 100 ms 发布离线失败状态，不重新调用 init；修复配置后重启。运行中的 RX 恢复仍由 AsyncUart.service 处理。
+## 3. 裁判系统：`RefereeParser`、`RefereeService` 与 `RefereeReceiver`
 
-启用配置：
+`RefereeParser` 按构建期 Kconfig 互斥选择协议版本，**运行时不靠 payload 长度猜测版本**：
+
+- `CONFIG_SKYWALKER_REFEREE_RM2027`（默认，RoboMaster 2027 V1.0.0）或 `CONFIG_SKYWALKER_REFEREE_RM2026`（RoboMaster 2026 V1.3.0）。
+- 严格校验 `0xA5` 帧头、CRC8、长度与 CRC16；识别 `0x0201`（机器人 ID、云台/底盘/发射机构输出许可、底盘功率上限）与 `0x0202`（缓冲能量等功率状态），保留字段绝不伪装成实测功率。
+- 支持通过 `setFrameHandler(handler, context)` 注册同步零拷贝回调，每通过 CRC 校验的完整原始帧（含未解码命令 ID）都会触发回调，供底盘板透明分片转发给云台板及导航上位机。
+
+`RefereeReceiver` 已内置独立后台线程（`CONFIG_SKYWALKER_REFEREE_RX_STACK_SIZE = 3072`、默认优先级 6，1 ms 轮询，默认离线超时 `500 ms`），**无需外部手动轮询**：
+
+| 方法 | 契约 |
+| --- | --- |
+| `int setFrameHandler(handler, context)` | 必须在 `start()` 前调用（已启动返回 `-EBUSY`，ISR 返回 `-EWOULDBLOCK`）；回调在接收线程执行，禁止阻塞 |
+| `int start()` | 线程上下文调用，创建后台接收线程；`timeout_ms == 0` 返回 `-EINVAL`，重复启动 `-EALREADY`，ISR `-EWOULDBLOCK` |
+| `Snapshot snapshot() const` | 多读者安全值拷贝；读取时按 `core::monotonicTimeUs() / 1000` 重新校验 `online` 时效，接收线程卡顿也不会维持旧在线状态 |
+
+实车部署中，底盘 `sentry_chassis` 在 `USART10`（115200 8N1）上运行 `RefereeReceiver`，通过 `setFrameHandler()` 将原始帧调用 `InterBoardEndpoint::submitRefereeFrame()` 打包为 `0x0201` 分片发往云台；云台端由 `InterBoardRefereeSource` 重组并解码，同时可通过回调把原始帧转发给 `NavigationReceiver`。
+
+## 4. 导航串口：`NavigationProtocol` 与 `NavigationReceiver`
+
+`NavigationReceiver` 运行在云台 `USART1`（**921600 8N1**，栈 2048B、默认优先级 6，1 ms 周期），负责双工通信：
+
+- **下行速度命令（RX）**：固定 9 字节 `0xAA 0x06 vx_le16 vy_le16 wz_le16 xor8`，速度为有符号 `int16 / 1000`（单位 m/s 与 rad/s，+X 前、+Y 左、+wz 逆时针，位于云台坐标系）。半包超时 `partial_timeout_us = 20000`（20 ms）；遇到 `-EOVERFLOW` 或传输错误时调用 `protocol_.invalidate()` 同时作废上一命令与半包。
+- **上行裁判原始帧转发（TX）**：`forwardRefereeFrame(bytes, size)` 为线程上下文非阻塞接口，拷贝完整帧（≤256B）至 8 项发送队列；接收线程优先排空 RX 后再发送，排队超过 `300 ms` 的过期帧直接丢弃计数（`forward_dropped`），不阻塞控制链路。
+
+## 5. 视觉链路与 AB 协议
+
+视觉模块由 `AbProtocol`、`VisionLink` 与 `VisionReceiver` 组成，完全脱离 IMU 与电机依赖。正式云台 `sentry_gimbal` 通过板载全速 **USB CDC ACM（`cdc_acm_uart0`，PA11/PA12）** 走 `AsyncUart` 自动 IRQ 模式接入上位机（零 UART DMA 占用），以 **2 ms（500 Hz）** 周期回传 43B 姿态反馈并接收 29B 自瞄指令。完整线格式、CRC16（`0xFFFF / 0x8408`）与自瞄延迟外推见[视觉链路与 AB 协议](vision.md)。
+
+## 6. 板间协议 v4 与 `InterBoardEndpoint`
+
+`InterBoardCodec` 统一封装 v4 帧，最大 payload 128 字节、最大整帧 142 字节（拒绝任何非 v4 帧）：
+
+```text
+0..1    0xA5 0x5A          帧头
+2       4                  协议版本 (kInterBoardProtocolVersion = 4)
+3       1 / 2              发送角色 (GimbalController=1 / ChassisController=2)
+4..5    MessageId          小端 uint16
+6..7    payload length     小端 uint16 (<= 128)
+8..11   frame sequence     小端 uint32 (按消息类型独立递增)
+12..    payload            业务载荷
+end     CRC16-CCITT        小端 uint16
+```
+
+当前 v4 协议共定义 **10** 条消息 ID（`kMessageCount = 10`），完整字节偏移、物理量纲与停止契约见[板间协议 v4](../../protocols/interboard-v4.md)：
+
+| MessageId | 名称 | 发送角色 | 载荷长度 | 默认发送周期（库 / 实车） | 核心内容 |
+| ---: | --- | --- | --- | --- | --- |
+| `0x0001` | `Heartbeat` | 双向 | 20 B | 50 ms / 50 ms | 角色、安全态、`ready`、`sync_requested`、原因掩码、uptime、`sender_boot_id` |
+| `0x0101` | `ChassisControl` | 云台 | 32 B | 10 ms / **2 ms** | 底盘模式/来源、`global_action`、`vx/vy/wz`、生产序号、`receiver_boot_id` |
+| `0x0102` | `ChassisConstraint` | 云台 | 20 B | 20 ms / 20 ms | 底盘裁判输出许可、功率上限、缓冲能量及各自原始年龄 |
+| `0x0103` | `ChassisFeedback` | 底盘 | 32 B | 20 ms / 20 ms | 执行态、安全态、`ready/armed`、原因掩码、最近命令序号、速度/功率摘要 |
+| `0x0201` | `RefereeData` | 底盘 | 29–128 B | 剩余带宽（1 ms） | 28B 分片头 + 1–100B 原始裁判帧分片，绑定双端 Boot ID，300 ms 过期 |
+| `0x0301` | `OperatorControl` | 云台 | 36 B | 20 ms / 20 ms | `run_allowed`、`emergency_stop`、来源序号/年龄、清错事件、`sender/receiver_boot_id` |
+| `0x0402` | `BigYawRequest` | 云台 | 36 B | 10 ms / **2 ms** | `Disabled / FollowCenter`、大 Yaw 目标世界角速度、权限、生产序号/年龄、`receiver_boot_id` |
+| `0x0403` | `BigYawFeedback` | 底盘 | 24 B | 10 ms / **2 ms** | 执行态、`ready/armed/valid`、实测角速度、原因掩码、生产序号与生产年龄 |
+| `0x0404` | `GimbalImuYaw` | 云台 | 32 B | 20 ms / **2 ms** | 载体航向 `yaw_rad` / `yaw_rate_rad_s`、50 ms 年龄窗、`zero_generation`、`receiver_boot_id` |
+| `0x0501` | `MotorStatus` | 双向 | 8 B | 50 ms / 50 ms | 本板 `known_mask` 与 `online_mask` 位掩码（供诊断与联调观测） |
+
+### 会话身份、时效与端点线程模型
+
+- **`frame_sequence` 与生产者序号分离**：`frame_sequence` 过滤重复/乱序传输帧；重发同一生产者序号绝不刷新 `ChassisControl` 或 `BigYawRequest` 的命令缓存年龄，但允许更高帧序号将同一 `BigYawRequest` 从运行降为 `Disabled + 0`。
+- **`sender_boot_id` 与重启隔离**：每板启动用硬件 RNG 生成非零 64 位 `boot_id_`；检测到对端 `sender_boot_id` 变更时，`InterBoardLink` 立即清空所有控制/约束/反馈缓存，并最多记录 8 个已退役 Boot ID 防止旧重放。
+- **时效双检验**：`peerOnline()` 默认要求最近 200 ms 内收到心跳；`forwardedFresh()` 同时检查本地接收后流逝时间与对端携带的 `source_age_ms`，防止跨板转发掩盖过期输入。
+- **`InterBoardEndpoint` 两种驱动方式（互斥）**：
+  - **独立后台线程（正式应用默认）**：调用 `endpoint.start()` 启动后台线程（栈 `CONFIG_SKYWALKER_INTERBOARD_STACK_SIZE = 4096`、优先级 6、`poll_period_ms = 1`），`snapshot()` 读取时自动按本地单调时钟再次校验心跳与各字段年龄。
+  - **手动单线程步进（确定性单元测试）**：不调用 `start()`，由单一线程周期调用 `endpoint.poll(now_ms)`。`InterBoardLink` 则是无硬件传输绑定的纯协议层。
+
+## Kconfig 常用开关
 
 ```conf
 CONFIG_CPP=y
 CONFIG_SERIAL=y
 CONFIG_SKYWALKER_LIB_COMMUNICATION=y
-CONFIG_SKYWALKER_UART_TRANSPORT=y
-CONFIG_SKYWALKER_REMOTE_DR16=y
-CONFIG_SKYWALKER_REMOTE_RECEIVER=y
+CONFIG_SKYWALKER_UART_TRANSPORT=y        # 自动 select UART_ASYNC_API
+CONFIG_SKYWALKER_REMOTE_RECEIVER=y       # 栈 3072 / 优先级 6
+CONFIG_SKYWALKER_REFEREE=y               # 默认 SKYWALKER_REFEREE_RM2027，栈 3072 / 优先级 6
+CONFIG_SKYWALKER_NAVIGATION_RECEIVER=y   # 栈 2048 / 优先级 6
+CONFIG_SKYWALKER_VISION_RECEIVER=y       # 栈 4096 / 优先级 6
+CONFIG_SKYWALKER_INTERBOARD_ENDPOINT=y   # 栈 4096 / 优先级 6，需 ENTROPY_GENERATOR
 ```
 
-UART_TRANSPORT 会选择 UART_ASYNC_API。可选 `CONFIG_SKYWALKER_REMOTE_RX_STACK_SIZE` 默认 3072，`CONFIG_SKYWALKER_REMOTE_RX_PRIORITY` 默认 6；优先级必须小于 `CONFIG_NUM_PREEMPT_PRIORITIES`。
+所有接收器实例及其独占的 `__nocache` `DmaBuffers` 必须静态存活至系统重启（即使初始化失败），不支持停止、析构或跨模块复用同一 UART。
 
-最小入口示例（设备树已提供 remote-uart）：
-
-```cpp
-#include <communication/remote/remote_receiver.hpp>
-using namespace skywalker::communication;
-
-static AsyncUart::DmaBuffers dma_buffers __nocache; // 不加初始化器
-static RemoteReceiver receiver(DEVICE_DT_GET(DT_ALIAS(remote_uart)), dma_buffers, {});
-
-int main() {
-    const int ret = receiver.start();
-    if (ret < 0)
-        return ret;
-    RemoteReceiver::Snapshot input{};
-    for (;;) {
-        receiver.snapshot(input); // 争锁时保留上一副本并检查超时
-        if (input.remote.online) {
-            // 将 input.remote 交给业务层；保留其原始 stamp。
-        }
-        k_sleep(K_MSEC(10));
-    }
-}
-```
-
-实例和每实例独占的 DMA 缓冲区必须静态存活到系统结束，初始化失败也一样；不支持 stop、销毁后重建或重复 start。同一个 UART 不能再交给另一接收模块或 console/VOFA。只有 DmaBuffers 放在 nocache 区域，Receiver 本体仍在普通内存。详见 [DMA 说明](../../guides/uart-dma.md)。
-
-## 3. 裁判系统
-
-`RefereeParser` 不从 payload 长度猜协议版本；版本在构建期由 `CONFIG_SKYWALKER_REFEREE_RM2027`（默认）或 `CONFIG_SKYWALKER_REFEREE_RM2026` 互斥选择，运行时没有 `RefereeVersion` 参数。当前默认解析 2027 版，识别：
-
-- `0x0201`：机器人 ID、云台/底盘/发射机构权限和底盘功率上限。
-- `0x0202`：buffer energy 等功率状态。
-
-解析前校验帧头、CRC8、长度和 CRC16。保留字段不会被伪装成实测功率。`RefereeService::snapshot(now, out)` 会按 timeout 把状态标记为 online/offline。
-
-## 4. 板间帧格式
-
-`InterBoardCodec` 产生完整帧，最大 payload 128 字节、最大 frame 142 字节：
-
-```text
-0..1    0xA5 0x5A
-2       protocol version = 4
-3       sender role: GimbalController=1 / ChassisController=2
-4..5    MessageId little-endian
-6..7    payload length little-endian
-8..11   frame sequence little-endian
-12..    payload
-end     CRC16-CCITT little-endian
-```
-
-当前 v4 消息 ID（均有编解码与缓存）：
-
-| ID | 发送角色 | 内容 |
-|---:|---|---|
-| `0x0001` | 任一 | Heartbeat |
-| `0x0101` | Gimbal | ChassisControl |
-| `0x0102` | Gimbal | ChassisConstraint |
-| `0x0103` | Chassis | ChassisFeedback |
-| `0x0301` | Gimbal | OperatorControl：原始运行/急停/清除事件 |
-| `0x0402` | Gimbal | BigYawRequest：回中速度与输入年龄 |
-| `0x0403` | Chassis | BigYawFeedback：真实速度/状态与生产年龄 |
-
-Heartbeat、ChassisControl、BigYawRequest、BigYawFeedback 载荷分别为 20、32、36、24 字节。旧帧版本直接拒绝，两板须同时升级。完整传输与时效说明见[三后端与 v4](interboard-transports.md)。
-
-## 5. boot / sequence / generation
-
-- `frame_sequence` 用于拒绝重复和乱序帧。
-- `sender_boot_id` 用于识别远端重启；检测到变化时清空控制、约束和反馈快照。
-- v4 不含恢复授权 generation；电机独立恢复。真实板启动身份、原始输入年龄和生产者序号仍保护命令有效期。
-- `peerOnline()` 默认要求最近 200 ms 内收到 heartbeat。
-- `forwardedFresh()` 同时检查消息年龄和转发链路年龄，避免“消息本身新但转发已经过期”。
-
-## 6. 推荐接入模板
-
-```cpp
-static communication::AsyncUart::DmaBuffers dma_buffers __nocache;
-static communication::AsyncUart uart(board_config::interboard_uart, dma_buffers);
-communication::InterBoardLink link(BoardRole::GimbalController);
-uart.init();
-for (;;) {
-    auto now = k_uptime_get();
-    uart.service(now);
-    AsyncUart::RxChunk chunk{};
-    while (uart.read(chunk) == 0)
-        link.processRxBytes(chunk.bytes, chunk.size, chunk.timestamp_ms);
-    link.processRxBytes(nullptr, 0, now); // 触发半帧超时检查
-    k_sleep(K_MSEC(1));
-}
-```
-
-实际应用应把 `latest*()` 的值拷贝到线程安全快照，再由安全/控制线程消费。不要把 parser 内部引用跨线程保存。
-
-
-更多对象生命周期与完整调用顺序见[封装模块调用示例](../call-examples.md)。
-
-## 应用级接收器和端点
-
-RefereeReceiver 以 poll(now_ms) 封装 UART 初始化重试、字节读取、半帧丢弃、RefereeService 与 freshness 快照；它没有独立 start()。RemoteReceiver 和 VisionReceiver 则提供后台 worker，需要显式 start()。InterBoardEndpoint 的 poll() 由唯一通信线程调用，其他线程通过 submit、setReferee、setStatus 和 snapshot 交换值副本。各自的 __nocache DMA buffers 和模块对象要覆盖回调生命周期。
-
-InterBoardLink 是不带 UART owner 的解析与编码层；需要完全自定义传输线程时可直接使用它。sentry_gimbal 与 sentry_chassis 使用 InterBoardEndpoint。逐项调用示例见[封装模块调用示例](../call-examples.md)，双板时序见[模块联动](../../applications/module-integration.md)。
+[板间三传输后端](interboard-transports.md) · [视觉与 AB 协议](vision.md) · [板间协议 v4](../../protocols/interboard-v4.md) · [封装模块调用示例](../call-examples.md) · [UART DMA 指南](../../guides/uart-dma.md) · [通信 API 目录](../../api/README.md)
