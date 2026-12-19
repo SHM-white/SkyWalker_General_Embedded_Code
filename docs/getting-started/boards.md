@@ -1,101 +1,79 @@
-# 03 板级支持
+# 板级支持
 
-板卡层只描述物理外设、引脚和 alias；电机型号、ID、限幅、Group 与业务安全参数在 C++ 配置。完整顺序是“overlay 启用设备 → Kconfig 纳入模块 → 应用取得 `device` → `CanBus`/通信驱动初始化”，见 [架构](architecture.md)和[模块联动](../applications/module-integration.md)。
+> **定位**：选择 west board 和探针，查引脚、设备树别名与两板资源分工。  
+> **权威源码**：[MC02 DTS](../../boards/damiao/dm_mc02/dm_mc02.dts) · [Type-C DTS](../../boards/rm_typec/rm_typec.dts) · [MC02 runner](../../boards/damiao/dm_mc02/board.cmake) · [实车配置](../../config/vehicle/installed/)  
+> **关键参数 / 不变量**：板级默认值可被 overlay 覆盖，最终端口以目标构建的 zephyr.dts 为准。
 
-## 1. 板卡速览
+## 选板
 
-| board | SoC | RAM / Flash metadata | 主要外设 | 默认烧录 |
-|---|---|---:|---|---|
-| `dm_mc02/stm32h723xx` | STM32H723 | 192 KB / 512 KB | FDCAN1/2/3、BMI088 SPI2、WS2812 SPI6、无源蜂鸣器、USART/RS485、UART5、USART10 | OpenOCD |
-| `rm_typec` | STM32F407 | 128 KB / 1024 KB | CAN1/2、BMI088、USB CDC-ACM、USART1/3/6、音频、蜂鸣器 | OpenOCD + 外部探针 |
+| west 目标 | SoC / CPU | RAM / Flash 元数据 | 默认烧录 |
+| --- | --- | --- | --- |
+| [dm_mc02/stm32h723xx](../../boards/damiao/dm_mc02/dm_mc02.yaml) | STM32H723 / 480 MHz | 192 / 512 KB | OpenOCD |
+| [rm_typec](../../boards/rm_typec/rm_typec.yaml) | STM32F407 / 168 MHz | 128 / 1024 KB | OpenOCD，需外接探针 |
 
-MCU 频率和引脚以各自 DTS 为准。表中的 RAM/Flash 是板级 `board.yaml` 元数据（`board.yml` 只登记 board root/名称）；实际链接布局还应查看生成的 linker map 和 build 输出。
+表中容量取板卡 YAML。检查实际链接区域时看构建输出、生成的设备树与 linker map。正式双主控使用两块 MC02。
 
-## 2. 达妙 MC02
+## dm_mc02 总线与外设
 
-源码位置：`boards/damiao/dm_mc02/`。
+同一张板级定义按角色装配成两套固件。图中同一行先写云台，再写底盘。
 
-已在 DTS 中打开或定义的资源包括：
-
-- STM32H723，CPU 时钟 480 MHz。
-- `can1`、`can2`、`can3`，默认 1 Mbps。
-- BMI088 加速度计和陀螺仪挂在 SPI2。
-- SPI6 上的 WS2812。
-- 板载 MLT-5020 无源蜂鸣器，`buzzer0` 对应 TIM12_CH2 / PB15。定时器计数时钟 1 MHz，默认周期 250 µs，对应 4 kHz 谐振频率。单独检查见[蜂鸣器样例](samples.md)，组合提示见[声光诊断](../guides/debugging.md)。
-- USART1（默认 telemetry/通用 UART）、USART2/3 RS485、UART5 遥控输入、USART10 console/shell。
-- XT30_1 / XT30_2 固定电源 regulator，默认关闭，由应用显式控制。
-- 用户按键、RGB LED、rng、backup SRAM 等。
-
-MC02 的 `board.cmake` 默认选择 OpenOCD，可用：
-
-```bash
-west build -p -b dm_mc02/stm32h723xx \
-  -d build/app \
-  -DSKYWALKER_OPENOCD_PROBE=cmsis-dap \
-  samples/hello
-west flash -d build/app
+```mermaid
+flowchart TD
+    M["dm_mc02 · STM32H723"] --> A["三路 CAN · 各 1 Mbps"]
+    A --> C1["CAN1 · 云台小 Yaw 和供球 / 底盘四舵向"]
+    A --> C2["CAN2 · 云台 Pitch / 底盘四轮驱"]
+    A --> C3["CAN3 · 云台头部 IMU / 底盘大 Yaw"]
+    M --> U["串口与 USB"]
+    U --> U5["UART5 · 云台 DR16 / 底盘未使用"]
+    U --> U7["UART7 · 两板诊断 921600 8N1"]
+    U --> S1["USART1 · 云台导航 / 底盘板间"]
+    U --> S10["USART10 · 云台板间 / 底盘裁判"]
+    U --> USB["USB CDC ACM · 云台视觉 AB / 底盘未使用"]
+    M --> P["板载感知与提示"]
+    P --> I["SPI2 BMI088 · 云台载体 / 底盘车体"]
+    P --> L["SPI6 WS2812 · 两板状态灯"]
+    P --> B["TIM12_CH2 PB15 · 两板蜂鸣器"]
 ```
 
-允许的 probe 值是 `cmsis-dap`、`stlink`、`stlink-hla`。也注册了 pyOCD、STM32CubeProgrammer、ST-Link GDB server 和 J-Link runner，具体 runner 参数看 `boards/damiao/dm_mc02/board.cmake`。
-
-## 3. RoboMaster Type-C C 板
-
-源码位置：`boards/rm_typec/`。
-
-- STM32F407，CPU 时钟 168 MHz。
-- CAN1 和 CAN2 默认 1 Mbps。
-- BMI088、USB FS CDC-ACM、USART1/3/6；当前 DTS 的 console/shell 使用 USART1，`telemetry-uart` alias 使用 USART6，USART3 默认 100000 baud，可用于遥控/串行设备。alias `usart1` 也指向 USART6；`DT_ALIAS(usart1)` 与 `DT_NODELABEL(usart1)` 不是同一个设备。
-- 板载 LED、按键、PWM 蜂鸣器（`buzzer0`，TIM4_CH3 / PD14）、音频 I2S/I2C 外设。
-- 无板载调试器，需要外接 CMSIS-DAP 或 ST-Link。
-
-示例：
-
-```bash
-west build -p -b rm_typec \
-  -d build/dji_position \
-  samples/motor/dji_position_control
-west flash -d build/dji_position
-```
-
-## 4. Overlay 与 alias
-
-电机样例在 C++ 中配置型号、ID 和限幅，overlay 只需启用物理外设或声明 UART 等 alias。例如：
-
-```dts
-/ {
-    aliases {
-        telemetry-uart = &usart1;
-    };
-};
-&can1 { status = "okay"; };
-```
-
-应用通过 `DEVICE_DT_GET(DT_NODELABEL(can1))` 获取物理 CAN，电机对象由 `motor::dji::gm6020(...)` 等工厂构造。两个 `applications/sentry_*` 与新的上车工程共享 `include/robotics/vehicle/` profile 和标定，不维护应用私有 `board_config.hpp`。默认 [sentry 标定](../guides/vehicle-calibration.md) 的连接/IMU/发射确认值为 true、功率模型为 false；这些值仍需现场核对，不能当作验收结果。
-
-### 当前实车共享 overlay
-
-上面的 console/telemetry 映射是板级默认值。`samples/bringup/` 和两个最终应用固定包含 [config/vehicle/installed](../../config/vehicle/installed/README.md) 的两板 overlay，实际使用：
-
-| 用途 | 云台板 | 底盘板 |
+| 资源 | 板级定义 | 实车注意点 |
 | --- | --- | --- |
-| 单口诊断 | UART7，PE8 TX / PE7 RX，921600 8N1，DMA 5/7，诊断线程异步发送 | 同左 |
-| 板间 UART | USART10，PE3 TX / PE2 RX，1 Mbps，DMA 通道 12/13 | USART1，1 Mbps，DMA 通道 3/4 |
-| 导航 / 裁判 | USART1，921600 8N1，导航接收及裁判转发 | USART10，115200 8N1，裁判接收 |
-| 声光 | WS2812 与 `buzzer0` | 同左 |
-| CAN1 | 小 Yaw 及发射电机 | 四舵向 |
-| CAN2 | Pitch | 四轮驱 |
-| CAN3 | DM 头部 IMU 独占 | 大 Yaw |
+| FDCAN1 / 2 / 3 | TX/RX 分别为 PD1/PD0、PB6/PB5、PD13/PD12 | 云台 CAN3 由头部 IMU 独占 |
+| USART1 / USART10 | PA9/PA10、PE3/PE2，默认均 115200，分别为 telemetry 和 console/shell | 实车移除默认输出。云台 USART10 与底盘 USART1 交叉接线，1 Mbps 8N1 |
+| UART5 / UART7 | PD2 只收 100000 8E1，PE8/PE7 默认 115200 | 实车 UART7 改为 921600 8N1，保留 RX 供运行时命令 |
+| USART2 / USART3 | RS485，硬件 DE 分别为 PD4、PB14 | 底盘裁判接原生 USART10 |
+| USB | PA11/PA12，全速 CDC ACM | 云台 `vision-uart`，不占硬件 UART DMA |
+| SPI2 / TIM3_CH4 | BMI088，PB1 加热 PWM | 温控另由应用选择 |
+| SPI6 / TIM12_CH2 | WS2812 单灯，蜂鸣器 PB15 计数 1 MHz | `led-strip`、`buzzer0`，默认 PWM 周期 250 µs |
+| GPIO | 用户键 PA15，XT30_1/2 为 PC14/PC13 | 两路 regulator 板级默认关闭，正式应用按连接确认启用 power1 |
 
-云台 USART1 的 DMA 3/4 用于导航，USART10 使用 12/13；板载 SPI2 使用 DMA 1/2。配置关闭 console/shell/banner，诊断使用 `diagnostic-uart`，视觉使用 USB CDC 的 `vision-uart`。UART7 是 DAPLink 诊断候选，实际接线尚需确认；两板配置均启用诊断与 SirinLink V2 支持。各阶段只启动需要的对象，设备树中的其他设备声明不会自动使能电机。
+完整的[角色别名和 DMA 请求号](../../config/vehicle/installed/README.md)集中维护。注意 MC02 的 `DT_ALIAS(usart2)` 指向 USART10，`DT_NODELABEL(usart2)` 才是物理 USART2。
 
-固定模式选择见 [诊断配置](../../include/robotics/vehicle/diagnostics_config.hpp)，工程导航见 [独立上车入口](../../samples/bringup/README.md)。
+## rm_typec
 
-## 5. 设备树配置排查
+- CAN1、CAN2 均为 1 Mbps。板载 BMI088、USB FS CDC ACM、RGB PWM 灯、按键、音频和 `buzzer0`（TIM4_CH3 / PD14）。
+- USART1 是 console/shell，USART6 是 telemetry-uart，均为 115200。`DT_ALIAS(usart1)` 指向 USART6，`DT_NODELABEL(usart1)` 指向 USART1。
+- USART3 使用 PC11 RX，默认 100000，对应 remote-uart。使用[外部探针](../../boards/rm_typec/board.cmake)，单独核对样例 overlay。
 
-1. 物理 CAN/UART 节点必须为 `okay`，引脚和波特率与接线一致。
-2. 使用的 alias 或 node label 必须在 board DTS / overlay 中存在。
-3. 修改 `app.overlay` 后使用 pristine build。
-4. 生成后检查 `build/<name>/zephyr/zephyr.dts`，确认物理控制器、状态和引脚配置。
-5. 电机 ID、模式、限幅和 Group 关系在应用 C++ 配置中核对。
+## OpenOCD 探针
 
-不要把板卡 DTS 里的 alias 名字直接当成所有 sample 的契约；每个 sample/application 可能在 overlay 里覆盖或新增 alias。
+两板都在**构建时**读取 `-DSKYWALKER_OPENOCD_PROBE=`。可选 `cmsis-dap`（默认）、`stlink`、`stlink-hla`，分别加载 `openocd.cfg`、`openocd_stlink.cfg`、`openocd_stlink_hla.cfg`。
+
+```bash
+west build -p -b dm_mc02/stm32h723xx -d build/control samples/control -- -DSKYWALKER_OPENOCD_PROBE=cmsis-dap
+west flash -d build/control
+
+west build -p -b rm_typec -d build/typec-hello samples/hello -- -DSKYWALKER_OPENOCD_PROBE=stlink
+west flash -d build/typec-hello
+```
+
+MC02 还注册了 pyOCD、STM32CubeProgrammer、ST-Link GDB server 和 J-Link。查看目标的 `zephyr/runners.yaml` 确认当前 runner。
+
+## Overlay 排障清单
+
+- [ ] 先查目标 `app.overlay` 和 include 顺序，辨别板级默认、教学样例和实车配置。
+- [ ] 在生成的 `zephyr/zephyr.dts` 查 alias 最终指向、节点 `status`、pinctrl、速率、校验位和停止位。
+- [ ] 核对 UART 的 DMA 通道与请求号、console 占用和 RX/TX 接线，参考 [UART DMA 排障](../guides/uart-dma.md)。
+- [ ] 在 `zephyr/.config` 确认驱动和服务已启用，再查 `device_is_ready()` 与初始化返回码。
+- [ ] 在 C++ 和车型 profile 核对电机 ID、模式、限幅和分组。改 overlay 或换板后用 `west build -p` 重建。
+
+下一步可选[无电机样例](samples.md)或[双主控接线](../applications/dual-controller.md)。

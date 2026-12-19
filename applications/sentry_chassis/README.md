@@ -1,100 +1,118 @@
 # 哨兵底盘应用
 
-参考 v4 的 `0x0101` 平移以云台系定义。底盘在舵轮运动学之前用大 Yaw 的 `native_unwrapped_position_rad`、前向零位、方向和减速比换算到车体系。J4310 原生角每 25 rad 回绕，因此使用连续展开角。展开参考无效或过期时平移清零。电机报告 Disabled 时允许额外一个停止重试间隔，仍保留原反馈时间戳。
+> **定位**：接入裁判与板间数据，排查四轮、大 Yaw 和最近一次停机。  
+> **权威源码**：[chassis_app.cpp](src/chassis_app.cpp) · [chassis_telemetry.cpp](src/chassis_telemetry.cpp) · [vehicle_diagnostics.cpp](../../lib/robotics/vehicle_diagnostics.cpp) · [big_yaw_executor.cpp](../../lib/robotics/big_yaw_executor.cpp)  
+> **关键参数 / 不变量**：500 Hz，CAN1 舵向、CAN2 轮驱、CAN3 大 Yaw。VOFA 共 49 路，I19=109。
 
-大 Yaw 只接受 `0x0402 mode=0/1`。车体 BMI088 和板间载体航向参与世界速度到关节速度的换算。跟随成功后按执行器关节速度上限限幅。当前 sentry 候选的 `big_yaw_heading.native_acceleration_rad_s2` 为 45 rad/s²。两板启动与断流规则见[共享实车配置](../../config/vehicle/installed/README.md)和 [v4 契约](../../docs/protocols/interboard-v4.md)。
+## 构建与接线
 
-## 源码与主循环
+从仓库根目录构建。先用[分阶段工程](../../samples/bringup/README.md)确认板间、单轴和各轮方向。架空车轮并隔离动力，核对底盘探针后烧录。
 
-[main.cpp](src/main.cpp) 通过 `activeCalibration()` 构造静态 `ChassisApp`，调用 `init()` 和 `run()`。[chassis_app.hpp](src/chassis_app.hpp) 定义对象和周期数据，[chassis_app.cpp](src/chassis_app.cpp) 负责装配与控制，[chassis_telemetry.hpp](src/chassis_telemetry.hpp) 定义 `BigYawGate`、`BigYawStopTracker` 和遥测接口。
-
-默认每 **2000 µs（500 Hz）** 执行以下六步，详见[启动与主循环流程图](../../docs/applications/main-loop-flow.md)。
-
-1. `acquireSnapshots()` 后取周期时间，`syncPeerSession()` 转发裁判状态，发现对端 boot ID 变化时挂起两个执行器。
-2. `stepChassis()` 核对授权和接收方 ID，用展开角换系并执行四舵轮。
-3. `stepBigYaw()` 判断请求有效性并跟随世界航向。航向短时丢失时保留 FollowCenter、目标关节速率清零，仍受执行器门控。
-4. `commitBuses()` 对已启动的 CAN1 舵向、CAN2 轮驱、CAN3 大 Yaw 各提交一次。
-5. `publishPeerState()` 回传底盘状态、大 Yaw 反馈与九台电机在线位。
-6. `updateIndicatorsAndTelemetry()` 更新声光与停机记录，再由 `run()` 等待下一绝对节拍。
-
-`BoardIndicator` 驱动 WS2812 和无源蜂鸣器。青灯短闪、静音表示板级运行，琥珀双闪伴两短鸣先查板间链路，蓝灯慢闪伴三短鸣先查电机反馈和航向保持。详见[声光速查表](../../docs/guides/debugging.md)。
-
-## 构建与配置
-
-```sh
-west build -b dm_mc02/stm32h723xx applications/sentry_chassis -d ../build/applications/sentry_chassis
+```bash
+west build -p -b dm_mc02/stm32h723xx -d build/sentry_chassis applications/sentry_chassis
+west flash -d build/sentry_chassis
 ```
 
-硬件使用 [chassis.overlay](../../config/vehicle/installed/chassis.overlay)，系统配置固定引用同目录 `base.conf` / `chassis.conf`。参数由 [当前车型标定](../../docs/guides/vehicle-calibration.md)、[chassis_profile.hpp](../../include/robotics/vehicle/chassis_profile.hpp)、[swerve_profile.hpp](../../include/robotics/vehicle/swerve_profile.hpp) 和 [big_yaw_profile.hpp](../../include/robotics/vehicle/big_yaw_profile.hpp) 提供。不要通过角色参数或额外 conf 改成另一个上车应用；先运行 [无输出板间观察与大 Yaw 单项入口](../../samples/bringup/README.md)。
-
-底盘以参考 v4 的新鲜 `0x0101` 命令及 `0x0402` 请求为运行依据，不再要求独立 `0x0301` 授权。左下档由发送端转为停止命令。行走命令必须满足对端在线、接收方 boot 绑定与命令新鲜度；大 Yaw 还独立检查原始输入/命令年龄、许可和本轴反馈。对端 boot 改变时，两执行器均先跨越恢复边界；停止、失联或授权失效时撤销输出，恢复行为由执行器的当前命令与恢复代次约束。
-
-默认是受中央电流上限约束的手动机械链，不启用功率闭环，不以估算功率冒充实测，不宣称已实现裁判约束。当前轮半径、轮距、轴距和舵向零点仍需实车标定。大 Yaw 的 gear_ratio 指 Motor API 接口侧到关节侧速度比；线路目标/反馈均为关节 rad/s，见 [v4 契约](../../docs/protocols/interboard-v4.md)。
-
-## 诊断与 VOFA 通道
-
-[chassis.conf](../../config/vehicle/installed/chassis.conf) 已启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y`、`CONFIG_SKYWALKER_SIRIN_LINK=y` 和 `CONFIG_SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS=y`。UART7 使用 **921600 8N1**，DAPLink 接线待确认。按固件选择日志、VOFA 或 SirinLink V2。初始化出错后仍进入主循环，失败路径保留诊断。
-
-VOFA 输出 **49 通道**（基础 19 通道 + 30 项扩展，`I19=109`）。运行诊断聚焦大 Yaw，板级声光综合四轮与大 Yaw 状态。
-
-| 通道（从 0 开始） | 含义 |
+| 端口 | 连接与使用 |
 | --- | --- |
-| 5 | 当前大 Yaw DiagnosticReason |
-| 6 / 7 | 大 Yaw 实际速度测量有效 / 大 Yaw 执行 Active；四轮运行不再影响通道 7 |
-| 8 / 9 | 补偿并限幅后的关节速度目标 / 实测关节速度，rad/s |
-| 10 | 大 Yaw 请求的本地接收年龄，ms；不包含请求携带的原始年龄，-1 表示无请求 |
-| 11 | 最近一次大 Yaw 中断时的控制周期，µs；首次中断前显示当前周期 |
-| 12 | 电机实测力矩，N·m；是否新鲜需结合通道 6 |
-| 13 / 14 | 最近一次大 Yaw 中断的 WaitReason / 错误；首次中断前显示当前执行原因和错误 |
-| 17 | 当前 MotorState：0 Offline、1 Disabled、2 Enabling、3 Active、4 Fault |
-| 18 | 最近一次中断时的入口阻断条件；首次中断前显示当前条件，编号见下文 |
+| USART1 PA9 TX / PA10 RX | 交叉接云台 USART10，共地，板间 v4 1 Mbps 8N1 |
+| USART10 PE2 RX | 裁判 TX，共地，原生 TTL 115200 8N1，单向接收可留空 PE3 TX |
+| UART7 PE8 TX / PE7 RX | 诊断 921600 8N1，默认 VOFA，支持 Log、Off 和 SirinLink V2 底盘目录 |
+| CAN1 / CAN2 | GM6020 ×4 / M3508 ×4，FL、FR、RL、RR 的 ID 依次为 1、4、2、3 |
+| CAN3 | J4310 原生速度，当前 reference_big_yaw 为 ID 6、Master ID `0x11` |
 
-扩展通道（I19～I48，启用扩展布局时追加）：
+[main.cpp](src/main.cpp) 静态构造 [ChassisApp](src/chassis_app.hpp)。每 2 ms 采样并同步会话，分别执行行走和大 Yaw，提交三路 CAN，发布反馈与电机位 0..8，最后更新指示和遥测。见[六步控制循环](../../docs/applications/main-loop-flow.md)。
 
-| 通道 | 含义 |
+## 裁判转发与大 Yaw 门控
+
+```mermaid
+flowchart TD
+    A["USART10 · RefereeReceiver"] --> B["原帧 CRC8 和 CRC16 通过"]
+    B --> C["submitRefereeFrame() → 0x0201 分片"]
+    C --> D["云台重组再解析 → USART1 转发导航"]
+    B --> E["本地裁判状态 → stepChassis()"]
+    P["USART1 · InterBoardEndpoint"] --> Q{"0x0402 请求存在且 FollowCenter？"}
+    Q -->|否| N["MissingRequest 或 PeerDisabled"]
+    Q -->|是| G{"车体 gyro 和 0x0404 跟随有效？"}
+    G -->|否| H["BodyGyro 或 PeerImu<br/>heading_hold，关节目标为零"]
+    G -->|是| V["世界航向跟随 → 关节速度限幅"]
+    N --> X["BigYawExecutor::update()"]
+    H --> X
+    V --> X
+    X --> J["核对模式、Boot ID、年龄、反馈与周期"]
+    J --> K["CAN3 提交 · 0x0403 反馈"]
+```
+
+- **裁判**。默认 RM2027。完整原帧可转发未知命令号，每片最多 100 B。底盘读取 `chassis_output`，当前 `require_permission=false`，未启用实测功率闭环。
+- **行走**。`0x0101` 要求 Active、在线和目标 Boot ID 匹配。使用 J4310 的连续展开角和前向零位 0.048638 rad 换系，展开角无效时清平移。轮径、轮距、零位与限位需实测。见[换系公式](../../docs/applications/module-integration.md)。
+- **大 Yaw**。`0x0402` 是独立请求，运行无需 `0x0301`。体陀螺或载体航向失效时保持 FollowCenter 并请求零关节速度。原生后端按电机轴 45 rad/s² 限斜率。对端身份改变时两执行器先挂起。
+
+## VOFA schema 109 全部 49 通道
+
+先核对 **I0=1、I19=109**。I0–I18 为通用头和大 Yaw 状态，I19–I48 为扩展。序号、时间、丢包数的双通道值按 `低位 + 65536 × 高位` 还原。无效测量可为 NaN。
+
+| 通道 | 字段 | 单位或读法 |
+| --- | --- | --- |
+| I0 | 基础格式 | 1 |
+| I1 / I2 | 诊断序号 | 低 / 高 16 位 |
+| I3 / I4 | 本机采样时间 | ms，低 / 高 16 位 |
+| I5 | 大 Yaw DiagnosticReason | 另看板级声光，二者覆盖范围不同 |
+| I6 / I7 | 反馈有效 / feedback.armed | 大 Yaw 当前状态 |
+| I8 / I9 | 关节目标 / 实测速度 | rad/s，I8 在斜率限制前 |
+| I10 | 请求本地接收年龄 | ms，无请求为 −1，不含随包源年龄 |
+| I11 | 控制周期 | µs，停机后锁存 |
+| I12 | 电机反馈力矩 | N·m，结合 I6 看新鲜度 |
+| I13 / I14 | WaitReason / 错误码 | 停机后锁存，错误有回退规则 |
+| I15 / I16 | 诊断丢包数 | 低 / 高 16 位 |
+| I17 | MotorState | 0 Offline，1 Disabled，2 Enabling，3 Active，4 Fault |
+| I18 | BigYawGate | 停机后锁存 |
+| I19 | 扩展布局 | 109 |
+| I20 / I21 | 当前 BigYawGate / WaitReason | 对照下表 |
+| I22 | 对端航向有效 | `0x0404.valid` |
+| I23 / I24 | 载体世界航向 / 角速度 | rad / rad/s |
+| I25 | 车体 gyro-z | rad/s，非 Running 或超过 50 ms 为 NaN |
+| I26 | 请求的世界角速度 | rad/s |
+| I27 / I28 | 捕获目标航向 / 航向误差 | rad |
+| I29 | 斜率限制后暂存的关节速度 | rad/s，未暂存为 NaN |
+| I30 / I31 | 原生角 / 连续展开角 | rad |
+| I32 | 原生回绕计数 | 每个跨度 25 rad |
+| I33 / I34 | 当前 DM 驱动状态 / 最近 Motor 故障原因 | 原生状态码 / FaultReason |
+| I35 | 停机计数 | 低 16 位 |
+| I36 / I37 | 最近停机时间 | ms，低 / 高 16 位 |
+| I38 | 航向捕获计数 | 低 16 位 |
+| I39 | 最近捕获原因 | 1 初始化或参考重建，2 持续零请求 |
+| I40 | 速率环积分项 | rad/s |
+| I41 | 停机时 DM 驱动状态 | 捕获时无效记 −1 |
+| I42 / I43 | 最近捕获时间 | ms，低 / 高 16 位 |
+| I44 | 进入 ±π/2 航向误差限幅的次数 | 低 16 位 |
+| I45 | 最近记录的 CAN3 commit 错误 | 返回码 |
+| I46 | 航向修正后的世界速率 | rad/s，扣车体速率前 |
+| I47 / I48 | 保留 | 0 / 0 |
+
+## BigYawGate 与 WaitReason 速查
+
+[BigYawStopTracker](src/chassis_telemetry.hpp) 每轮观察 requested 或 armed 的下降沿。首次事件前 I11、I13、I14、I18 随当前状态更新，之后保存最近一次事件直至下次中断或重启。主动停止也会覆盖记录，先保存波形。
+
+| BigYawGate（I18 / I20） | 含义与首查项 |
 | --- | --- |
-| 19 | 布局标识，固定 109 |
-| 20 | 当前 BigYawGate：0 None、1 PeerDisabled、3 BodyGyro、4 PeerImu、5 MissingRequest |
-| 21 | 当前执行 WaitReason |
-| 22 / 23 / 24 | 云台 `0x0404` 可用 / 世界航向 rad / 世界角速度 rad/s |
-| 25 | 底盘 BMI088 的 gyro-z，rad/s；超过 50 ms 为 NaN |
-| 26 | 收到的世界速度意图，rad/s |
-| 27 / 28 | 航向跟随目标 / 误差，rad |
-| 29 | 斜率限制后的关节速度目标，rad/s |
-| 30 / 31 / 32 | 原生编码器角 / 展开角 / 展开圈数 |
-| 33 / 34 | DM 驱动状态 / 最近电机故障原因 |
-| 35 / 36 / 37 | 停机计数 / 停机时间低 16 位 / 高 16 位 |
-| 38 / 39 | 航向捕获次数 / 最近捕获原因 |
-| 40 | 航向跟随速率积分项 |
-| 41 | 停机时的 DM 驱动状态 |
-| 42 / 43 | 捕获时间低 16 位 / 高 16 位 |
-| 44 | 90° 限幅进入次数 |
-| 45 | 上一周期 CAN commit 错误 |
-| 46 | 载体补偿前的旧世界速率，rad/s |
-| 47 / 48 | 保留，当前恒为 0 |
+| 0 None | 入口未阻断，继续看执行器原因 |
+| 1 PeerDisabled | 对端发 Disabled，查云台授权和小 Yaw 输出 |
+| 3 BodyGyro | 车体陀螺无效，查 I25 |
+| 4 PeerImu | 跟随器返回错误，先查 I22–I24、样本年龄和参考代次 |
+| 5 MissingRequest | 请求缺失或已由端点清除，查 I10 和板间心跳 |
 
-WaitReason：0 None、1 Command、2 Transport、3 Feedback、4 Reference、5 Configuration、6 Drive、7 Power、8 Cycle。通道 14 优先记录执行错误；中断时执行错误为零则保留电机 `last_fault.error`，该电机错误可能来自此前恢复，须结合通道 13/18 判断。常见 -34 为范围错误，-116 为数据过期，-110 为超时。
+| [WaitReason](../../include/robotics/execution/run_status.hpp)（I13 / I21） | 含义与首查项 |
+| --- | --- |
+| 0 None | 无等待 |
+| 1 Command | 模式、速度范围和源年龄 |
+| 2 Transport | 对端在线、接收方 Boot ID 和传输就绪 |
+| 3 Feedback | CAN3 速度反馈、使能和输出许可 |
+| 4 Reference | 会话切换或参考无效 |
+| 5 Configuration | 初始化与后端配置 |
+| 6 Drive | 驱动使能或暂存失败 |
+| 7 Power | 功率条件，通用枚举 |
+| 8 Cycle | 首轮、时钟不前进或间隔超过 20000 µs |
 
-通道 18：0 表示入口没有主动改成 Disabled，继续根据通道 13 排查执行器；1 表示收到的请求为 Disabled；3 表示底盘 BMI088 陀螺无效或超过 50 ms；4 表示云台发来的 `0x0404` 载体航向样本无效；5 表示没有可用的大 Yaw 请求，包含接收端因原始年龄过期清空请求的情况。旧的“2=行走命令禁用”分支已删除。
+例如 I18=0、I13=3、I20=0、I21=0 时，最近一次中断在反馈路径，当前已无等待。I14 优先显示大 Yaw 或电源初始化错误，停机事件用执行错误或 `last_fault.error`，无事件时用执行或提交错误。结果为零时通用编码还会回退到 `first_error_`，须结合 I35 和时间判断。
 
-每个控制周期捕获“请求撤回”或“Active 退出”事件，通道 11/13/14/18 保留该事件直至下一次中断或重启，使 2 ms 级的短暂中断不会被 20 ms 输出周期漏掉。左 Down 主动停止也会更新这份记录，因此应保存包含故障发生过程的波形。通道 5/6/7/8/9/10/12/17 始终反映当前值。
-
-先看通道 18 再看 13/14：18=1 时看云台的 `yaw_running`、航向新鲜度和实际小 Yaw 是否越界；18=3/4 时分别检查底盘陀螺/板间 IMU 样本；18=0、13=3 时查 CAN3 反馈及电机状态；13=8 时结合通道 11 检查是否超过 20000 µs。云台侧原有通道 14=-34 且小 Yaw 实测角反复越过软件限位，是上游撤权的直接线索。
-
-尚未进行实板验证；每个方向、停止时限和机构组合结论需现场单独记录。
-
-舵轮只保留逐轮 cos³ 缩速，最终优化角的 0.10/0.40 rad 驱动联锁已删除；参考 2026-10-28
-标定以可切换候选保存在 `profiles/sentry.hpp`，默认保留旧值。见
-[符号、单位、故障与上车验收](../../docs/dev/哨兵参考工程移植验收.md)。
-
-## 裁判输入与板间转发
-
-底盘使用空闲的原生 USART10：PE2 RX 接裁判 TX，双方共地，115200 8N1；PE3 为 TX，单向接收可不连接。该接口不经过板载 RS485 转换。底盘 USART1 PA9/PA10 仍专用于 1 Mbps（1000000 8N1）板间链路，UART7 用于 921600 8N1 诊断。
-
-`RefereeReceiver` 的帧回调将通过 CRC8/CRC16 的完整原始 A5 帧入队，通过新增 v4 `0x0201` 分片消息传给云台，再由云台 USART1 PA9 TX 以 921600 8N1 转发给导航。未知裁判命令号也保留。底盘同时读取裁判状态，将许可传入底盘执行器，当前 `require_permission=false`。本地季节解码仍沿用默认 RM2027，原始帧转发不受命令号是否受支持影响。
-
-板间单片最多携带 100 字节原始数据，一帧最多 256 字节；帧按当前双板 Boot ID 绑定，排队超过 300 ms、断线或对端重启时丢弃旧帧。控制与状态消息优先，裁判分片只使用剩余发送预算。完整链路需要两块板都烧录本仓库的新应用，旧参考底盘不会发送新增消息。
-
-所有串口 DMA 通道统一声明在全局 [dm_mc02.dts](../../boards/damiao/dm_mc02/dm_mc02.dts)，应用 overlay 只选择角色、波特率和帧格式；详见[全局资源表](../../config/vehicle/installed/README.md)。
-
-大 Yaw 请求只取端点当前值，不为过期请求重新盖章。当前候选前向零位为 `reference_big_yaw_forward_zero_rad=0.048638 rad`，仍待实测。`-2.62 rad` 和 `4dc29fb` 的回滚背景仅见[历史记录](../../docs/dev/archive/双Yaw回滚与控制分工分析.md#大-yaw-全链路统一回滚)。
+另查[共享配置](../../config/vehicle/installed/README.md)、[板间协议](../../docs/protocols/interboard-v4.md)与[云台输入](../sentry_gimbal/README.md)。

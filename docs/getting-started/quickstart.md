@@ -1,133 +1,91 @@
-# 01 快速开始
+# 快速开始
 
-本文只描述当前仓库真实存在的构建入口。除特别说明外，构建命令在 `skywalker_code` 仓库目录执行；若从 west 工作区根目录执行，源码路径需加 `skywalker_code/`。
+> **定位**：从空工作区到第一次烧录，再确认串口、声光与应用配置。  
+> **权威源码**：[west.yml](../../west.yml) · [control](../../samples/control/) · [诊断默认值](../../include/robotics/vehicle/diagnostics_config.hpp) · [串口命令解析](../../lib/robotics/vehicle_diagnostics.cpp)  
+> **关键参数 / 不变量**：每个目标独立构建目录。实车 UART7 为 921600 8N1，教学样例按自己的 overlay 接线。
 
-## 1. 准备环境
-
-推荐使用 [VS Code 预构建开发容器](devcontainer.md)：新设备直接拉取已安装 SDK 和 west 依赖的镜像，C/C++ 扩展固定 `1.17.4`。下文保留宿主机手动安装方式。
-
-需要：
-
-- Zephyr 所需的 Python、CMake、Ninja、设备树工具和 west。
-- 与当前 Zephyr revision 匹配的 Zephyr SDK / ARM GNU 工具链。
-- `west.yml` 中列出的依赖：Zephyr、CMSIS、CMSIS-DSP、STM32 HAL、MCUboot、Segger 等。
-- 对应板卡的调试器和 OpenOCD；`rm_typec` 没有板载调试器。
-
-仓库通过 `west.yml` 锁定 Zephyr commit，并将自身以 `skywalker_code` 路径挂入工作区：
-
-```yaml
-self:
-  path: skywalker_code
+```mermaid
+flowchart TD
+    A["宿主机 west init → west update"] --> C["west build -p · 独立目录"]
+    B["预构建开发容器已备好依赖"] --> C
+    C --> D["隔离动力，核对探针 → west flash"]
+    D --> E["上电安全检查：仅控制板供电，确认目标固件"]
+    E --> F{"当前工程？"}
+    F -->|control| G["看 console 自检结果"]
+    F -->|实车 IO 样例| J["检查 UART7 诊断帧"]
+    F -->|正式应用| H["看 WS2812，听蜂鸣器"]
+    H --> I["UART7 · 921600 8N1<br/>SirinLink V2 / VOFA / Log"]
+    J --> I
 ```
 
-如果还没有工作区，可以：
+## 准备工作区
+
+**使用容器**时按[开发容器说明](devcontainer.md)打开项目，直接进入构建步骤。**宿主机**先准备 Git、Python 虚拟环境、CMake、Ninja、设备树编译器和 ARM 工具链。在空的父目录执行以下命令。
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install west==1.5.0
 west init -m https://github.com/SHM-white/SkyWalker_General_Embedded_Code.git skywalker_ws
 cd skywalker_ws
 west update
+python -m pip install -r zephyr/scripts/requirements-base.txt -r zephyr/scripts/requirements-build-test.txt
+west zephyr-export
 cd skywalker_code
 ```
 
-已有工作区只需确认 manifest 已包含本仓库，然后执行 `west update` 并进入 `skywalker_code`。不要只复制本目录而跳过 manifest 依赖，否则 CMSIS-DSP 或板卡搜索路径可能不完整。
+已有独立克隆时，在其父目录执行 `west init -l skywalker_code` 替代远程初始化。已有 west 工作区直接在工作区根执行 `west update`。清单锁定 Zephyr 并导入 CMSIS、CMSIS-DSP、STM32 HAL 等依赖。缺 SDK 时按 `zephyr/SDK_VERSION` 安装 ARM 工具链与 host tools，配方见 [Dockerfile](../../.devcontainer/Dockerfile)。
 
-## 2. 第一个构建
+## 第一次构建和烧录
 
-建议先编译不接电机的控制样例：
-
-```bash
-west build -p -b dm_mc02/stm32h723xx \
-  -d build/control \
-  samples/control
-```
-
-再选择一个需要 CAN 的样例：
+下文在 **skywalker_code 仓库根目录**执行。首次只给控制板和调试器供电，断开电机动力。先用[控制算法样例](../../samples/control/src/main.c)确认工具链与下载路径。
 
 ```bash
-west build -p -b dm_mc02/stm32h723xx \
-  -d build/can_smoke \
-  samples/motor/can_smoke
-```
-
-`-p` 是 pristine build；修改 `prj.conf`、`app.overlay`、设备树 binding 或切换 board 后应优先使用它。每个样例使用不同的 `-d` 目录，避免 CMake 缓存串用。
-
-如果从 workspace 根目录构建，而仓库位于 `skywalker_code/`，源码路径写成：
-
-```bash
-west build -p -b dm_mc02/stm32h723xx \
-  -d build/control \
-  skywalker_code/samples/control
-```
-
-## 3. 烧录与串口
-
-```bash
+west build -p -b dm_mc02/stm32h723xx -d build/control samples/control
 west flash -d build/control
 ```
 
-当前两块板的 board.cmake 都把 OpenOCD 注册为默认 runner。MC02 可以选择：
+- 看到 `control sample passed` 即可继续。若无输出，查生成的 `build/control/zephyr/zephyr.dts` 中 `zephyr,console`，区分 console 与样例 VOFA 口。
+- 下载失败时核对目标电压、共地、探针与 `build/control/zephyr/runners.yaml`。默认 CMSIS-DAP，ST-Link 选择方法见[板级支持](boards.md)。
+- 更换 board、overlay、binding 或配置后使用 `-p` 重新生成。`west flash -d` 始终指向刚构建的目录。
+
+## 第一次看实车诊断
+
+先烧录只启动诊断的 [gimbal_io](../../samples/bringup/gimbal_io/src/main.cpp)。该工程没有电机和 `BoardIndicator`，预期从串口看到 Ready 状态。要单测灯或蜂鸣器，分别选 `samples/status_led` 或 `samples/status_buzzer`。
 
 ```bash
-west flash -d build/control
+west build -p -b dm_mc02/stm32h723xx -d build/gimbal_io samples/bringup/gimbal_io
+west flash -d build/gimbal_io
 ```
 
-当前板卡默认 runner 是 OpenOCD；探针选择是在构建阶段传入：
+两板 [installed 配置](../../config/vehicle/installed/README.md)使用 `diagnostic-uart`，独占 **UART7 921600 8N1**。PE8 TX 接主机 RX，PE7 RX 接主机 TX，共地。默认 console、shell 和 banner 关闭。正式应用开机还可看 WS2812、听提示音，查[声光速查表](../applications/dual-controller.md)。
 
-```bash
-west build -p -b dm_mc02/stm32h723xx \
-  -d build/control-stlink \
-  -DSKYWALKER_OPENOCD_PROBE=stlink \
-  samples/control
-```
+### 切换模式和周期
 
-烧录前先检查：
+[diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 设定上电默认 `DiagnosticOutput::Vofa` 和 `diagnostic_period_ms=20`。非 SirinLink 模式下，主机逐行发送 ASCII 命令，以 LF 结束，可带 CR，等号两侧不要加空格。
 
-1. 调试器目标电压和地线已连接。
-2. `build/<name>/zephyr/runners.yaml` 中的 `flash-runner` 与实际探针一致。
-3. `rm_typec` 已连接外部 CMSIS-DAP / ST-Link；它没有板载调试器。
-4. 教学样例按对应 console UART 打开串口；实车工程使用候选 UART7 的 `diagnostic-uart`，115200 8N1，经 DAPLink 观察，须先确认接线及该工程是否启用了诊断。
+| 命令 | 预期 |
+| --- | --- |
+| `mode=log` | 读文本日志、状态与后续事件 |
+| `mode=vofa` | 用 VOFA JustFloat 读二进制曲线 |
+| `mode=off` | 停止观测输出，仍可发 ASCII 命令 |
+| `period=20` | 设置诊断采样周期，单位 ms。建议 5–1000，低于 5 按 5，高于 1000 忽略 |
+| `mode=default` | 恢复编译时的输出模式，周期单独设置 |
+| `mode=sirinlink` | 切入 SirinLink V2 二进制服务，需要启用 `CONFIG_SKYWALKER_SIRIN_LINK` |
 
-## 4. 按目标选择样例
+进入 SirinLink 后 RX 交给协议引擎。通过 [CONFIG 参数](../../lib/robotics/sirin_link_params.cpp) `diag.mode`（0 VOFA、1 Log、2 Off、3 SirinLink）和 `diag.period_ms` 调整，或复位恢复编译默认。串口同一时间只交给一个程序。诊断周期不改变控制周期。
 
-按当前 MC02 实车接线上车时，先使用 [21 个独立入口](../../samples/bringup/README.md)，它们固定引用 [共享 overlay/conf](../../config/vehicle/installed/README.md) 与中央标定：
+## 从观察到运动
 
-```bash
-# 在 skywalker_code 仓库目录执行；每个阶段有自己的构建目录。
-west build -b dm_mc02/stm32h723xx samples/bringup/gimbal_io -d ../build/bringup/gimbal_io
-west build -b dm_mc02/stm32h723xx samples/bringup/gimbal_head_imu -d ../build/bringup/gimbal_head_imu
-west build -b dm_mc02/stm32h723xx samples/bringup/gimbal_yaw_encoder -d ../build/bringup/gimbal_yaw_encoder
-```
+1. 先用 `samples/motor/can_smoke` 看总线接收，检查 CAN 速率、终端、反馈 ID 和供电。
+2. 按[实车 21 个固定工程](../../samples/bringup/README.md)依次观察遥控、头部 IMU，再做单轴、双轴、板间和逐轮验证。架空机构、支撑 Pitch、清空供球通道、准备物理断电，从低限幅开始。
+3. 进入[正式双主控应用](../applications/dual-controller.md)前核对上电策略。云台无遥控首帧也会默认进入自主导航，软件停止无法替代断电。
 
-只选择源码目录，不叠加角色、锁 Pitch 或场景 conf。启用诊断的工程通过同一 DAPLink 串口输出日志或 VOFA；通过 `include/robotics/vehicle/diagnostics_config.hpp` 的 `diagnostic_output` 选择，按原命令重编译烧录。完整操作与通道顺序见各工程 README。下表其余样例用于通用教学/台架，可能采用其他接线和 USB 输出。
+## 最小 C++ 应用
 
-| 目标 | 构建入口 |
-|---|---|
-| 最小启动、VOFA 单通道 | `samples/hello` |
-| 纯 C 控制算法 | `samples/control` |
-| IMU + EKF + 加热 + VOFA | `samples/imu_test`，目前针对 `dm_mc02` |
-| CAN 只收帧不发命令 | `samples/motor/can_smoke` |
-| DJI 原生 / 统一速度位置环 | `samples/motor/dji_unified`、`dji_speed_control`、`dji_position_control`、`m2006_speed_control` |
-| 达妙原生模式 | `samples/motor/dm_mit_control`、`dm_velocity_control`、`dm_position_control` |
-| 达妙 MIT 软件速度/位置环 | `samples/motor/dm_mit_velocity_control`、`dm_mit_position_control` |
-| UART 通信链路 | `samples/communication/dr16`、`referee`、`interboard` |
-| 安全/底盘算法台架 | `samples/robotics/command_safety`、`yaw_gimbal`、`swerve` |
-| 电机掉电恢复 | `samples/motor/recovery` |
+新建 `my_app/`，放入下面三个文件。这个模板只验证入口，使用普通板级 console。需要覆盖外设时再加 `app.overlay`。
 
-详表和硬件前提见 [10 样例索引](samples.md)。
-
-## 5. 新建一个最小应用
-
-一个当前仓库风格的应用至少包含：
-
-```text
-my_app/
-├── CMakeLists.txt
-├── prj.conf
-├── app.overlay              # 需要设备树实例时
-└── src/main.cpp 或 main.c
-```
-
-`CMakeLists.txt`：
+**CMakeLists.txt**
 
 ```cmake
 cmake_minimum_required(VERSION 3.20.0)
@@ -136,46 +94,34 @@ project(my_app)
 target_sources(app PRIVATE src/main.cpp)
 ```
 
-C++ 电机/通信样例通常需要：
+**prj.conf**
 
 ```conf
 CONFIG_CPP=y
 CONFIG_STD_CPP20=y
 CONFIG_REQUIRES_FULL_LIBCPP=y
 CONFIG_MAIN_STACK_SIZE=8192
-CONFIG_LOG=y
-CONFIG_SERIAL=y
-CONFIG_CAN=y
+CONFIG_PRINTK=y
 ```
 
-然后根据使用的功能增加 `CONFIG_SKYWALKER_*`。不要在业务代码里手动包含 `lib/*.cpp`；模块的根 CMake 会按 Kconfig 加入库。
+**src/main.cpp**
 
-## 6. 设备树配置顺序
+```cpp
+#include <zephyr/sys/printk.h>
 
-以电机为例：
+int main() {
+    printk("SkyWalker ready\n");
+    return 0;
+}
+```
 
-1. 在 `app.overlay` 中启用物理 CAN/UART；实车工程包含对应 `config/vehicle/installed/` overlay。电机型号、ID、量程、减速比、零点与 PID 使用 C++ 配置，实车值集中于 `include/robotics/vehicle/`。
-2. 打开 `CONFIG_SKYWALKER_DRIVER_MOTOR=y` 以及对应的 `SKYWALKER_MOTOR_DJI` 或 `SKYWALKER_MOTOR_DM`。
-3. 用 `DEVICE_DT_GET` 获取物理 CAN 设备，按 profile 构造 `motor::Motor` 与唯一 `motor::CanBus`；先 attach 所需电机、start 总线，再 begin 控制器。
-4. 先确认 `device_is_ready()` 与能力/模式配置，按有效运行意图持续 enable/update/commit；反馈新鲜度与各轴输出有效性独立观察。
-5. 修改 overlay 后重新 pristine build。
+用 `west build -p -b dm_mc02/stm32h723xx -d build/my_app my_app` 构建。公共库通过 Zephyr module 与 Kconfig 引入。
 
-所有必填属性以 `dts/bindings/` 为准；不要从旧样例复制已经删除的节点名。
+### 接入设备树和电机
 
-## 7. 第一次上电顺序
+1. 在 `app.overlay` 启用物理节点，如 `&can1 { status = "okay"; };`。确认 alias、pinctrl、速率和 DMA 分配。
+2. 在 prj.conf 启用 `CONFIG_CAN`、`CONFIG_SKYWALKER_DRIVER_MOTOR`，按型号选 `CONFIG_SKYWALKER_MOTOR_DJI` 或 `CONFIG_SKYWALKER_MOTOR_DM`。查看[架构与构建](architecture.md)补齐控制库。
+3. 用 `DEVICE_DT_GET(DT_NODELABEL(can1))` 获取设备并检查 `device_is_ready()`。型号、方向、ID、减速比和限幅来自 C++ 配置。
+4. 单条 CAN 只构造一个 `CanBus`，先 attach，再 start，最后 begin 控制器。各轴更新后统一 commit。对照生成的 `zephyr/zephyr.dts` 与 `zephyr/.config` 定位缺项。
 
-1. 机构悬空或卸载，手边放置物理断电手段。
-2. 只给 MCU 供电，确认能看到启动日志。
-3. 接好 CAN 总线，核对终端电阻、波特率、ID 和电机供电。
-4. 先运行 `can_smoke` 或只读反馈逻辑。
-5. 将电流/力矩/速度限幅设为很小，确认反馈方向和零点。
-6. 最后才调用 `Motor::enable()` 并持续 `update()`/总线 `commit()`；电机掉线后由逐轴自动恢复重新使能，不需要旧 `resume()`/`arm()`。
-
-`disable()`、执行器 `suspend()` 和急停状态都不能替代机械制动或切断动力电源。
-
-## 8. 下一步
-
-- 先理解构建门控：[02 架构与构建](architecture.md)
-- 先确认硬件：[03 板级支持](boards.md)
-- 调电机：[04 DJI](../modules/drivers/motor-dji.md)、[05 达妙](../modules/drivers/motor-dm.md)
-- 写整机应用：[13 通信](../modules/communication/communication.md)、[14 机器人算法](../modules/robotics/robotics.md)、[双主控应用](../applications/dual-controller.md)
+按目标继续查[样例索引](samples.md)、[DJI](../modules/drivers/motor-dji.md)、[达妙](../modules/drivers/motor-dm.md)、[通信](../modules/communication/communication.md)和[机器人算法](../modules/robotics/robotics.md)。

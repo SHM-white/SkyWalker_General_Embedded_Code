@@ -1,111 +1,105 @@
 # 模块联动与控制逻辑
 
-本文串联 SkyWalker 各个公共模块在**正式双主控应用**中的真实协作逻辑，重点用流程图说明最容易混淆的三条细节链路：**分层职责边界**、**双 Yaw 运动分配与大 Yaw 世界航向跟随**、以及**底盘云台系→车体系坐标换系**。
+> **定位**：追踪一个世界系目标如何变成两板的关节速度和四轮指令。  
+> **权威源码**：[分配器](../../lib/robotics/dual_yaw_motion_allocator.cpp) · [航向跟随器](../../lib/robotics/big_yaw_heading_follower.cpp) · [换系函数](../../include/robotics/chassis/reference_v4_motion.hpp) · [会话端点](../../lib/communication/interboard_endpoint.cpp)  
+> **关键参数 / 不变量**：世界角速度、关节角速度、电机轴角速度均用 rad/s，转换时各应用一次方向和传动比。
 
-逐周期代码顺序请对照 [双主控 main() 与控制循环](main-loop-flow.md)，物理接线与构建命令见 [双主控整车应用](dual-controller.md)。
+## 先找负责这个量的模块
 
-## 1. 模块分层与职责边界
-
-两个正式应用各自在 `src/main.cpp` 中静态装配 `GimbalApp` / `ChassisApp`，与 [21 个独立上车工程](../../samples/bringup/README.md) 共享 [installed 物理配置](../../config/vehicle/installed/README.md) 和 `include/robotics/vehicle/` 车型标定，不再使用旧的公共 `vehicle_bench::run()`。
-
-| 模块层 | 负责什么 | 明确不负责什么 |
+| 问题 | 生产者 → 消费者 | 边界 |
 | --- | --- | --- |
-| **Remote / IMU / Vision 来源** | 采集原始数据并保留真实采样时间戳、质量位与参考代次 | 不在读取快照时刷新时间戳 |
-| **`RcControlAdapter`** | DR16 归中解锁、急停撤权、导航档掉线保持 (`navigation_hold`) | 不直接操作电机或执行器 |
-| **`CommandManager`** | 后台轮询来源、消费遥控队列边沿、同步调用 `CommandArbiter` 发布非消费快照 | 不持有执行器、不操作 CAN |
-| **`DualYawMotionAllocator` / 运动学适配** | 拆分头部世界速率到小 Yaw/大 Yaw；底盘将云台系平移旋转至车体系 | 不直接写 CAN 或决定全局解锁 |
-| **`Executor`（云台/底盘/大 Yaw/发射）** | 校验命令、来源、许可与反馈年龄，维护业务目标、停止与恢复边界 | 不创建或 `commit()` 物理 CAN |
-| **`Motor` / `CanBus` / `Group`** | 保存每轴暂存目标，独立推进使能/清错/总线恢复；`Group` 仅批量启停 | 不传播单轴故障到其他轴 |
-| **`InterBoardEndpoint`** | v4 帧编解码、Boot ID 绑定、转发年龄统计与 `0x0201` 裁判分片重组 | 不替执行器放行过期命令 |
-| **`Diagnostics` / `BoardIndicator`** | 后台队列输出 Log/VOFA/SirinLink V2 与声光状态提示 | 不阻塞控制线程，不影响输出授权 |
+| 谁允许运动 | `RcControlAdapter` → `setOperatorGate()` → `CommandArbiter` | 主线程核对授权会话和决策版本 |
+| 谁知道头部姿态 | CAN3 头部 IMU → `HeadImuTracker` → `HeadImuVisionController` | 头部参考用于视觉和惯性保持 |
+| 谁知道载体航向 | 云台板 BMI088 → `planarYawHeading()` → `0x0404` | 发送载体航向和角速度，保留采样年龄 |
+| 谁知道车体自转 | 底盘板 BMI088 → `stepChassis()`、`stepBigYaw()` | 换系提前量和大 Yaw 反向补偿共用 gyro-z |
+| 谁发送电机指令 | 各 Executor → Motor 暂存 → 应用 `CanBus::commit()` | 每条已启动的电机 CAN 每轮提交一次 |
 
-## 2. 双 Yaw 协同分配与大 Yaw 航向跟随逻辑
-
-哨兵双 Yaw 的核心设计是：**云台只表达头部世界角速度/姿态意图，由 `DualYawMotionAllocator` 拆成小 Yaw 关节轨迹 + 大 Yaw 世界角速度（`0x0402`）；底盘不直接接收大 Yaw 关节速度，而是结合自身车体陀螺与云台载体航向（`0x0404`）解算大 Yaw 关节速度**。
+## 双 Yaw 分配与大 Yaw 世界航向跟随
 
 ```mermaid
 flowchart TD
-    subgraph GimbalSide["云台板 · GimbalApp (1 kHz)"]
-        Intent["头部世界速率/目标意图<br/>(手动 / 巡航 Scan / 视觉外推)"]
-        Sens["传感器输入<br/>板载 BMI088 载体航向 + 头部 IMU<br/>小 Yaw 编码器 + 对端大 Yaw 反馈"]
-        Alloc["DualYawMotionAllocator::update()<br/>行程与制动包络 · 载体加速度补偿 · 居中项"]
-        HeadPath{"头部 IMU 就绪且<br/>满足直控条件？"}
-        HeadCtrl["HeadImuVisionController<br/>头部世界惯性直控"]
-        EncPath["编码器回退路径<br/>(优先用分配关节速率，否则扣载体角速度)"]
-        GExec["GimbalExecutor::update() → CAN1/CAN2"]
-        BigAuth{"小 Yaw 本地就绪(100 ms 容忍)<br/>+ 操作/云台授权 + 对端在线<br/>+ 载体航向新鲜？"}
-        TxBig["0x0402 BigYawRequest<br/>mode=FollowCenter + 世界角速度<br/>0x0404 载体航向 (500 Hz)"]
-        TxHold["0x0402 mode=FollowCenter (零速)<br/>或 mode=Disabled"]
-
-        Intent --> Alloc
-        Sens --> Alloc
-        Alloc --> HeadPath
-        HeadPath -->|是| HeadCtrl --> GExec
-        HeadPath -->|否| EncPath --> GExec
-        GExec --> BigAuth
-        BigAuth -->|全部满足| TxBig
-        BigAuth -->|未就绪/未授权| TxHold
+    subgraph G["云台 · 1 kHz"]
+        I["手动、扫描或视觉外推"] --> A["DualYawMotionAllocator::update()"]
+        Q["小 Yaw 位置与速度、载体速率、头部角、对端可用性"] --> A
+        A --> S["按行程和制动余量限制外向运动"]
+        S --> D{"视觉可执行，或 Rate / Hold 满足头部直控条件？"}
+        D -->|是| H["世界目标 → HeadImuVisionController"]
+        D -->|否| E["编码器路径，优先分配后的关节速度"]
+        H --> X["GimbalExecutor::update()"]
+        E --> X
+        X --> B{"复读小 Yaw，通道仍获授权？"}
+        B -->|否| O["0x0402 Disabled"]
+        B -->|是| Y["0x0402 FollowCenter<br/>航向新鲜用 big.rate_rad_s，否则给零"]
+        P["载体 BMI088 → 0x0404"]
     end
-
-    subgraph ChassisSide["底盘板 · ChassisApp (500 Hz)"]
-        RxCheck{"0x0402 有效且<br/>mode==FollowCenter？"}
-        GyroCheck{"车体 BMI088 陀螺新鲜(≤50 ms)<br/>且 BigYawWorldHeadingFollower 成功？"}
-        RateOut["限幅大 Yaw 关节目标速度<br/>(rate_abs_max_rad_s)"]
-        HeadingHold["保留 FollowCenter<br/>关节目标速度清零 (heading_hold)<br/>防止 J4310 失能自由转动"]
-        BExec["BigYawExecutor::update() → CAN3 (大 Yaw)"]
-
-        RxCheck -->|是| GyroCheck
-        RxCheck -->|否| BExec
-        GyroCheck -->|是| RateOut --> BExec
-        GyroCheck -->|否| HeadingHold --> BExec
+    subgraph C["底盘 · 500 Hz · NativeVelocity"]
+        Y --> T{"车体 gyro 可用且航向样本有效？"}
+        P --> T
+        T -->|是| F["BigYawWorldHeadingFollower::step()<br/>预测航向，捕获或积分目标"]
+        F --> W["航向 P 修正世界速率<br/>扣车体速率，加速率 PI，限幅"]
+        T -->|否| Z["heading_hold，目标关节速度为零，重置跟随器"]
+        W --> V["BigYawExecutor::update()"]
+        Z --> V
+        O --> V
+        V --> M["校验请求和反馈，按方向与减速比换算<br/>限斜率 → J4310 → CAN3"]
     end
-
-    TxBig --> RxCheck
-    TxHold --> RxCheck
 ```
 
-**关键设计点**：
-- **为什么底盘航向暂失时用零速 `FollowCenter`（`heading_hold`）而不是立即 `Disabled`？** 避免因载体航向短暂丢包就让大 Yaw J4310 失能自由滑转；同时该保持仍受执行器门控，遇到明确停机、对端离线或请求过期仍会立即撤销。
-- **为什么小 Yaw 就绪保留 100 ms 容忍窗？** 吸收单轴反馈偶发抖动，避免大 Yaw 通道频繁启停；但前提依然要求授权有效、决策匹配且对端在线。
+**云台侧有两次判断。** 分配前，运动请求、对端反馈有效且 armed、航向和小 Yaw 位置有效共同决定 `big_yaw_available`。执行后，`setupReady()`、操作授权、云台允许、决策匹配、对端在线和 IMU 安装确认共同构成基础条件。只有“小 Yaw 位置有效且有输出”这一项可沿用最近 100 ms 的就绪记录。航向短时失效时仍可发零速 FollowCenter。
 
-## 3. 底盘云台系→车体系坐标换系与舵轮执行
+**底盘侧区分零世界速率和零关节目标。** 有航向时，世界速率为零仍可能需要反向转动关节抵消底盘自转。车体 gyro 不可用或跟随失败时，`heading_hold` 将关节目标直接清零，实际暂存速度仍受斜率限制。请求过期、Disabled 或链路不符会进入执行器的停机路径。
 
-云台发出的 `0x0101` 平移速度 `(vx, vy)` 位于**云台坐标系**。底盘每 2 ms 读取大 Yaw 展开编码器角与车体旋转角速度，将平移速度旋回**车体系**后送入四舵轮运动学：
+[当前跟随参数](../../include/robotics/vehicle/big_yaw_profile.hpp)使首次有效样本、发送板重启或软件零点换代触发重新捕获，当轮输出零。运动后零请求持续 100 ms 才重新捕获，静止死区 0.008 rad，航向误差限于 ±π/2。`rate_ki` 当前为 0。原生速度后端由驱动器闭合速度环。
+
+## 云台系转车体系
 
 ```mermaid
-flowchart LR
-    Rx["0x0101 ChassisCommand<br/>云台系 (vx, vy) + wz<br/>校验 Active / 对端在线 / Boot ID"]
-    Enc["大 Yaw J4310 原生展开角<br/>(每 25 rad 回绕需连续展开)<br/>+ 标定前向零位 + 减速比"]
-    Spin["旋转角速度来源<br/>车体 BMI088 gyro-z (≤50 ms)<br/>不可用时回退命令 wz"]
-    Rot["referenceV4ChassisToBody()<br/>角度提前补偿: spin_rate × 0.04 s<br/>云台系 (vx, vy) → 车体系 (vx_b, vy_b)"]
-    Guard{"大 Yaw 原生展开角有效？"}
-    Zero["平移 (vx_b, vy_b) 清零<br/>仅保留合法旋转/停机处理"]
-    Exec["ChassisMotionAdapter → ChassisExecutor<br/>四舵轮最短转向 + 翻转迟滞 + cos³ 逐轮缩速"]
-    Bus["CAN1 四舵向 · CAN2 四轮驱<br/>每 2 ms 统一 commit 一次"]
-
-    Rx --> Guard
-    Enc --> Guard
-    Spin --> Rot
-    Guard -->|是| Rot --> Exec --> Bus
-    Guard -->|否| Zero --> Exec
+flowchart TD
+    A["0x0101 · 云台系 vx、vy，旋转 wz"] --> B{"Active、在线、接收方 Boot ID 正确且模式有效？"}
+    B -->|否| D["Disabled"]
+    B -->|是| G{"大 Yaw 展开角新鲜且参数合法？"}
+    E["native_unwrapped_position_rad<br/>方向、前向零位、传动比"] --> G
+    G -->|否| Z["清零 vx 和 vy，保留合法 wz"]
+    G -->|是| R["referenceV4ChassisToBody()"]
+    F["旋转时用车体 gyro-z，失效回退命令 wz"] --> R
+    R --> T["扣提前角，旋转平移向量"]
+    T --> M["ChassisMotionAdapter::update()"]
+    Z --> M
+    D --> M
+    M --> C["ChassisExecutor → 各轮转向优化与驱动缩速"]
+    C --> K["CAN1 舵向，CAN2 轮驱"]
 ```
 
-- **逐轮独立、无全体对齐死锁**：四个舵轮模块各自独立判断 `steer_valid` / `drive_valid`，按最终转向误差的 $\cos^3$ 缩减该轮驱动速度（`cosine_compensation = true`）；单轮故障不触发全底盘事务回滚。
-- **CAN 映射（现行实车）**：底盘 **CAN1 = 四舵向**、**CAN2 = 四轮驱**、**CAN3 = 大 Yaw**（FL/FR/RL/RR 顺次排列）。
+约定 +X 前、+Y 左。J4310 原生角每 25 rad 回绕，必须先展开。默认 [sentry](../../include/robotics/vehicle/profiles/sentry.hpp) 采用 `reference_big_yaw`，方向 −1、传动比 1、前向零位 0.048638 rad。普通反馈窗 50 ms，驱动报告 Disabled 时加一个 100 ms 重试间隔。
 
-## 4. 故障边界与会话隔离
+```text
+机械角 = direction × (展开角 − forward_zero) / gear_ratio
+提前角 = |wz| > 0.0001 时取 spin_rate × 0.04 s，否则为 0
+θ = remainder(机械角 − 提前角, 2π)
+vx_body = scale × (cos θ × vx − sin θ × vy)
+vy_body = scale × (sin θ × vx + cos θ × vy)
+```
 
-- **板间会话变化（对端离线 / Boot ID 变化）**：云台立即 `withdraw()` 撤销操作授权，清除手动、导航保持与自主模式并退回 Safe；底盘检测到 `sender_boot_id` 变化时立即挂起四轮与大 Yaw 执行器。
-- **单电机 / 总线异常**：电机与 `CanBus` 各自在底层独立清错与重试，**不会**改写板间 Boot ID，也**不会**撤销用户运行意图或要求重新归中解锁。详细对照见 [命令持续控制与电机独立恢复](../modules/robotics/command-recovery.md)。
+例如 θ 为 π/2 时，云台向前 1 m/s 对应车体向左 1 m/s。两项旋转平移缩放当前均为 1。[motion_profile.hpp](../../include/robotics/vehicle/motion_profile.hpp) 已选 Body 且关闭额外补偿。[舵轮算法](../../lib/robotics/swerve.cpp) 逐轮按 `max(cos(对齐误差), 0)³` 缩速，接近零时置零。
 
-## 5. 共享配置、串口速率与诊断输出
+## InterBoard 会话重启隔离与单电机独立恢复
 
-| 链路 | 物理接口 | 参数（以 `config/vehicle/installed/` 为准） |
-| --- | --- | --- |
-| 板间通信 v4 | 云台 `USART10` ↔ 底盘 `USART1` | **1 Mbps (1000000) 8N1**，云台 500 Hz (2 ms) 发送 |
-| 导航上位机 | 云台 `USART1` (`PA9/PA10`) | **921600 8N1**（双向：导航指令 + 裁判转发） |
-| 视觉上位机 | 云台 `USB CDC ACM` (`PA11/PA12`) | 全速 USB，无 DMA；2 ms 周期回传 AB 反馈 |
-| 裁判系统 | 底盘 `USART10` (`PE2` RX) | **115200 8N1**；CRC 校验后经 `0x0201` 分片转发云台 |
-| 诊断输出 | 两板 `UART7` (DAPLink) | **921600 8N1**；两板均默认启用 `DIAGNOSTICS` + `SIRIN_LINK` |
+```mermaid
+flowchart TD
+    A{"哪一层发生变化？"} -->|对端心跳超时| L["Endpoint 隐藏旧控制和反馈"]
+    A -->|对端 Boot ID 改变| B["Link 退役旧身份，清各 ID 序号和缓存"]
+    L --> G["云台 withdraw()，本轮 Safe"]
+    B --> G
+    B --> C["底盘 syncPeerSession() 挂起两执行器"]
+    L --> X["底盘离线门控，行走禁用、请求失效"]
+    G --> N["恢复后按当前授权策略和新命令基线重新判断"]
+    C --> N
+    X --> N
+    A -->|单轴反馈中断| M["Motor 反馈过期，相关执行路径等待或暂停"]
+    M --> R["保持会话，驱动独立重试，Group 不扩散故障"]
+    R --> V{"反馈恢复且当前意图仍有效？"}
+    V -->|是| U["按新使能代次和当前目标恢复"]
+    V -->|否| S["继续等待或停止"]
+```
 
-诊断后端使用独立工作线程从固定队列发送观测数据，队列满时丢弃新观测并累计丢包计数，**绝不阻塞控制主循环**。VOFA 模式自动关闭 console/shell/printk 文本输出，无效测量保留有效位/NaN 与年龄戳。
+单电机断开不会调用 `controls_.withdraw()`，但依赖该反馈的功能仍会降级。例如大 Yaw 编码器过期会阻断平移。对端重启改变了命令所属会话，必须隔离旧输入。详见[主循环](main-loop-flow.md)、[持续控制与独立恢复](../modules/robotics/command-recovery.md)及[协议时效](../protocols/interboard-v4.md)。

@@ -1,120 +1,104 @@
 # 架构与构建
 
-本文说明 SkyWalker 的五层软件架构、Zephyr module 构建机制、Kconfig 能力开关，以及电机链路、命令链路和应用线程之间的数据与所有权边界。
+> **定位**：从 Zephyr module 找到驱动、算法、协议和正式应用的装配位置。  
+> **权威源码**：[module.yml](../../zephyr/module.yml) · [根 CMake](../../CMakeLists.txt) · [驱动 Kconfig](../../drivers/Kconfig) · [库 Kconfig](../../lib/Kconfig)  
+> **关键参数 / 不变量**：设备树选物理设备，Kconfig 选编译能力，应用创建实例并持有生命周期。
 
-## 1. 五层软件架构
+## 五层软件架构
 
-代码严格自上而下依赖：下层不知道上层业务，驱动与通信层只产出带原始时间戳的数据快照，应用层负责装配对象、调度周期和提交物理总线。
+箭头从调用者指向依赖。公共接口在 [include](../../include/)，实现集中在 [drivers](../../drivers/) 和 [lib](../../lib/)。
 
 ```mermaid
-flowchart TB
-    L5["应用与上车层<br/>applications/ · samples/<br/>独立 main()、静态对象生命周期、绝对节拍循环、物理 CAN commit"]
-    L4["机器人决策与执行层<br/>lib/robotics/<br/>CommandManager · CommandArbiter · DualYawMotionAllocator<br/>GimbalExecutor · ChassisExecutor · BigYawExecutor · ShooterExecutor"]
-    L3A["控制与数学层<br/>lib/control/ · lib/matrix/<br/>纯 C PID/前馈/斜坡 · KalmanFilter · QuaternionEkf<br/>VelocityMotor · PositionMotor"]
-    L3B["通信与协议层<br/>lib/communication/<br/>AsyncUart · RemoteReceiver · RefereeReceiver<br/>VisionReceiver (AB) · InterBoardEndpoint (v4)"]
-    L2["设备驱动层<br/>drivers/<br/>CanBus · Motor (DJI/DM) · Group<br/>IMU (BMI088 / DM-IMU) · WS2812 LED · PWM Buzzer"]
-    L1["底层平台<br/>Zephyr RTOS (Device/CAN/UART/SPI/PWM) · STM32 HAL · CMSIS-DSP"]
-
-    L5 --> L4
-    L5 --> L3B
-    L4 --> L3A
-    L4 --> L3B
-    L3A --> L2
-    L3B --> L1
-    L2 --> L1
+flowchart TD
+    A["应用层 · applications / samples<br/>装配、周期、总线提交"] --> R["机器人层 · lib/robotics<br/>命令仲裁、运动分配、执行器"]
+    A --> P["通信与控制层 · lib/communication<br/>接收服务、协议、端点"]
+    R --> P
+    R --> K["通信与控制层 · lib/control 和 lib/matrix<br/>控制环、滤波、矩阵"]
+    R --> D["驱动层 · drivers<br/>Motor、CanBus、IMU、LED、Buzzer"]
+    K --> D
+    P --> Z["平台层 · Zephyr RTOS、HAL、CMSIS-DSP<br/>boards 和 dts/bindings"]
+    K --> Z
+    D --> Z
 ```
 
-## 2. 仓库目录边界
+[west.yml](../../west.yml) 固定依赖版本，`zephyr/module.yml` 注册 board_root、dts_root、Kconfig 和 CMake。应用通过 `find_package(Zephyr)` 接入模块。配置排查沿三条线进行。
 
-| 路径 | 职责 |
+| 要回答的问题 | 从哪里查到最终结果 |
 | --- | --- |
-| `boards/` | `dm_mc02/stm32h723xx`、`rm_typec` 板级定义与烧录器配置 |
-| `dts/bindings/` | 本地 Zephyr 设备树 binding |
-| `drivers/motor/` | 统一 `CanBus` / `Motor` / `Group` 与 DJI / 达妙协议实现 |
-| `drivers/imu/` | BMI088、DM-IMU（RS485 / CAN）、`ImuState`、`ImuReceiver` 与可选 EKF/温控 |
-| `drivers/led/`、`drivers/buzzer/` | 板载 WS2812 状态灯与无源 PWM 蜂鸣器驱动 |
-| `include/` | 对应 `drivers/` 与 `lib/` 的公共 C / C++ 头文件 |
-| `lib/control/`、`lib/matrix/` | 纯 C 控制内核、线性 Kalman、姿态 EKF、`VelocityMotor`/`PositionMotor` 与矩阵封装 |
-| `lib/communication/` | 异步 UART DMA、DR16、裁判、视觉 AB 协议与板间 v4 端点 |
-| `lib/robotics/` | 命令来源服务、同步仲裁、双 Yaw 分配、惯性云台、舵轮与功率限制 |
-| `config/vehicle/installed/` | 两板共享物理 overlay、基础 conf 与驱动后端配置 |
-| `include/robotics/vehicle/` | 多车型标定 `VehicleCalibration`、`profiles/` 与固定策略（无设备实例及启动副作用） |
-| `applications/` | `sentry_gimbal`（`GimbalApp`）与 `sentry_chassis`（`ChassisApp`）正式应用 |
-| `samples/bringup/` | 21 个独立 `main()` 的实车分阶段上车工程 |
-| `samples/` | 单一功能与教学台架验证工程 |
-| `tests/` | 电机协议/回归、算法、命令、执行与视觉/IMU 主机测试 |
+| 外设存在吗 | board DTS → app.overlay 及其 include → `zephyr/zephyr.dts` |
+| 功能编进去了吗 | [根 Kconfig](../../Kconfig) → 驱动和库依赖 → conf 列表 → `zephyr/.config` |
+| 谁真正启动它 | 应用 CMake 的 target_sources → main → App 构造器和 `init()`。标定入口为 [active_vehicle.hpp](../../include/robotics/vehicle/active_vehicle.hpp) |
 
-## 3. Zephyr Module 集成与 Kconfig
+## Kconfig 能力表
 
-`west.yml` 锁定 Zephyr 与白名单依赖；`zephyr/module.yml` 将本仓库声明为 Zephyr module，并注册本地 `boards/` 与 `dts/bindings/`。根 `CMakeLists.txt` 将 `drivers/` 与 `lib/` 接入应用构建，根 `Kconfig` 递归包含 `drivers/Kconfig` 与 `lib/Kconfig`。
+以下写符号原名，在 conf 中为可设置项加 `CONFIG_` 前缀。choice 名标识选择组，实际设置其中一个选项。
 
-应用通过 `prj.conf` 选择所需 Kconfig 能力，在 overlay 中启用物理外设，再在 C++ 中静态构造对象；**不要把公共模块源文件复制到 sample 中**。
+### 驱动和控制
 
-### 常用驱动 Kconfig
-
-| 能力分组 | 核心开关 | 说明 |
+| 用途 | 核心符号 | 依赖与作用 |
 | --- | --- | --- |
-| 电机驱动 | `SKYWALKER_DRIVER_MOTOR` → `SKYWALKER_MOTOR_DJI` / `SKYWALKER_MOTOR_DM` | 统一 CAN 电机与总线 I/O |
-| IMU 与姿态 | `SKYWALKER_IMU` → `SKYWALKER_IMU_BMI088` / `SKYWALKER_IMU_RECEIVER` / `SKYWALKER_IMU_HEATER` / `SKYWALKER_IMU_DM_CAN` / `SKYWALKER_IMU_DM_RS485` / `SKYWALKER_ATTITUDE_EKF` | BMI088 姿态 EKF 为独立实例算法，不依赖线性 Kalman |
-| 声光诊断 | `SKYWALKER_VEHICLE_DIAGNOSTICS`、`SKYWALKER_SIRIN_LINK` | 统一日志/VOFA/SirinLink V2 与板载指示 |
+| CAN 电机 | `SKYWALKER_DRIVER_MOTOR`、`SKYWALKER_MOTOR_DJI`、`SKYWALKER_MOTOR_DM` | 依赖 CAN，按电机族选择后端 |
+| IMU | `SKYWALKER_IMU`、`SKYWALKER_IMU_BMI088`、`SKYWALKER_IMU_DM_CAN`、`SKYWALKER_IMU_DM_RS485` | 选择传感器来源，见 [IMU Kconfig](../../drivers/imu/Kconfig) |
+| 接收与温控 | `SKYWALKER_IMU_RECEIVER`、`SKYWALKER_IMU_HEATER` | 异步采集、独立温控 |
+| 状态灯 | `SKYWALKER_STATUS_LED` | C++、LED_STRIP、多线程，[led-strip](../../drivers/led/Kconfig) |
+| 蜂鸣器 | `SKYWALKER_STATUS_BUZZER` | C++、多线程，实际发声还需 PWM 与 buzzer0，见[驱动配置](../../drivers/buzzer/Kconfig) |
+| 控制与电机环 | `SKYWALKER_LIB_CONTROL`、`SKYWALKER_LIB_MOTOR_CONTROL` | 后者需要 C++、电机驱动和至少一个电机族 |
+| 估计与矩阵 | `SKYWALKER_ATTITUDE_EKF`、`SKYWALKER_LIB_KALMAN_FILTER`、`SKYWALKER_LIB_MATRIX` | 姿态 EKF 独立。线性 Kalman 选择控制库和矩阵，矩阵选择 CMSIS-DSP |
 
-### 常用库 Kconfig
+### 通信、机器人与诊断
 
-| 能力分组 | 核心开关 | 说明 |
+| 用途 | 核心符号 | 使用位置 |
 | --- | --- | --- |
-| 控制与滤波 | `SKYWALKER_LIB_CONTROL`、`SKYWALKER_LIB_KALMAN_FILTER`、`SKYWALKER_LIB_MOTOR_CONTROL` | 线性 Kalman 自动选 CONTROL/MATRIX/CMSIS-DSP，无需设备树节点 |
-| 通信层 | `SKYWALKER_LIB_COMMUNICATION` → `SKYWALKER_UART_TRANSPORT` / `SKYWALKER_REMOTE_DR16` / `SKYWALKER_REMOTE_RECEIVER` / `SKYWALKER_REFEREE` / `SKYWALKER_INTERBOARD` / `SKYWALKER_VISION` / `SKYWALKER_VISION_AB` / `SKYWALKER_VISION_RECEIVER` | 通信收发与协议解析 |
-| 机器人层 | `SKYWALKER_LIB_ROBOTICS` → `SKYWALKER_ROBOTICS_COMMAND` / `SKYWALKER_COMMAND_SERVICE` / `SKYWALKER_ROBOTICS_SWERVE` / `SKYWALKER_ROBOTICS_GIMBAL` / `SKYWALKER_ROBOTICS_INERTIAL_GIMBAL` / `SKYWALKER_ROBOTICS_BIG_YAW` | `SKYWALKER_COMMAND_SERVICE` 默认仲裁周期 10 ms，依赖 `SKYWALKER_ROBOTICS_COMMAND` |
+| 通信基础 | `SKYWALKER_LIB_COMMUNICATION`、`SKYWALKER_UART_TRANSPORT` | UART 传输选择 UART_ASYNC_API |
+| 遥控与导航 | `SKYWALKER_REMOTE_DR16`、`SKYWALKER_REMOTE_RECEIVER`、`SKYWALKER_NAVIGATION_RECEIVER` | DR16 与 AA/06 导航接收 |
+| 视觉 | `SKYWALKER_VISION`、`SKYWALKER_VISION_AB`、`SKYWALKER_VISION_RECEIVER` | 正式云台使用 USB CDC ACM |
+| 裁判与板间 | `SKYWALKER_REFEREE`、`SKYWALKER_INTERBOARD`、`SKYWALKER_INTERBOARD_ENDPOINT` | 裁判默认 RM2027。端点还需 ENTROPY_GENERATOR |
+| 车型 | `SKYWALKER_LIB_ROBOTICS` → `SKYWALKER_VEHICLE_PROFILE` | 默认 `SKYWALKER_VEHICLE_SENTRY`，可选 `SKYWALKER_VEHICLE_TEMPLATE` |
+| 命令 | `SKYWALKER_ROBOTICS_COMMAND`、`SKYWALKER_COMMAND_SERVICE` | 同步仲裁与后台服务，`SKYWALKER_COMMAND_PERIOD_MS` 默认 10 |
+| 机构 | `SKYWALKER_ROBOTICS_SWERVE`、`SKYWALKER_ROBOTICS_GIMBAL`、`SKYWALKER_ROBOTICS_INERTIAL_GIMBAL` | 四舵轮、机械及惯性云台 |
+| 独立执行器 | `SKYWALKER_ROBOTICS_BIG_YAW`、`SKYWALKER_ROBOTICS_SHOOTER` | 分别依赖 DM、DJI，均需电机控制库 |
+| 实车诊断 | `SKYWALKER_VEHICLE_DIAGNOSTICS`、`SKYWALKER_SIRIN_LINK` | 诊断依赖机器人库、SERIAL 和 LOG。SirinLink V2 依赖诊断 |
+| 变量目录 | `SKYWALKER_SIRIN_LINK_CATALOG_GIMBAL`、`SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS` | 默认云台，底盘角色 conf 显式选择底盘 |
+| 教学遥测 | `SKYWALKER_LIB_VOFA` | 独立的中断式 UART 库，避免与实车诊断共占串口 |
 
-> 具体依赖以 `lib/Kconfig`、`drivers/imu/Kconfig` 与目标应用的 `prj.conf` 为准。
-
-## 4. 核心数据流与线程边界
-
-### 4.1 电机控制与 CAN 提交链路
+## 电机控制与 CAN 提交链路
 
 ```mermaid
-flowchart LR
-    RX["CAN RX 回调"] --> IO["CanBus I/O 工作线程<br/>解析反馈 · 自动清错/使能重试"]
-    IO --> SNAP["MotorSnapshot<br/>(保留原始反馈时间戳)"]
-    SNAP --> CTRL["VelocityMotor / PositionMotor<br/>按本轴反馈计算输出"]
-    CTRL --> STAGE["Motor 暂存命令<br/>(最新目标 + 执行代次)"]
-    STAGE --> COMMIT["应用主线程每周期调用一次<br/>CanBus::commit()"]
-    COMMIT --> TX["异步 CAN TX<br/>(DJI 共享帧按槽组装 / DM 独立帧)"]
+flowchart TD
+    R["CAN RX 回调"] --> I["CanBus I/O 线程<br/>解析、反馈更新、清错与重试"]
+    I --> S["MotorSnapshot · 原始反馈时间与使能代次"]
+    S --> E["应用主线程 · Executor::update()"]
+    E --> P["位置或速度环 → 电流 A 或力矩 N·m"]
+    E --> V["原生速度后端 → 轴速度 rad/s"]
+    P --> M["Motor 暂存本轴目标"]
+    V --> M
+    M --> C["同一总线所有轴完成后 CanBus::commit()"]
+    C --> J["DJI 按槽合帧"]
+    C --> D["DM 独立帧"]
+    J --> T["异步 CAN TX"]
+    D --> T
 ```
 
-- 同一物理 CAN 只创建一个 `CanBus`。
-- `Group` 仅提供显式批量 `enable()` / `disable()` 和成员统计，可跨 CAN，**不传播成员故障**。
-- 共享同一物理 CAN 的多个机构（如云台 CAN1 上的小 Yaw 与发射电机）由应用主线程依次 `update()` 后统一 `commit()` 一次。
+云台 CAN1 的小 Yaw 与供球三轴共享一次提交。`Group` 提供显式批量启停和成员统计，可跨总线，成员故障由各轴独立处理。详见[电机工作链路](../guides/motor-workflow.md)。
 
-### 4.2 命令采集与后台仲裁链路
+## 命令采集与后台仲裁链路
 
 ```mermaid
-flowchart LR
-    R["RemoteReceiver → RemoteSource"] --> CM["CommandManager 后台线程<br/>(默认 10 ms 周期)"]
-    V["VisionReceiver → VisionSource"] --> CM
-    N["NavigationReceiver → NavigationSource"] --> CM
-    P["InterBoardRefereeSource<br/>(或独立裁判 UART)"] --> CM
-    G["应用主线程<br/>setOperatorGate() / setPlantState()"] --> CM
-
-    CM --> ARB["CommandArbiter::update()<br/>同步仲裁"]
-    ARB --> PUB["非消费式 CommandSnapshot"]
-    PUB --> EXEC["执行线程 (GimbalApp)<br/>核对 session / revision / 年龄"]
-    PUB --> IB["InterBoardEndpoint<br/>下发底盘与大 Yaw 请求"]
-    PUB --> TEL["Telemetry / 诊断"]
+flowchart TD
+    R["RemoteReceiver → RemoteSource"] --> C["CommandManager 默认 10 ms"]
+    N["NavigationSource · 速度"] --> C
+    V["VisionSource · 目标"] --> C
+    P["InterBoardRefereeSource · 裁判"] --> C
+    R --> G["GimbalApp · RcControlAdapter"]
+    G -->|"setOperatorGate() / setPlantState()"| C
+    C --> A["CommandArbiter::update()"]
+    A --> S["CommandSnapshot · 非消费式读取"]
+    S --> X{"GimbalApp 核对会话、行为版本与年龄"}
+    X -->|通过| L["本地执行与板间提交"]
+    X -->|不匹配| H["按机构保持或禁用"]
+    S --> O["观测与诊断"]
 ```
 
-- 在 `CommandManager::start()` 之前完成来源注册与可选许可源绑定；正式云台通过板间原始帧提供裁判许可，底盘不运行 `CommandManager`。
-- `snapshot()` 在首次发布前返回 `-EAGAIN`；读取快照**不消费数据、不刷新原始时间戳**。
-- 完整契约见 [命令来源与仲裁服务](../modules/robotics/command-service.md)。
+`CommandManager::start()` 前注册静态来源并绑定许可源。首份快照发布前 `snapshot()` 返回 `-EAGAIN`。云台主循环 1 ms，底盘 2 ms，底盘直接消费端点快照。各线程读取快照时保留生产时间。
 
-### 4.3 应用线程与内存不变量
-
-| 约束 | 实际做法 | 原因 |
-| --- | --- | --- |
-| **绝对节拍** | 云台 `GimbalApp` **1 ms (1 kHz)**，底盘 `ChassisApp` **2 ms (500 Hz)**，使用 `core::PeriodicLoop` | 避免单周期耗时累加造成节拍漂移 |
-| **先快照后取时** | 每周期先读完所有异步快照，再调用 `beginCycle()` 取 `now_us` | 防止高优先级 IMU/CAN 线程抢占写入“未来时间戳” |
-| **零堆分配** | `CONFIG_HEAP_MEM_POOL_SIZE=0`，总线、接收器、执行器全部静态构造在 App 内 | 保证回调指针、跨线程引用与对象地址在运行期永不失效 |
-| **DMA 非缓存** | STM32H7 的 `AsyncUart::DmaBuffers` 必须在文件作用域单独声明 `__nocache` | 避免 D-cache 导致串口收发数据不一致 |
-| **单写入者** | 每个执行器的 `begin()` / `update()` / `suspend()` 仅由本板主线程串行调用 | 消除控制状态竞争，跨线程只交换值副本快照 |
-
-更多逐周期执行细节见 [双主控 main() 与控制循环](../applications/main-loop-flow.md) 与 [双主控整车应用](../applications/dual-controller.md)。
+两板系统堆池为 0，长寿命对象归静态 App 持有，硬件 UART 的 DMA 缓冲独立声明 `__nocache`。详见[配置继承](../../config/vehicle/installed/README.md)、[命令服务](../modules/robotics/command-service.md)与[主循环](../applications/main-loop-flow.md)。

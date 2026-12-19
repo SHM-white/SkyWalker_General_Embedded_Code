@@ -1,118 +1,66 @@
-# SkyWalker 通用电控框架
+# SkyWalker 机器人电控框架
 
-SkyWalker 是基于 **Zephyr RTOS（C++20 / C）** 的机器人通用电控仓库，以 Zephyr module 形式提供板级支持（MC02 / C 板）、统一 CAN 电机驱动、控制算法、多源通信协议、机器人决策执行层，以及可直接上车的双主控哨兵应用与逐模块验证样例。
+> **定位**：从无电机样例入门，沿同一套接口读懂双主控整车固件。  
+> **权威源码**：[应用](applications/) · [硬件配置](config/vehicle/installed/) · [车型标定](include/robotics/vehicle/) · [公共库](lib/)  
+> **关键参数 / 不变量**：云台 1 kHz，底盘 500 Hz，板间 v4 1 Mbps，每条电机 CAN 每轮提交一次。
 
-## 一图看懂整车系统
+SkyWalker 是面向移动机器人教学与竞赛开发的 Zephyr RTOS 模块。用 C++20 和 C 把传感器、CAN 电机、多源命令与控制算法接到两块 MC02 上，协同驱动双 Yaw 云台、四舵轮底盘和软球供球机构。你可以从一条波形开始，逐步跟到整车的每个控制周期。
 
-正式双主控应用由云台板 `GimbalApp`（1 kHz）和底盘板 `ChassisApp`（500 Hz）组成，通过 **1 Mbps 板间 v4 协议**协同运行：
+## 整车一图
 
 ```mermaid
-flowchart LR
-    subgraph Inputs["外部输入与上位机"]
-        RC["DR16 遥控器<br/>UART5"]
-        VIS["视觉上位机<br/>USB CDC (AB 协议)"]
-        NAV["导航上位机<br/>USART1 (921600)"]
-        REF["裁判系统<br/>USART10 (115200)"]
-    end
-
-    subgraph Gimbal["云台板 · dm_mc02 · GimbalApp (1 kHz / 1 ms)"]
-        G_CMD["CommandManager<br/>多源仲裁与授权门控"]
-        G_IMU["板载 BMI088 (载体航向)<br/>CAN3 外置头部 IMU"]
-        G_CTRL["DualYawMotionAllocator<br/>HeadImuVisionController<br/>GimbalExecutor / ShooterExecutor"]
-        G_BUS["CAN1: 小 Yaw + 摩擦轮 + 拨盘<br/>CAN2: Pitch"]
-        G_DIAG["UART7 诊断 (921600)<br/>VOFA / SirinLink V2 / 声光"]
-        G_CMD --> G_CTRL
-        G_IMU --> G_CTRL
-        G_CTRL --> G_BUS
-    end
-
-    subgraph Chassis["底盘板 · dm_mc02 · ChassisApp (500 Hz / 2 ms)"]
-        C_IMU["板载 BMI088<br/>车体航向与陀螺"]
-        C_CTRL["坐标换系 (云台系 → 车体系)<br/>ChassisExecutor (四舵轮)<br/>BigYawWorldHeadingFollower"]
-        C_BUS["CAN1: 四舵向<br/>CAN2: 四轮驱<br/>CAN3: 大 Yaw"]
-        C_DIAG["UART7 诊断 (921600)<br/>VOFA / SirinLink V2 / 声光"]
-        C_IMU --> C_CTRL
-        C_CTRL --> C_BUS
-    end
-
-    RC --> G_CMD
-    VIS <--> G_CTRL
-    NAV <--> G_CMD
-    REF --> C_CTRL
-
-    G_CTRL -- "板间 v4 · USART10↔USART1 (1 Mbps, 500 Hz)<br/>0x0101 行走 · 0x0402 大 Yaw · 0x0404 载体航向" --> C_CTRL
-    C_CTRL -- "0x0103 底盘反馈 · 0x0403 大 Yaw 反馈 · 0x0201 裁判分片" --> G_CMD
+flowchart TD
+    R["DR16 · UART5 100000 8E1"] --> G["云台 GimbalApp · 1 kHz<br/>CommandManager 与双 Yaw 分配"]
+    N["导航 · USART1 921600"] <--> G
+    V["视觉 AB · USB CDC ACM"] <--> G
+    H["CAN3 头部 IMU + SPI2 载体 BMI088"] --> G
+    G --> A["CAN1 · GM6020 小 Yaw<br/>M3508×2 摩擦轮 + M2006 拨盘"]
+    G --> P["CAN2 · J4310 Pitch"]
+    G <-->|"v4 · USART10 ↔ USART1 · 1 Mbps"| C["底盘 ChassisApp · 500 Hz<br/>平移换系与世界航向跟随"]
+    F["裁判 · USART10 115200"] --> C
+    I["SPI2 车体 BMI088"] --> C
+    C --> S["CAN1 · GM6020×4 舵向"]
+    C --> W["CAN2 · M3508×4 轮驱"]
+    C --> Y["CAN3 · J4310 大 Yaw"]
 ```
 
-## 推荐阅读路线
+两板独立使用 UART7 921600 8N1 诊断。云台下发行走、大 Yaw 世界速率和载体航向，底盘回传执行反馈与裁判分片，双方交换心跳和电机在线位。查看[双板时序](docs/applications/dual-controller.md)或[协议字节表](docs/protocols/interboard-v4.md)。
 
-无论你是第一次接触仓库的开发者，还是正在定位代码的 AI Agent，建议按以下顺序阅读，完整索引见 [文档中心](docs/README.md)：
+## 三步跑起来
 
-1. **看全局架构**：[架构与构建](docs/getting-started/architecture.md) → [双主控整车应用](docs/applications/dual-controller.md) → [main() 与逐周期流程图](docs/applications/main-loop-flow.md)
-2. **看核心机制**：[模块联动与控制逻辑](docs/applications/module-integration.md) → [命令来源与仲裁](docs/modules/robotics/command-service.md) → [电机工作链路](docs/guides/motor-workflow.md) → [板间 v4 协议](docs/protocols/interboard-v4.md)
-3. **查模块与接口**：[公共模块地图](docs/modules/README.md) → [独立 Markdown 接口手册](docs/api/README.md) · [本地架构浏览器](docs/architecture-browser/README.md)
-4. **上手构建与上车**：[预构建开发容器](docs/getting-started/devcontainer.md) → [快速开始](docs/getting-started/quickstart.md) → [实车逐模块上车入口](samples/bringup/README.md) → [多车型标定](docs/guides/vehicle-calibration.md)
-5. **现场调试与排障**：[声光与遥测诊断](docs/guides/debugging.md) → [故障排查](docs/guides/troubleshooting.md) → [UART DMA 排障](docs/guides/uart-dma.md)
+1. **准备环境**。按[开发容器](docs/getting-started/devcontainer.md)打开项目，或按[快速开始](docs/getting-started/quickstart.md)初始化 west 工作区。以下命令从仓库根目录执行。
+2. **构建无电机样例**。运行 `west build -p -b dm_mc02/stm32h723xx -d build/control samples/control`。
+3. **烧录并观察**。隔离动力、接好[调试探针](docs/getting-started/boards.md)，运行 `west flash -d build/control`。从样例 console 查找 `control sample passed`，再选[下一个样例](docs/getting-started/samples.md)。
 
-> **关于 `docs/dev/`**：[开发专题索引](docs/dev/README.md) 保存历史设计方案、调参记录与排障笔记，**不作为当前代码契约**；查现行行为请以 `docs/` 主线文档和源码为准。
+## 按任务阅读
 
-## 快速构建与烧录
+| 你想做什么 | 路线 |
+| --- | --- |
+| 第一次读工程 | [五层架构](docs/getting-started/architecture.md) → [双主控](docs/applications/dual-controller.md) → [主循环](docs/applications/main-loop-flow.md) |
+| 上车或排故 | [21 个固定工程](samples/bringup/README.md) → [车型标定](docs/guides/vehicle-calibration.md) → [声光与遥测](docs/guides/debugging.md) → [排障](docs/guides/troubleshooting.md) |
+| 读控制逻辑 | [命令仲裁](docs/modules/robotics/command-service.md) → [双 Yaw 和坐标变换](docs/applications/module-integration.md) → [电机工作链路](docs/guides/motor-workflow.md) |
+| 开发者与 AI Agent 定位改动 | [文档中心与权威源码速查](docs/README.md) → [模块地图](docs/modules/README.md) → [API 手册](docs/api/README.md) |
 
-以下命令在仓库根目录执行，每个目标使用独立构建目录；修改 `prj.conf` 或 overlay 后建议首次加 `-p` 做 pristine build。
+离线阅读可在仓库根目录运行 `bash docs/architecture-browser/run.sh`。[本地架构浏览器](docs/architecture-browser/README.md)直接读取 Markdown 和源码，原生渲染 Mermaid 图。
 
-### 正式双主控应用
+## 目录地图
 
-```bash
-# 云台板 (MC02)
-west build -p -b dm_mc02/stm32h723xx applications/sentry_gimbal -d ../build/applications/sentry_gimbal
-west flash -d ../build/applications/sentry_gimbal
+| 目录 | 从这里找 |
+| --- | --- |
+| [applications/sentry_gimbal](applications/sentry_gimbal/README.md) · [applications/sentry_chassis](applications/sentry_chassis/README.md) | 两板入口、拨杆和遥测通道 |
+| [boards](boards/) · [dts/bindings](dts/bindings/) | 板卡、引脚、烧录器和设备绑定 |
+| [config/vehicle/installed](config/vehicle/installed/README.md) · [include/robotics/vehicle](include/robotics/vehicle/) | 端口分配、构建片段、车型和参数工厂 |
+| [include](include/) · [drivers](drivers/) | 公共接口、电机、IMU、灯和蜂鸣器驱动 |
+| [lib/control](lib/control/) · [lib/matrix](lib/matrix/) | 控制环、前馈、滤波与矩阵 |
+| [lib/communication](lib/communication/) · [lib/robotics](lib/robotics/) | 协议、命令服务、执行器和诊断 |
+| [samples](samples/) · [tests](tests/README.md) | 单模块台架、实车分阶段工程和测试 |
+| [docs](docs/README.md) · [docs/dev](docs/dev/README.md) | 现行手册与历史设计档案 |
 
-# 底盘板 (MC02)
-west build -p -b dm_mc02/stm32h723xx applications/sentry_chassis -d ../build/applications/sentry_chassis
-west flash -d ../build/applications/sentry_chassis
-```
+## 六条工程约定
 
-### 常用台架与上车样例
-
-```bash
-# 实车逐模块上车（共 21 个独立工程，先观察再单轴再组合，详见 samples/bringup/README.md）
-west build -p -b dm_mc02/stm32h723xx samples/bringup/gimbal_io -d ../build/bringup/gimbal_io
-
-# 不接电机，只观察 CAN 接收
-west build -p -b dm_mc02/stm32h723xx samples/motor/can_smoke -d ../build/can_smoke
-
-# 达妙 MIT 速度控制
-west build -p -b dm_mc02/stm32h723xx samples/motor/dm_mit_velocity_control -d ../build/dm_mit_velocity
-
-# IMU、EKF、恒温和 VOFA+
-west build -p -b dm_mc02/stm32h723xx samples/imu_test -d ../build/imu_test
-
-# DJI 位置环（RoboMaster C 板）
-west build -p -b rm_typec samples/motor/dji_position_control -d ../build/dji_position
-```
-
-## 仓库目录地图
-
-| 目录 | 职责与核心内容 | 对应文档 |
-| --- | --- | --- |
-| `applications/sentry_gimbal/` | 云台正式应用：`GimbalApp`（1 kHz）、`HeadImuTracker`、`GimbalTelemetry` | [云台应用](applications/sentry_gimbal/README.md) |
-| `applications/sentry_chassis/` | 底盘正式应用：`ChassisApp`（500 Hz）、`ChassisTelemetry`、`BigYawStopTracker` | [底盘应用](applications/sentry_chassis/README.md) |
-| `config/vehicle/installed/` | 两板共享设备树 overlay 与基础配置（串口速率、诊断与外设别名） | [共享实车配置](config/vehicle/installed/README.md) |
-| `include/robotics/vehicle/` | 多车型标定结构 `VehicleCalibration`、`profiles/` 与 `active_vehicle.hpp` | [多车型标定](docs/guides/vehicle-calibration.md) |
-| `drivers/` | Zephyr 设备驱动：`motor/`（DJI/达妙/CanBus）、`imu/`、`led/`、`buzzer/` | [电机模型](docs/modules/drivers/motor.md) · [IMU](docs/modules/drivers/imu.md) |
-| `lib/control/` & `lib/matrix/` | 纯 C PID/前馈/斜坡、线性 Kalman、姿态 EKF、`VelocityMotor`/`PositionMotor` | [控制算法](docs/modules/control/algorithms.md) · [电机控制](docs/modules/control/motor-control.md) |
-| `lib/communication/` | `AsyncUart`、DR16、裁判系统、视觉 AB 协议、板间 v4 `InterBoardEndpoint` | [通信模块](docs/modules/communication/communication.md) · [板间 v4](docs/protocols/interboard-v4.md) |
-| `lib/robotics/` | `CommandManager`、`CommandArbiter`、双 Yaw 分配、惯性云台、舵轮与各 `Executor` | [命令服务](docs/modules/robotics/command-service.md) · [执行器](docs/modules/robotics/executors.md) |
-| `samples/bringup/` & `samples/` | 21 个实车分阶段上车工程 + 单模块教学/台架样例 | [上车入口](samples/bringup/README.md) · [样例索引](docs/getting-started/samples.md) |
-| `boards/` & `dts/bindings/` | `dm_mc02/stm32h723xx` 与 `rm_typec` 板级定义及设备树绑定 | [板级支持](docs/getting-started/boards.md) |
-| `tests/` | 电机协议/回归、算法、命令服务、执行与视觉/IMU 主机测试 | [测试说明](tests/README.md) |
-| `docs/` | 主线文档、21 份独立 API 手册、架构浏览器与原厂 PDF 手册 | [文档中心](docs/README.md) · [硬件手册清单](docs/datasheets/DOWNLOAD_LINKS.txt) |
-
-## 开发与上机核心约定
-
-1. **硬件在设备树，业务在 C++**：设备树提供物理 CAN/UART/SPI/PWM 外设；电机型号、ID、限幅、方向和 `Group` 在应用 C++ 与车型标定 `profiles/` 中配置。
-2. **零堆分配与 `__nocache` DMA**：正式应用采用 `CONFIG_HEAP_MEM_POOL_SIZE=0`，长寿命对象为静态成员；STM32H7 下的 `AsyncUart::DmaBuffers` 必须单独声明为 `__nocache`。
-3. **统一 `CanBus` 提交**：同一物理 CAN 只创建一个 `CanBus`，各轴先 `update()` 暂存目标，每周期由应用主线程统一 `commit()` 一次；`Group` 仅做显式批量启停，不传播成员故障。
-4. **单位与零点边界**：DJI effort 单位为 **A**，达妙 MIT effort 单位为 **N·m**（不自动换算）；`position_rad` 为首帧归零的连续输出轴角，GM6020 的 `absolute_position_rad` 为单圈绝对角。
-5. **授权与恢复解耦**：输入入口决定运行意图，单台电机或总线恢复独立进行、不要求重新解锁；但遥控停机、对端离线或对端 Boot ID 变化会撤销授权并要求重新归中解锁。`disable()` 异步发送安全帧，不等同于机械制动或物理断电。
-6. **上电安全**：首次调电机或改标定前，必须让机构悬空或脱载、准备物理断电手段，并从低限幅开始；完整检查见 [故障排查](docs/guides/troubleshooting.md)。
+1. **配置分层**。DTS 管物理设备，Kconfig 管能力，车型 profile 管 ID、方向、零点和限幅，应用管实例。
+2. **保证生命周期**。正式应用系统堆池为 0，设备与服务随静态 App 常驻，H7 UART DMA 缓冲单独放在 `__nocache`。
+3. **统一提交**。每条物理电机 CAN 只建一个 `CanBus`。各轴先暂存，主线程统一 `commit()`。`Group` 用于显式批量启停。
+4. **写清量纲与参考系**。角度 rad、角速度 rad/s、平移 m/s。DJI 电流用 A，达妙 MIT 力矩用 N·m。区分世界、关节和电机轴。
+5. **保留时间与授权边界**。先采快照再取校验时刻，缓存读取不续期。单轴恢复保留输入意图，对端重启隔离旧会话。
+6. **先观察再运动**。正式云台可在无遥控首帧时进入自主导航。上电前卸载机构、架空车轮并准备断电，软件停机不能代替物理隔离。
