@@ -12,8 +12,7 @@ namespace skywalker::robotics {
 //
 // The operator switch says "spin"; the optional analog dial (DR16 wheel) says
 // "how fast and which way". The actual body yaw-rate target comes from the
-// tunable curve `vehicle::spinRateCurveRadS(elapsed_s)`, which is a separate
-// pure function so the shape can be edited without touching this class. This
+// tunable curve in the selected vehicle calibration. This
 // class only owns:
 //   * the elapsed time since the spin was enabled,
 //   * the down-ramp when the operator releases the switch,
@@ -37,6 +36,8 @@ public:
         float dial_deadband = 0.05f;
         // Largest accepted control interval; longer intervals stage no change.
         core::TimeUs max_cycle_us = 50000;
+        // Keep the curve by value so a temporary profile cannot leave a dangling reference.
+        vehicle::SpinCalibration curve = vehicle::kActiveCalibration.spin;
     };
     struct Output {
         bool active = false;
@@ -93,7 +94,7 @@ public:
         if (spinning) {
             active_ = true;
             elapsed_s_ += dt;
-            const float curve = vehicle::spinRateCurveRadS(elapsed_s_);
+            const float curve = config_.curve.rateCurveRadS(elapsed_s_);
             const float target = dial_active ? curve * dial : curve;
             out.target_rad_s = std::clamp(target, -config_.max_rate_rad_s, config_.max_rate_rad_s);
         }

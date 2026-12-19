@@ -41,12 +41,12 @@ inline constexpr float manual_mouse_yaw_scale = 0.08f, manual_mouse_pitch_scale 
 // 新组合，插入中间方向指令。0 = 关闭（恢复硬切），调大更柔和（0.1~0.4 起步）。
 inline constexpr float manual_keyboard_direction_transition_s = 0.2f;
 static_assert(manual_keyboard_direction_transition_s >= 0, "keyboard direction transition must be non-negative");
-inline constexpr CommandManager::Config manualCommandConfig() {
-    auto c = gimbalCommandConfig();
+inline constexpr CommandManager::Config manualCommandConfig(const VehicleCalibration &cal = kActiveCalibration) {
+    auto c = gimbalCommandConfig(cal);
     c.require_external_run_gate = true;
-    c.max_chassis_vx_m_s = manual_max_vx_m_s;
-    c.max_chassis_vy_m_s = manual_max_vy_m_s;
-    c.max_chassis_wz_rad_s = manual_max_wz_rad_s;
+    c.max_chassis_vx_m_s = cal.manual.max_vx_m_s;
+    c.max_chassis_vy_m_s = cal.manual.max_vy_m_s;
+    c.max_chassis_wz_rad_s = cal.manual.max_wz_rad_s;
     c.keyboard_direction_transition_s = manual_keyboard_direction_transition_s;
     c.mapper.mouse_yaw_scale = manual_mouse_yaw_scale;
     c.mapper.mouse_pitch_scale = manual_mouse_pitch_scale;
@@ -54,25 +54,25 @@ inline constexpr CommandManager::Config manualCommandConfig() {
 }
 static_assert(manualCommandConfig().max_chassis_wz_rad_s > 0);
 static_assert(manual_mouse_yaw_scale > 0 && manual_mouse_pitch_scale > 0, "mouse sensitivity must be positive");
-inline InertialGimbalAdapter::Config manualInertialConfig() {
+inline InertialGimbalAdapter::Config manualInertialConfig(const VehicleCalibration &cal = kActiveCalibration) {
     InertialGimbalAdapter::Config c{};
-    c.yaw = yawAxisConfig();
-    c.pitch = pitchAxisConfig();
-    c.yaw_direction = small_yaw.direction;
-    c.pitch_direction = pitch.direction;
+    c.yaw = yawAxisConfig(cal);
+    c.pitch = pitchAxisConfig(cal);
+    c.yaw_direction = cal.gimbal.small_yaw.direction;
+    c.pitch_direction = cal.gimbal.pitch.direction;
     c.pitch_locked = false;
     c.allow_unknown_quality = true;
     return c;
 }
 // 整车头部 CAN IMU 姿态外环；机械限位与电机 PID 仍由共享两轴配置负责。
-inline InertialGimbalAdapter::Config sentryInertialConfig() {
-    auto c = manualInertialConfig();
+inline InertialGimbalAdapter::Config sentryInertialConfig(const VehicleCalibration &cal = kActiveCalibration) {
+    auto c = manualInertialConfig(cal);
     // 姿态误差转关节速度的增益，单位 1/s；Yaw/Pitch 独立于电机位置环 P。
     c.yaw_kp = 3.0f;
     c.pitch_kp = 3.0f;
     // 头部实测角速度误差的阻尼系数，抑制惯性外环超调。
     c.gyro_damping = 0.1f;
-    c.pitch.max_rate_rad_s = manual_max_gimbal_pitch_rate_rad_s;
+    c.pitch.max_rate_rad_s = cal.manual.max_gimbal_pitch_rate_rad_s;
     // 保留视觉完整世界目标；大偏差由回中链路逐步转交大 Yaw。
     // 这里只限制执行速度，不能截断目标角。
     c.max_goal_lead_rad = 0;
@@ -82,14 +82,14 @@ inline InertialGimbalAdapter::Config sentryInertialConfig() {
     c.pitch_max_goal_lead_rad = 0;
     return c;
 }
-inline HeadImuVisionController::Config sentryVisionImuConfig() {
+inline HeadImuVisionController::Config sentryVisionImuConfig(const VehicleCalibration &cal = kActiveCalibration) {
     HeadImuVisionController::Config c{};
-    c.yaw_direction = small_yaw.direction;
-    c.pitch_direction = pitch.direction;
-    c.yaw_min_rad = yaw_min_rad;
-    c.yaw_max_rad = yaw_max_rad;
-    c.pitch_min_rad = pitch_min_rad;
-    c.pitch_max_rad = pitch_max_rad;
+    c.yaw_direction = cal.gimbal.small_yaw.direction;
+    c.pitch_direction = cal.gimbal.pitch.direction;
+    c.yaw_min_rad = cal.gimbal.yawMinRad();
+    c.yaw_max_rad = cal.gimbal.yawMaxRad();
+    c.pitch_min_rad = cal.gimbal.pitch_min_rad;
+    c.pitch_max_rad = cal.gimbal.pitch_max_rad;
     c.max_inertial_pitch_rad = 0.9f;
     c.yaw_angle_kp = 16.5f;
     c.yaw_angle_deadband_rad = 0.0005f;
@@ -107,22 +107,23 @@ inline HeadImuVisionController::Config sentryVisionImuConfig() {
     return c;
 }
 // 调参：变速小陀螺。曲线本身在 calibration.hpp 的 spinRateCurveRadS()。
-inline constexpr SpinSpeedProfile::Config spinProfileConfig() {
+inline constexpr SpinSpeedProfile::Config spinProfileConfig(const VehicleCalibration &cal = kActiveCalibration) {
     SpinSpeedProfile::Config c{};
-    c.max_rate_rad_s = spin_rate_max_rad_s;
-    c.acceleration_limit_rad_s2 = spin_acceleration_limit_rad_s2;
-    c.deceleration_rad_s2 = spin_deceleration_rad_s2;
-    c.stop_epsilon_rad_s = spin_stop_epsilon_rad_s;
+    c.max_rate_rad_s = cal.spin.rate_max_rad_s;
+    c.acceleration_limit_rad_s2 = cal.spin.acceleration_limit_rad_s2;
+    c.deceleration_rad_s2 = cal.spin.deceleration_limit_rad_s2;
+    c.stop_epsilon_rad_s = cal.spin.stop_epsilon_rad_s;
+    c.curve = cal.spin;
     return c;
 }
 static_assert(spinProfileConfig().max_rate_rad_s > 0);
 // 【已作废】旧的大 Yaw 回中参数：只按小 Yaw 偏角产生一个速度请求。
 // 正式云台已改用 dualYawAllocatorConfig() 的主动分配（持续前馈 + 实测残差 +
 // 行程预测），本工厂仅保留给历史 bringup 与契约测试，不要在新代码中引用。
-inline YawCenteringController::Config manualCenteringConfig() {
+inline YawCenteringController::Config manualCenteringConfig(const VehicleCalibration &cal = kActiveCalibration) {
     YawCenteringController::Config c{};
-    c.center_rad = yaw_center_rad;
-    c.follow_direction = small_yaw.direction;
+    c.center_rad = cal.gimbal.yaw_center_rad;
+    c.follow_direction = cal.gimbal.small_yaw.direction;
     c.max_rate_rad_s = 0.6f;
     c.acceleration_rad_s2 = 0.8f;
     return c;
@@ -158,23 +159,23 @@ inline YawCenteringController::Config manualCenteringConfig() {
 // 这里只给“保守预算”，不代表实测加速度能力。调参顺序见
 // docs/dev/双Yaw速度加速度分配与视觉轨迹控制方案.md 第 10 节：先标定方向与参考，
 // 再单独测两轴响应，最后才改这里的持续/快变分配。
-inline DualYawAllocatorConfig dualYawAllocatorConfig() {
+inline DualYawAllocatorConfig dualYawAllocatorConfig(const VehicleCalibration &cal = kActiveCalibration) {
     DualYawAllocatorConfig c{};
     // ---- 小 Yaw 关节几何（编码器坐标，全部来自 calibration.hpp）----
     // 小 Yaw 工作中心：回中要停住的位置，不是编码器零点；改端点时必须同步改它。
-    c.joint_center_rad = yaw_center_rad;
+    c.joint_center_rad = cal.gimbal.yaw_center_rad;
     // 软件行程两端（rad，编码器坐标）：小 Yaw 允许的最小/最大关节角。
-    c.joint_min_rad = yaw_min_rad;
-    c.joint_max_rad = yaw_max_rad;
+    c.joint_min_rad = cal.gimbal.yawMinRad();
+    c.joint_max_rad = cal.gimbal.yawMaxRad();
     // 编码器 → 头部相对角的正负号，只取 ±1，且只在这一处应用一次。
-    c.joint_direction = small_yaw.direction;
+    c.joint_direction = cal.gimbal.small_yaw.direction;
     // 端点前保留的机械/测量余量（rad，约 1.7°）；调大只会更早把运动交给大 Yaw。
     c.joint_margin_rad = 0.03f;
     // 位置偏差允许量（rad）：与 yawMotorConfig() 的位置环死区 0.012 一致，
     // 用于判定“已经贴边”，不是再算一次死区。
     c.joint_tolerance_rad = 0.012f;
     // 小 Yaw 可执行关节速度上限（rad/s，编码器坐标），直接取 GM6020 输出轴标定。
-    c.joint_rate_max_rad_s = small_yaw.velocity_limit_rad_s;
+    c.joint_rate_max_rad_s = cal.gimbal.small_yaw.velocity_limit_rad_s;
     // ---- 头部世界速率预算（大小 Yaw 合计能产生的世界角速度）----
     // 头部世界速率硬上限（rad/s）：1 kHz 闭环下允许更高短时修正带宽。
     c.head_rate_max_rad_s = 8.0f;
@@ -183,7 +184,7 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     // 头部 jerk 上限（rad/s³）：0 = 关闭 jerk 整形，只做每周期加速度钳制。
     c.head_jerk_max_rad_s3 = 0;
     // 持续运动预算（rad/s）：长期可交给大 Yaw 的世界速率，必须 ≤ head_rate_max。
-    c.head_steady_rate_max_rad_s = manual_max_gimbal_yaw_rate_rad_s;
+    c.head_steady_rate_max_rad_s = cal.manual.max_gimbal_yaw_rate_rad_s;
     // ---- 大 Yaw 世界意图（发给底盘的 world rate，不是关节速度）----
     // 大 Yaw 世界意图上限（rad/s）：500 Hz 板间链路下放宽跟随余量，避免小 Yaw 频繁贴边。
     c.big_intent_max_rad_s = 4.5f;

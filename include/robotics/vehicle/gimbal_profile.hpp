@@ -17,8 +17,6 @@
 namespace skywalker::robotics::vehicle {
 // Values and side-effect-free configuration factories only. Applications own
 // their devices, receivers, motor instances, startup order and execution loops.
-inline constexpr std::uint32_t gimbal_command_timeout_ms = 100;
-inline constexpr core::TimeUs gimbal_period_us = 1000;
 // 视觉/编码器回退 Rate 桥接的速度前馈增益：实车初调先保守，Pitch 几何参考暂关闭前馈。
 inline constexpr float yaw_velocity_feedforward_gain = 0.5f;
 inline constexpr float pitch_velocity_feedforward_gain = 0.0f;
@@ -26,23 +24,25 @@ static_assert(small_yaw.gear_ratio == 1 && pitch.gear_ratio == 1,
               "Native joint profiles require an explicit external gearbox transform otherwise");
 static_assert(yaw_low_ticks < yaw_high_ticks && yaw_high_ticks < 8192 && small_yaw.encoder_zero_ticks < 8192);
 
-inline motor::dji::Config yawHardware() {
-    return motor::dji::gm6020({.id = small_yaw.id,
-                               .current_limit_a = small_yaw.effort_limit,
-                               .encoder_zero_ticks = small_yaw.encoder_zero_ticks,
-                               .current_mode_confirmed = connections_confirmed,
+inline motor::dji::Config yawHardware(const VehicleCalibration &cal = kActiveCalibration) {
+    const auto &axis = cal.gimbal.small_yaw;
+    return motor::dji::gm6020({.id = axis.id,
+                               .current_limit_a = axis.effort_limit,
+                               .encoder_zero_ticks = axis.encoder_zero_ticks,
+                               .current_mode_confirmed = cal.confirmations.connections,
                                .timing = {.feedback_timeout_ms = 20,
                                           .command_timeout_ms = 20,
                                           .enable_timeout_ms = 100,
                                           .retry_interval_ms = 100}});
 }
-inline motor::dm::Config pitchHardware() {
-    return motor::dm::j4310Mit({.id = pitch.id,
-                                .master_id = pitch.master_id,
+inline motor::dm::Config pitchHardware(const VehicleCalibration &cal = kActiveCalibration) {
+    const auto &axis = cal.gimbal.pitch;
+    return motor::dm::j4310Mit({.id = axis.id,
+                                .master_id = axis.master_id,
                                 .position_max_rad = 12.5f,
                                 .velocity_max_rad_s = 30.0f,
                                 .torque_max_nm = 10.0f,
-                                .torque_limit_nm = pitch.effort_limit,
+                                .torque_limit_nm = axis.effort_limit,
                                 .timing = {.feedback_timeout_ms = 50,
                                            .command_timeout_ms = 20,
                                            .enable_timeout_ms = 3000,
@@ -54,17 +54,17 @@ inline motor::dm::Config pitchHardware() {
 //   - max_rate_rad_s：关节限速，取 GM6020 输出轴标定
 //   - hold_on_zero_rate：Rate 目标为 0 时保持当前位置，而不是松开
 //   - reference_init：用标定反馈重建编码器参考（上电即按绝对反馈对齐）
-inline constexpr GimbalAxisConfig yawAxisConfig() {
-    return {AxisTopology::Limited,          yaw_min_rad, yaw_max_rad,
-            small_yaw.velocity_limit_rad_s, true,        AxisReferenceInit::CalibratedFeedback};
+inline constexpr GimbalAxisConfig yawAxisConfig(const VehicleCalibration &cal = kActiveCalibration) {
+    return {AxisTopology::Limited, cal.gimbal.yawMinRad(), cal.gimbal.yawMaxRad(),
+            cal.gimbal.small_yaw.velocity_limit_rad_s, true, AxisReferenceInit::CalibratedFeedback};
 }
 // Pitch 同理：限位/限速取自 calibration.hpp 的 pitch_min/max_rad 与 pitch 标定。
-inline constexpr GimbalAxisConfig pitchAxisConfig() {
-    return {AxisTopology::Limited,      pitch_min_rad, pitch_max_rad,
-            pitch.velocity_limit_rad_s, true,          AxisReferenceInit::CalibratedFeedback};
+inline constexpr GimbalAxisConfig pitchAxisConfig(const VehicleCalibration &cal = kActiveCalibration) {
+    return {AxisTopology::Limited, cal.gimbal.pitch_min_rad, cal.gimbal.pitch_max_rad,
+            cal.gimbal.pitch.velocity_limit_rad_s, true, AxisReferenceInit::CalibratedFeedback};
 }
 
-inline skywalker::control::PositionMotor::Config yawMotorConfig() {
+inline skywalker::control::PositionMotor::Config yawMotorConfig(const VehicleCalibration &cal = kActiveCalibration) {
     skywalker::control::PositionMotor::Config c{};
     c.effort_unit = skywalker::control::EffortUnit::Ampere;
     c.reference = skywalker::control::PositionReference::DriverContinuous;
@@ -130,11 +130,14 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
     c.external_velocity.measurement_filter_tau_s = 0.004f;
     c.external_velocity.soft_deadband_rad_s = 0.001f;
     c.external_velocity.requested_velocity_abs_max_rad_s = 10.0f;
-    c.external_velocity.effort_abs_max = small_yaw.effort_limit;
+    c.external_velocity.effort_abs_max = cal.gimbal.small_yaw.effort_limit;
     c.external_acceleration_effort_gain = 0.015f;
     return c;
 }
-inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
+// The feedforward config borrows the gravity table when use_table is true, so cal
+// must outlive the returned motor config (rvalue temporaries are rejected below).
+inline constexpr skywalker::control::PositionMotor::Config pitchMotorConfig(
+    const VehicleCalibration &cal = kActiveCalibration) {
     skywalker::control::PositionMotor::Config c{};
     c.effort_unit = skywalker::control::EffortUnit::NewtonMeter;
     c.reference = skywalker::control::PositionReference::DriverContinuous;
@@ -171,18 +174,19 @@ inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
     c.loop.velocity.effort_abs_max = 5.0f;
     c.loop.velocity_feedforward_gain = pitch_velocity_feedforward_gain;
     // 两个速度内环共用重力补偿，编码器回退时将实测角度转换到与头部 IMU 一致的坐标系。
-    c.encoder_gravity_zero_rad = vision_pitch_horizontal_rad;
-    c.encoder_gravity_direction = pitch.direction;
+    c.encoder_gravity_zero_rad = cal.gimbal.vision_pitch_horizontal_rad;
+    c.encoder_gravity_direction = cal.gimbal.pitch.direction;
     control_feedforward_config gravity{};
     gravity.velocity_epsilon = 0.08f;
-    if constexpr (pitch_gravity_use_table) {
+    if (cal.gimbal.pitch_gravity.use_table) {
         gravity.gravity_model = CONTROL_GRAVITY_TABLE;
-        gravity.gravity_table = pitch_gravity_table.data();
-        gravity.gravity_table_count = pitch_gravity_table.size();
-    } else {
+        gravity.gravity_table = cal.gimbal.pitch_gravity.table.data();
+        gravity.gravity_table_count = cal.gimbal.pitch_gravity.table.size();
+    }
+    else {
         gravity.gravity_model = CONTROL_GRAVITY_COS;
-        gravity.k_gravity = pitch_gravity_torque_nm;
-        gravity.gravity_angle_offset_rad = pitch_gravity_angle_offset_rad;
+        gravity.k_gravity = cal.gimbal.pitch_gravity.torque_nm;
+        gravity.gravity_angle_offset_rad = cal.gimbal.pitch_gravity.angle_offset_rad;
     }
     c.loop.velocity.regulator.feedforward = gravity;
     c.loop.velocity.regulator.feedforward.k_static = 0.03f;
@@ -214,33 +218,34 @@ inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
     c.mit_damping_kd = 0.0f;
     return c;
 }
+skywalker::control::PositionMotor::Config pitchMotorConfig(const VehicleCalibration &&) = delete;
 
 #if defined(CONFIG_SKYWALKER_COMMAND_SERVICE)
-inline constexpr CommandManager::Config gimbalCommandConfig() {
+inline constexpr CommandManager::Config gimbalCommandConfig(const VehicleCalibration &cal = kActiveCalibration) {
     CommandManager::Config c{};
     c.mapper.input_profile = RemoteInputProfile::PhysicalRemote;
-    c.max_gimbal_yaw_rate_rad_s = manual_max_gimbal_yaw_rate_rad_s;
-    c.max_gimbal_pitch_rate_rad_s = manual_max_gimbal_pitch_rate_rad_s;
-    c.input_timeout_ms = gimbal_command_timeout_ms;
+    c.max_gimbal_yaw_rate_rad_s = cal.manual.max_gimbal_yaw_rate_rad_s;
+    c.max_gimbal_pitch_rate_rad_s = cal.manual.max_gimbal_pitch_rate_rad_s;
+    c.input_timeout_ms = cal.gimbal.command_timeout_ms;
     c.require_referee_for_chassis = false;
     c.require_referee_for_gimbal = false;
     c.require_referee_for_shooter = false;
     // 发射机构先接线：手动档允许键鼠产生摩擦轮/发射请求，仲裁器据此产出
     // ShooterCommand（含单发事件戳）。摩擦轮/拨盘执行端与热量门控另行接入。
     c.enable_shooter = true;
-    c.allow_auto = vision_execute_confirmed && IS_ENABLED(CONFIG_SKYWALKER_VISION_RECEIVER) &&
+    c.allow_auto = cal.confirmations.vision_execute && IS_ENABLED(CONFIG_SKYWALKER_VISION_RECEIVER) &&
                    DT_HAS_ALIAS(vision_uart);
-    c.expected_vision_reference = head_reference;
+    c.expected_vision_reference = cal.imu.head_reference;
     return c;
 }
 #endif
-inline GimbalExecutor::Config gimbalExecutionConfig() {
-    return {.command_timeout_ms = gimbal_command_timeout_ms,
-            .source_timeout_us = gimbal_command_timeout_ms * 1000ULL,
+inline GimbalExecutor::Config gimbalExecutionConfig(const VehicleCalibration &cal = kActiveCalibration) {
+    return {.command_timeout_ms = cal.gimbal.command_timeout_ms,
+            .source_timeout_us = cal.gimbal.command_timeout_ms * 1000ULL,
             .permission_timeout_ms = 300,
             .max_cycle_us = 20000};
 }
-inline imu::DmImuCanSource::Config headSensorConfig() {
+inline imu::DmImuCanSource::Config headSensorConfig(const VehicleCalibration &cal = kActiveCalibration) {
     imu::DmImuCanSource::Config c{};
 #if DT_NODE_HAS_STATUS(DT_ALIAS(imu_can), okay)
     c.can = DEVICE_DT_GET(DT_ALIAS(imu_can));
@@ -253,8 +258,8 @@ inline imu::DmImuCanSource::Config headSensorConfig() {
     c.slave_id = 1;
     c.mode = imu::DmImuCanSource::Mode::ActiveReport;
     c.attitude = imu::DmImuCanSource::Attitude::Quaternion;
-    c.reference = head_reference;
-    c.sensor_to_body = head_sensor_to_body;
+    c.reference = cal.imu.head_reference;
+    c.sensor_to_body = cal.imu.head_sensor_to_body;
     return c;
 }
 } // namespace skywalker::robotics::vehicle

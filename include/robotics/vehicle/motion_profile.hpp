@@ -12,14 +12,14 @@ inline constexpr bool big_yaw_native_velocity_profile_confirmed = big_yaw_backen
 inline constexpr bool big_yaw_mit_mode_confirmed = big_yaw_backend == BigYawBackend::MitVelocity ||
                                                    big_yaw_backend == BigYawBackend::MitHeading;
 inline constexpr bool big_yaw_heading_lock_enabled = big_yaw_backend == BigYawBackend::MitHeading;
-inline constexpr ChassisMotionAdapter::Config chassisMotionConfig() {
+inline constexpr ChassisMotionAdapter::Config chassisMotionConfig(const VehicleCalibration &cal = kActiveCalibration) {
     ChassisMotionAdapter::Config c{};
     c.frame = ChassisMotionAdapter::Frame::Body;
     c.compensation_enabled = false;
     c.startup_alignment_confirmed = startup_heading_alignment_confirmed;
-    c.spin_forward_scale = chassis_spin_forward_scale;
-    c.spin_lateral_scale = chassis_spin_lateral_scale;
-    c.max_wz_rad_s = chassis_max_wz_rad_s;
+    c.spin_forward_scale = cal.chassis.spin_forward_scale;
+    c.spin_lateral_scale = cal.chassis.spin_lateral_scale;
+    c.max_wz_rad_s = cal.chassis.max_wz_rad_s;
     return c;
 }
 static_assert(chassisMotionConfig().max_wz_rad_s > 0);

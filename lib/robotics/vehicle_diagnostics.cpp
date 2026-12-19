@@ -1,9 +1,13 @@
 #include <robotics/vehicle/diagnostics.hpp>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cerrno>
 #include <cmath>
-#include <cstring>
 #include <limits>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/init.h>
@@ -28,7 +32,7 @@ struct Packet {
     bool wire = false;
     // Legacy extended frames use 200 bytes; compact gimbal frames use 132;
     // SirinLink wire frames can reach the 500-byte protocol maximum.
-    std::uint8_t data[512]{};
+    std::array<std::uint8_t, 512> data{};
 };
 K_MSGQ_DEFINE(control_queue, sizeof(Packet), 8, 4);
 K_MSGQ_DEFINE(diagnostic_queue, sizeof(Packet), 16, 4);
@@ -58,8 +62,8 @@ bool textEnabled() {
 // UART_TX_DONE before the buffer is reused.
 static_assert(!IS_ENABLED(CONFIG_DCACHE) || IS_ENABLED(CONFIG_NOCACHE_MEMORY),
               "diagnostic DMA buffers require CONFIG_NOCACHE_MEMORY when DCACHE is enabled");
-alignas(32) std::uint8_t tx_buffer[512] __nocache;
-alignas(32) std::uint8_t rx_buffers[2][256] __nocache;
+alignas(32) std::array<std::uint8_t, 512> tx_buffer __nocache;
+alignas(32) std::array<std::array<std::uint8_t, 256>, 2> rx_buffers __nocache;
 K_SEM_DEFINE(tx_done, 0, 1);
 atomic_t rx_in_use = 0;
 atomic_t rx_disabled = 0;
@@ -83,79 +87,82 @@ std::uint32_t externalMode(DiagnosticOutput mode) {
 // CONFIG diag.mode uses the external numbering 0=vofa, 1=log, 2=off, 3=sirinlink.
 void applyDiagParameter(std::uint16_t index, std::uint32_t value, void *) {
     if (index == 0) {
-        static constexpr DiagnosticOutput modes[] = {DiagnosticOutput::Vofa, DiagnosticOutput::Log,
-                                                     DiagnosticOutput::Off, DiagnosticOutput::SirinLink};
-        if (value < 4) {
+        static constexpr std::array modes{DiagnosticOutput::Vofa, DiagnosticOutput::Log, DiagnosticOutput::Off,
+                                          DiagnosticOutput::SirinLink};
+        if (value < modes.size()) {
             atomic_set(&output_mode, static_cast<atomic_val_t>(modes[value]));
             if (value != 3) {
                 sirin_link.clearSubscriptions();
             }
         }
-    } else if (index == 1 && value >= 5 && value <= 1000) {
+    }
+    else if (index == 1 && value >= 5 && value <= 1000) {
         atomic_set(&output_period_ms, static_cast<atomic_val_t>(value));
     }
 }
 #endif
-char command_line[96] = {};
+std::array<char, 96> command_line{};
 std::size_t command_length = 0;
 
-bool commandIs(const char *text, std::size_t length, const char *literal) {
-    return std::strlen(literal) == length && std::memcmp(text, literal, length) == 0;
+std::string_view trimWhitespace(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t");
+    if (first == std::string_view::npos)
+        return {};
+    return text.substr(first, text.find_last_not_of(" \t") - first + 1);
 }
-void applyCommand(const char *line, std::size_t length) {
-    while (length && (line[0] == ' ' || line[0] == '\t')) {
-        ++line;
-        --length;
+
+std::optional<std::uint32_t> parseUint32(std::string_view text) {
+    if (text.empty())
+        return std::nullopt;
+    std::uint32_t value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9')
+            return std::nullopt;
+        const auto digit = static_cast<std::uint32_t>(ch - '0');
+        if (value > (UINT32_MAX - digit) / 10)
+            return std::nullopt;
+        value = value * 10 + digit;
     }
-    while (length && (line[length - 1] == ' ' || line[length - 1] == '\t'))
-        --length;
-    std::size_t equals = 0;
-    while (equals < length && line[equals] != '=')
-        ++equals;
-    if (equals == length)
+    return value;
+}
+
+void applyCommand(std::string_view line) {
+    // Only the outside of a command may be padded. Spaces next to '=' are significant.
+    line = trimWhitespace(line);
+    const auto equals = line.find('=');
+    if (equals == std::string_view::npos)
         return;
-    const char *key = line;
-    const std::size_t key_length = equals;
-    const char *value = line + equals + 1;
-    const std::size_t value_length = length - equals - 1;
-    if (commandIs(key, key_length, "mode")) {
-        if (commandIs(value, value_length, "vofa"))
+    const auto key = line.substr(0, equals);
+    const auto value = line.substr(equals + 1);
+    if (key == "mode") {
+        if (value == "vofa")
             atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Vofa));
-        else if (commandIs(value, value_length, "log"))
+        else if (value == "log")
             atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Log));
-        else if (commandIs(value, value_length, "off"))
+        else if (value == "off")
             atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::Off));
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
-        else if (commandIs(value, value_length, "sirinlink"))
+        else if (value == "sirinlink")
             atomic_set(&output_mode, static_cast<atomic_val_t>(DiagnosticOutput::SirinLink));
 #endif
-        else if (commandIs(value, value_length, "default"))
+        else if (value == "default")
             atomic_set(&output_mode, static_cast<atomic_val_t>(diagnostic_output));
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
         sirin_link.setParameterValue(0, externalMode(currentOutput()));
 #endif
     }
-    else if (commandIs(key, key_length, "period")) {
-        std::uint32_t period = 0;
-        bool valid = value_length > 0;
-        for (std::size_t i = 0; valid && i < value_length; ++i) {
-            if (value[i] < '0' || value[i] > '9') {
-                valid = false;
-                break;
-            }
-            period = period * 10 + static_cast<std::uint32_t>(value[i] - '0');
-            if (period > 1000)
-                valid = false;
-        }
-        if (valid) {
-            const auto clamped = std::clamp<std::uint32_t>(period, 5, 1000);
-            atomic_set(&output_period_ms, static_cast<atomic_val_t>(clamped));
+    else if (key == "period") {
+        const auto period = parseUint32(value);
+        if (!period || *period > 1000)
+            return;
+        const auto clamped = std::max<std::uint32_t>(*period, 5);
+        atomic_set(&output_period_ms, static_cast<atomic_val_t>(clamped));
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
-            sirin_link.setParameterValue(1, clamped);
+        sirin_link.setParameterValue(1, clamped);
 #endif
-        }
     }
 }
+
 void diagnosticEvent(const device *dev, uart_event *event, void *) {
     switch (event->type) {
     case UART_TX_DONE:
@@ -163,45 +170,47 @@ void diagnosticEvent(const device *dev, uart_event *event, void *) {
         k_sem_give(&tx_done);
         break;
     case UART_RX_RDY: {
-        const auto *bytes = event->data.rx.buf + event->data.rx.offset;
+        const auto &rx = event->data.rx;
+        const std::span<const std::uint8_t> bytes{rx.buf + rx.offset, rx.len};
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
         if (currentOutput() == DiagnosticOutput::SirinLink) {
-            (void)sirin_link.feed(bytes, event->data.rx.len);
+            (void)sirin_link.feed(bytes.data(), bytes.size());
             break;
         }
 #endif
-        for (std::size_t i = 0; i < event->data.rx.len; ++i) {
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
             const char byte = static_cast<char>(bytes[i]);
             if (byte == '\r')
                 continue;
             if (byte == '\n') {
-                applyCommand(command_line, command_length);
+                applyCommand({command_line.data(), command_length});
                 command_length = 0;
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
-                if (currentOutput() == DiagnosticOutput::SirinLink && i + 1 < event->data.rx.len) {
-                    (void)sirin_link.feed(bytes + i + 1, event->data.rx.len - (i + 1));
+                if (currentOutput() == DiagnosticOutput::SirinLink && i + 1 < bytes.size()) {
+                    const auto remaining = bytes.subspan(i + 1);
+                    (void)sirin_link.feed(remaining.data(), remaining.size());
                     break;
                 }
 #endif
             }
-            else if (command_length < sizeof(command_line) - 1) {
+            else if (command_length < command_line.size() - 1) {
                 command_line[command_length++] = byte;
             }
         }
         break;
     }
     case UART_RX_BUF_REQUEST:
-        for (unsigned i = 0; i < 2; ++i) {
+        for (std::size_t i = 0; i < rx_buffers.size(); ++i) {
             if (!atomic_test_and_set_bit(&rx_in_use, i)) {
-                if (uart_rx_buf_rsp(dev, rx_buffers[i], sizeof(rx_buffers[i])) < 0)
+                if (uart_rx_buf_rsp(dev, rx_buffers[i].data(), rx_buffers[i].size()) < 0)
                     atomic_clear_bit(&rx_in_use, i);
                 break;
             }
         }
         break;
     case UART_RX_BUF_RELEASED:
-        for (unsigned i = 0; i < 2; ++i) {
-            if (event->data.rx_buf.buf == rx_buffers[i])
+        for (std::size_t i = 0; i < rx_buffers.size(); ++i) {
+            if (event->data.rx_buf.buf == rx_buffers[i].data())
                 atomic_clear_bit(&rx_in_use, i);
         }
         break;
@@ -213,18 +222,10 @@ void diagnosticEvent(const device *dev, uart_event *event, void *) {
     }
 }
 
-bool enqueueWire(const std::uint8_t *bytes, std::size_t size) {
-    Packet packet{};
-    if (size > sizeof(packet.data)) {
-        atomic_inc(&dropped_packets);
-        return false;
-    }
-    packet.size = size;
-    packet.wire = true;
-    std::memcpy(packet.data, bytes, size);
-    // SirinLink Response frames (kind == 1: wire[2]=0xA5, wire[3]=0x02, wire[4]=1)
-    // use a dedicated priority queue so high-rate telemetry cannot starve HELLO/QOS/LIST.
-    const bool is_response = size >= 5 && bytes[2] == 0xA5 && bytes[3] == 0x02 && bytes[4] == 1;
+bool enqueuePacket(const Packet &packet) {
+    // SirinLink V2 responses use the priority queue so telemetry cannot starve HELLO/QOS/LIST.
+    const auto &bytes = packet.data;
+    const bool is_response = packet.wire && packet.size >= 5 && bytes[2] == 0xA5 && bytes[3] == 0x02 && bytes[4] == 1;
     k_msgq *queue = is_response ? &control_queue : &diagnostic_queue;
     if (k_msgq_put(queue, &packet, K_NO_WAIT) != 0) {
         atomic_inc(&dropped_packets);
@@ -233,34 +234,58 @@ bool enqueueWire(const std::uint8_t *bytes, std::size_t size) {
     k_sem_give(&tx_ready);
     return true;
 }
+
+bool enqueue(std::span<const std::uint8_t> bytes, bool wire = false) {
+    Packet packet{};
+    if (bytes.size() > packet.data.size()) {
+        atomic_inc(&dropped_packets);
+        return false;
+    }
+    packet.size = static_cast<std::uint16_t>(bytes.size());
+    packet.wire = wire;
+    std::copy(bytes.begin(), bytes.end(), packet.data.begin());
+    return enqueuePacket(packet);
+}
+
 #if defined(CONFIG_SKYWALKER_SIRIN_LINK)
 bool sendWire(const std::uint8_t *wire, std::size_t size, void *) {
-    return enqueueWire(wire, size);
+    return enqueue({wire, size}, true);
 }
 #endif
 
-bool enqueue(const std::uint8_t *bytes, std::size_t size) {
-    Packet packet{};
-    if (size > sizeof(packet.data)) {
-        atomic_inc(&dropped_packets);
-        return false;
-    }
-    packet.size = size;
-    std::memcpy(packet.data, bytes, size);
-    if (k_msgq_put(&diagnostic_queue, &packet, K_NO_WAIT) != 0) {
-        atomic_inc(&dropped_packets);
-        return false;
-    }
-    k_sem_give(&tx_ready);
-    return true;
+void encodeFloatLe(std::span<std::uint8_t> dst, float value) {
+    static_assert(sizeof(float) == 4);
+    sys_put_le32(std::bit_cast<std::uint32_t>(value), dst.data());
 }
+
+template <std::size_t N, std::size_t Extra = 0>
+Packet encodeVofaFrame(const std::array<float, N> &values, const std::array<float, Extra> &extension = {},
+                       bool extended = false) {
+    static_assert((N + Extra + 1) * sizeof(float) <= Packet{}.data.size());
+    Packet packet{};
+    std::span<std::uint8_t> dst{packet.data};
+    for (const float value : values) {
+        encodeFloatLe(dst, value);
+        dst = dst.subspan(sizeof(float));
+    }
+    if (extended) {
+        for (const float value : extension) {
+            encodeFloatLe(dst, value);
+            dst = dst.subspan(sizeof(float));
+        }
+    }
+    sys_put_le32(0x7f800000, dst.data());
+    packet.size = static_cast<std::uint16_t>((N + (extended ? Extra : 0) + 1) * sizeof(float));
+    return packet;
+}
+
 int textOutput(std::uint8_t *bytes, std::size_t size, void *) {
     if (textEnabled())
-        enqueue(bytes, size);
-    return size;
+        enqueue({bytes, size});
+    return static_cast<int>(size);
 }
-std::uint8_t log_buffer[192];
-LOG_OUTPUT_DEFINE(diagnostic_log_output, textOutput, log_buffer, sizeof(log_buffer));
+std::array<std::uint8_t, 192> log_buffer;
+LOG_OUTPUT_DEFINE(diagnostic_log_output, textOutput, log_buffer.data(), log_buffer.size());
 void processLog(const log_backend *, log_msg_generic *message) {
     if (textEnabled())
         log_output_msg_process(&diagnostic_log_output, &message->log,
@@ -286,7 +311,7 @@ bool armRx() {
     // UART_RX_BUF_REQUEST synchronously inside uart_rx_enable(), so leaving
     // bit 0 clear causes both active and next DMA buffers to alias rx_buffers[0].
     atomic_set(&rx_in_use, BIT(0));
-    const int rx = uart_rx_enable(diagnostic_uart, rx_buffers[0], sizeof(rx_buffers[0]), 1000);
+    const int rx = uart_rx_enable(diagnostic_uart, rx_buffers[0].data(), rx_buffers[0].size(), 1000);
     if (rx == 0 || rx == -EBUSY)
         return true;
     atomic_clear(&rx_in_use);
@@ -323,8 +348,8 @@ void outputTask(void *, void *, void *) {
             (packet.wire || (mode != DiagnosticOutput::Off && mode != DiagnosticOutput::SirinLink))) {
             if (async_tx) {
                 k_sem_reset(&tx_done);
-                std::memcpy(tx_buffer, packet.data, packet.size);
-                const int started = uart_tx(diagnostic_uart, tx_buffer, packet.size, SYS_FOREVER_US);
+                std::copy_n(packet.data.begin(), packet.size, tx_buffer.begin());
+                const int started = uart_tx(diagnostic_uart, tx_buffer.data(), packet.size, SYS_FOREVER_US);
                 if (started == 0) {
                     if (k_sem_take(&tx_done, K_MSEC(250)) != 0) {
                         (void)uart_tx_abort(diagnostic_uart);
@@ -354,17 +379,20 @@ K_THREAD_DEFINE(diagnostic_worker, 2048, outputTask, nullptr, nullptr, nullptr, 
 template <typename... Args> void textLine(const char *format, Args... args) {
     if (!textEnabled())
         return;
-    char line[192];
-    const int length = snprintk(line, sizeof(line), format, args...);
-    if (length > 0)
-        enqueue(reinterpret_cast<const std::uint8_t *>(line), std::min<std::size_t>(length, sizeof(line) - 1));
+    std::array<char, 192> line;
+    const int length = snprintk(line.data(), line.size(), format, args...);
+    if (length > 0) {
+        const auto size = std::min<std::size_t>(length, line.size() - 1);
+        enqueue({reinterpret_cast<const std::uint8_t *>(line.data()), size});
+    }
 }
 } // namespace
 
 namespace skywalker::robotics::vehicle {
 int Diagnostics::start(const char *application, const char *role, const char *limits) {
     application_ = application;
-    textLine("app=%s role=%s source=%s protocol=4\n", application, role, SKYWALKER_SOURCE_VERSION);
+    textLine("app=%s role=%s vehicle=%s source=%s protocol=4\n", application, role, vehicle_name,
+             SKYWALKER_SOURCE_VERSION);
     textLine("hardware=%s calibration=%s uart=%s baud=%u\n", hardware_revision, calibration_revision,
              diagnostic_uart->name, diagnostic_baudrate);
     textLine("%s", "resources: diagnostic=UART7/PE8-TX,PE7-RX; remote=UART5/PD2; see installed overlays\n");
@@ -402,44 +430,28 @@ void Diagnostics::status(const DiagnosticStatus &sample) {
     const auto dropped = static_cast<std::uint32_t>(atomic_get(&dropped_packets));
     if (mode == DiagnosticOutput::Vofa) {
         const auto time = static_cast<std::uint32_t>(now);
-        const float values[] = {1,
-                                float(sequence_ & 0xffff),
-                                float(sequence_ >> 16),
-                                float(time & 0xffff),
-                                float(time >> 16),
-                                float(unsigned(sample.reason)),
-                                float(sample.valid),
-                                float(sample.enabled),
-                                sample.target,
-                                sample.valid ? sample.feedback : std::numeric_limits<float>::quiet_NaN(),
-                                sample.age_ms == UINT32_MAX ? -1.0f : float(sample.age_ms),
-                                sample.dt_us,
-                                sample.effort,
-                                sample.detail,
-                                float(sample.error ? sample.error : first_error_),
-                                float(dropped & 0xffff),
-                                float(dropped >> 16),
-                                sample.extra0,
-                                sample.extra1};
-        std::uint8_t bytes[sizeof(values) + sizeof(sample.extension) + 4];
-        static_assert(sizeof(float) == 4);
-        static_assert(sizeof(bytes) <= sizeof(Packet{}.data));
-        for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
-            std::uint32_t bits;
-            std::memcpy(&bits, &values[i], sizeof(bits));
-            sys_put_le32(bits, bytes + 4 * i);
-        }
-        std::size_t size = sizeof(values);
-        if (sample.extended) {
-            for (const float value : sample.extension) {
-                std::uint32_t bits;
-                std::memcpy(&bits, &value, sizeof(bits));
-                sys_put_le32(bits, bytes + size);
-                size += sizeof(float);
-            }
-        }
-        sys_put_le32(0x7f800000, bytes + size);
-        enqueue(bytes, size + 4);
+        const std::array<float, 19> values{
+            1,
+            float(sequence_ & 0xffff),
+            float(sequence_ >> 16),
+            float(time & 0xffff),
+            float(time >> 16),
+            float(unsigned(sample.reason)),
+            float(sample.valid),
+            float(sample.enabled),
+            sample.target,
+            sample.valid ? sample.feedback : std::numeric_limits<float>::quiet_NaN(),
+            sample.age_ms == UINT32_MAX ? -1.0f : float(sample.age_ms),
+            sample.dt_us,
+            sample.effort,
+            sample.detail,
+            float(sample.error ? sample.error : first_error_),
+            float(dropped & 0xffff),
+            float(dropped >> 16),
+            sample.extra0,
+            sample.extra1
+        };
+        enqueuePacket(encodeVofaFrame(values, sample.extension, sample.extended));
     }
     else if (changed || now >= next_log_ms_) {
         next_log_ms_ = now + 1000;
@@ -488,16 +500,8 @@ bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample) {
     values[30] = sample.max_dt_us;
     values[31] = float(sample.events);
     if (mode == DiagnosticOutput::Vofa) {
-        std::uint8_t bytes[32 * sizeof(float) + 4];
-        static_assert(sizeof(float) == 4);
-        static_assert(sizeof(bytes) == 132 && sizeof(bytes) <= sizeof(Packet{}.data));
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            std::uint32_t bits;
-            std::memcpy(&bits, &values[i], sizeof(bits));
-            sys_put_le32(bits, bytes + sizeof(float) * i);
-        }
-        sys_put_le32(0x7f800000, bytes + sizeof(float) * values.size());
-        return enqueue(bytes, sizeof(bytes));
+        static_assert((values.size() + 1) * sizeof(float) == 132);
+        return enqueuePacket(encodeVofaFrame(values));
     }
     else {
         for (std::size_t i = 0; i + 2 < values.size(); i += 3)

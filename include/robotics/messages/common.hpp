@@ -14,6 +14,12 @@ struct MessageStamp {
     // 时间戳和消息内容是否可用。
     bool valid = false;
 };
+inline std::uint32_t ageMs(const MessageStamp &stamp, std::uint64_t now_ms) noexcept {
+    if (!stamp.valid || now_ms < stamp.timestamp_ms)
+        return UINT32_MAX;
+    const auto age = now_ms - stamp.timestamp_ms;
+    return age > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(age);
+}
 inline bool isFresh(const MessageStamp &s, std::uint64_t now_ms, std::uint32_t timeout_ms) {
     return s.valid && now_ms >= s.timestamp_ms && now_ms - s.timestamp_ms <= timeout_ms;
 }

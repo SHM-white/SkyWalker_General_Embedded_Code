@@ -154,6 +154,24 @@ config SKYWALKER_LIB_ROBOTICS
     depends on CPP
     select SKYWALKER_LIB_CONTROL
 
+choice SKYWALKER_VEHICLE_PROFILE
+    prompt "Active vehicle calibration profile"
+    depends on SKYWALKER_LIB_ROBOTICS
+    default SKYWALKER_VEHICLE_SENTRY
+
+config SKYWALKER_VEHICLE_SENTRY
+    bool "Sentry dual-yaw swerve robot (installed baseline)"
+
+config SKYWALKER_VEHICLE_TEMPLATE
+    bool "Template robot profile (unconfirmed starter calibration)"
+
+endchoice
+
+# Additional profiles provide profiles::kCustomCalibration in this header.
+config SKYWALKER_VEHICLE_PROFILE_HEADER
+    string
+    depends on SKYWALKER_LIB_ROBOTICS && !SKYWALKER_VEHICLE_SENTRY && !SKYWALKER_VEHICLE_TEMPLATE
+
 config SKYWALKER_VEHICLE_DIAGNOSTICS
     bool "Installed vehicle diagnostic UART backend"
     depends on SKYWALKER_LIB_ROBOTICS && SERIAL && LOG
