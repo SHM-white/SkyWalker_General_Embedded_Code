@@ -1,130 +1,140 @@
 # 云台单轴与本地执行：接口与调用参考
 
-源码核对基线：`dd3f673`（2026-11-15）。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
+> **定位**：封装云台机械单轴限位/目标会话（`GimbalAxis`）与双轴执行调度（`GimbalExecutor`），独立计算 Yaw/Pitch 力矩或电流暂存，由应用统一提交物理 CAN 总线。  
+> **头文件 / 命名空间**：`include/robotics/gimbal/{gimbal_axis,gimbal_executor}.hpp`（`skywalker::robotics`）。  
+> **Kconfig / 线程边界**：`CONFIG_SKYWALKER_ROBOTICS_GIMBAL=y`（依赖 `SKYWALKER_LIB_ROBOTICS && SKYWALKER_LIB_MOTOR_CONTROL`）；单一执行线程拥有全部状态，电机对象与 `motor::Group` 须长于执行器寿命，执行器不拥有、不启动、不提交任何 CAN 控制器。  
+> **核心单位与约定**：角度 rad（编码器坐标）、角速度 rad/s、加速度 rad/s²、时间 `now_us`（µs）与 `dt_s`（s）；两轴反馈与数学有效性各自独立，单轴缺反馈仅作废本轴输出，不阻塞另一轴。
 
-机械单轴保存目标；公开双轴 GimbalExecutor 独立计算两轴并由应用统一提交总线。
+## 生命周期与每周期执行路由
 
-**接入状态：已有代码。** 正式云台已装配双轴与惯性适配框架，真实接线与安装确认默认关闭。
+```mermaid
+flowchart TD
+    Init["应用 attach 电机并 CanBus::start()"] --> Begin["GimbalExecutor::begin()<br/>校验并配置两轴 PositionMotor（不使能）"]
+    Begin --> Tick["周期调用 GimbalExecutor::update(inputs, now_us)"]
+    Tick --> Gate{"transport_ready & 命令/来源/许可新鲜<br/>& 非急停 & dt <= max_cycle_us？"}
+    Gate -->|"否"| Susp["withdraw() / suspend()<br/>禁用 Group、丢弃累计目标与历史"]
+    Gate -->|"是"| RouteY{"Yaw 目标通道优先级"}
+    RouteY -->|"yaw_direct.valid"| YDir["GimbalAxis::updateExternalVelocity()"]
+    RouteY -->|"yaw_trajectory 有效且新鲜"| YTraj["GimbalAxis::updateTrajectory()"]
+    RouteY -->|"常规命令"| YCmd["GimbalAxis::update(AxisCommand)"]
+    Gate -->|"是"| RouteP{"Pitch 目标通道"}
+    RouteP -->|"pitch_direct.valid"| PDir["GimbalAxis::updateExternalVelocity()"]
+    RouteP -->|"常规命令"| PCmd["GimbalAxis::update(AxisCommand)"]
+    YDir --> Commit["应用统一调用 yaw_bus.commit() / pitch_bus.commit()"]
+    YTraj --> Commit
+    YCmd --> Commit
+    PDir --> Commit
+    PCmd --> Commit
+    Susp --> Commit
+```
 
-## 职责与关联
-
-GimbalAxis 管机械范围与目标，PositionMotor 管本轴反馈计算；GimbalExecutor 管新鲜输入/许可和双轴调用，不持有 CAN。
-
-输入 / 依赖：[VelocityMotor / PositionMotor 硬件闭环](motor-control.md)、[命令仲裁与后台服务](command.md)
-
-消费者：[双主控应用与执行器](application.md)、[头部惯性云台适配](inertial.md)、[大 Yaw 回中与独立速度环](big-yaw.md)、[摩擦轮与拨盘发射执行](shooter.md)
+- **输入 / 依赖**：[PositionMotor 硬件闭环](motor-control.md)、[命令仲裁与后台服务](command.md)
+- **消费者**：[双主控应用](application.md)、[头部惯性适配](inertial.md)、[双 Yaw 分配](big-yaw.md)、[发射执行](shooter.md)
 
 ## 接口契约
 
-### 1. int GimbalAxis::validate() const; int GimbalAxis::begin(); Status GimbalAxis::poll(uint64_t now_ms)
+### 1. `GimbalAxis` 生命周期与查询
 
 ```cpp
-int GimbalAxis::validate() const; int GimbalAxis::begin(); Status GimbalAxis::poll(uint64_t now_ms)
+GimbalAxis(motor::Motor &drive, const control::PositionMotor::Config &position_config, const GimbalAxisConfig &config);
+int GimbalAxis::validate() const;
+int GimbalAxis::begin();
+GimbalAxis::Status GimbalAxis::poll(std::uint64_t now_ms);
+int GimbalAxis::reset();
+void GimbalAxis::withdraw();
+int GimbalAxis::reseedTargetFromFeedback();
 ```
 
-begin 配置；poll 观测反馈/配置允许的参考，Status 仅 feedback_healthy/error，无 ready_for_enable。
+头文件：[gimbal_axis.hpp](../../include/robotics/gimbal/gimbal_axis.hpp)。管理 `AxisTopology::{Continuous, Limited}` 机械范围、`AxisReferenceInit::{Preserve, CalibratedFeedback}` 参考初始化、可选超前角保护 `max_lead_rad` 及 `PositionMotor` 闭环实例。
 
-**返回 / 输出：** 0 为接受/配置成功；实际状态单独观测。
-
-**线程 / 时序：** 单一执行线程拥有状态；对象与引用须覆盖 worker 生命周期。
-
-**错误 / 边界：** 非法输入/配置返回负 errno；普通设备等待不拒绝合法目标。
-
-### 2. int GimbalAxis::reset(); int GimbalAxis::update(const AxisCommand &, SafetyAction, float dt_s); int updateRate(float rate_rad_s, float dt_s)
-
-```cpp
-int GimbalAxis::reset(); int GimbalAxis::update(const AxisCommand &, SafetyAction, float dt_s); int updateRate(float rate_rad_s, float dt_s)
-```
-
-明确 Hold/reset 获取本轴目标；Rate 时间轴不因驱动离线重置，机械限位保留。
-
-| 参数 | 含义与边界 |
+| 接口 | 语义与边界 |
 | --- | --- |
-| `dt_s` | 实际 s |
-| `action` | 业务授权动作；不能代替 Motor disable |
+| `begin()` | 在 `CanBus::start()` 后配置底层 `PositionMotor`，绝不自动使能电机。 |
+| `poll(now_ms)` | 观测电机快照健康度与参考准备状态，返回 `Status{feedback_healthy, error}`；仅在显式配置 `CalibratedFeedback` 且轴禁用时允许重播种有限轴参考。 |
+| `reset()` | 从新鲜反馈重置控制历史与软件目标角，绝不重定义驱动编码器原点。 |
+| `withdraw()` | 显式撤权：清空累计目标、控制历史与暂存输出，下次 Rate/Hold 会话从实测重新播种，不残留延迟动作。 |
+| `reseedTargetFromFeedback()` | 丢弃累计超前角并用当前新鲜反馈重新播种软件目标（如越过制动包络或进入扫描时）。返回 `0`、`-EACCES`（未配置）、`-EAGAIN`（反馈暂不可用）、`-ENODATA`（无参考）或 `-EINVAL`。 |
 
-**返回 / 输出：** 0 为接受/配置成功；实际状态单独观测。
-
-**线程 / 时序：** 单一执行线程拥有状态；对象与引用须覆盖 worker 生命周期。
-
-**错误 / 边界：** 非法输入/配置返回负 errno；普通设备等待不拒绝合法目标。
-
-### 3. GimbalExecutor(Motor &yaw, Motor &pitch, Group &, const PositionMotor::Config &, const GimbalAxisConfig &, const PositionMotor::Config &, const GimbalAxisConfig &, const Config &); int begin()
+### 2. `GimbalAxis` 周期更新与诊断
 
 ```cpp
-GimbalExecutor(Motor &yaw, Motor &pitch, Group &, const PositionMotor::Config &, const GimbalAxisConfig &, const PositionMotor::Config &, const GimbalAxisConfig &, const Config &); int begin()
+int GimbalAxis::update(const AxisCommand &command, SafetyAction action, float dt_s);
+int GimbalAxis::updateRate(float rate_rad_s, float dt_s);
+int GimbalAxis::updateTrajectory(const GimbalJointTrajectory &trajectory, SafetyAction action, float dt_s);
+int GimbalAxis::updateExternalVelocity(const control::PositionMotor::ExternalVelocityInput &input, bool limit_clamped, SafetyAction action, float dt_s);
+double GimbalAxis::targetAngleRad() const;
+control::PositionMotor::Telemetry GimbalAxis::telemetry() const;
+const GimbalAxis::TargetStatus &GimbalAxis::targetStatus() const;
 ```
 
-注入长期存活两轴与配置；应用先 attach/start。
-
-**返回 / 输出：** 0 为接受/配置成功；实际状态单独观测。
-
-**线程 / 时序：** 单一执行线程拥有状态；对象与引用须覆盖 worker 生命周期。
-
-**错误 / 边界：** 非法输入/配置返回负 errno；普通设备等待不拒绝合法目标。
-
-### 4. RunStatus GimbalExecutor::update(const GimbalExecutionInputs &, core::TimeUs now_us); RunStatus suspend(core::TimeUs, WaitReason, int error = 0, bool blocked = false)
-
-```cpp
-RunStatus GimbalExecutor::update(const GimbalExecutionInputs &, core::TimeUs now_us); RunStatus suspend(core::TimeUs, WaitReason, int error = 0, bool blocked = false)
-```
-
-source_stamp/permission 与命令分别过期；yaw_output_valid/pitch_output_valid 分别声明数学输入是否足够。update 不 commit CAN。
-
-| 参数 | 含义与边界 |
+| 通道 | 适用场景与行为 |
 | --- | --- |
-| `now_us` | 单调本地 µs |
-| `inputs.command` / `source_stamp` / `permission` | 仲裁命令、原始生产时间与机构许可 |
-| `inputs.yaw_trajectory` | 分配器给出的小 Yaw 关节位置/速率/加速度轨迹；有效且新鲜时本周期接管 Yaw 目标 |
-| `inputs.yaw_use_rate_reference` / `pitch_use_rate_reference` | 仅在本周期该轴确实由有效 Active Rate 命令驱动时置位，用于把已执行参考速度送入位置环前馈 |
-| `inputs.yaw_restart_rate_session` / `pitch_restart_rate_session` | 来源切换/恢复时重建 Rate 会话：丢弃旧目标、从实测播种，本周期不积分也不前馈 |
-| `inputs.transport_ready` / `emergency_stop` / `clear_estop` | 总线就绪与急停输入；急停输入必须先释放再清锁存 |
+| `update()` / `updateRate()` | 常规位置/速率/保持模式；`AxisCommand::use_rate_reference` 请求把实际积分参考速度送入位置环速度前馈（仅 Active + Rate 且未被软限位/超前角截断时生效，结果见 `TargetStatus::reference_accepted`）；`restart_rate_session` 丢弃旧目标从实测播种，本周期不积分不前馈（原因记录于 `AxisRestartReason`）。 |
+| `updateTrajectory()` | 消费双 Yaw 分配器输出的编码器坐标绝对轨迹 `GimbalJointTrajectory{valid, position_rad, rate_rad_s, acceleration_rad_s2, stamp}`；不做速率积分，施加软限位与可选超前保护，被拒周期不会遗留延迟目标债务。 |
+| `updateExternalVelocity()` | 直接驱动 `PositionMotor::updateExternalVelocity()`（例如头部 CAN IMU 视觉外环直驱速度内环），绕过编码器位置外环。 |
 
-**返回 / 输出：** RunStatus 值副本，生产 stamp、requested 与各轴统计。
+### 3. `GimbalExecutor` 构造、`begin()`、`update()`、`suspend()`
 
-**线程 / 时序：** 单一执行线程拥有状态；对象与引用须覆盖 worker 生命周期。
+```cpp
+GimbalExecutor(motor::Motor &yaw_drive, motor::Motor &pitch_drive, motor::Group &group, const control::PositionMotor::Config &yaw_motor, const GimbalAxisConfig &yaw_axis, const control::PositionMotor::Config &pitch_motor, const GimbalAxisConfig &pitch_axis, const Config &config);
+[[nodiscard]] int GimbalExecutor::begin();
+RunStatus GimbalExecutor::update(const GimbalExecutionInputs &inputs, core::TimeUs now_us);
+RunStatus GimbalExecutor::suspend(core::TimeUs now_us, WaitReason reason, int error = 0, bool blocked = false);
+```
 
-**错误 / 边界：** 非法输入/配置返回负 errno；普通设备等待不拒绝合法目标。
+头文件：[gimbal_executor.hpp](../../include/robotics/gimbal/gimbal_executor.hpp)。`GimbalExecutionInputs` 汇总单周期所有执行输入：
+
+| 输入字段 | 含义与边界 |
+| --- | --- |
+| `command` / `source_stamp` / `permission` | 仲裁命令、原始来源生产时间戳与裁判许可；三者分别检查超时（默认 `command_timeout_ms=100`、`source_timeout_us=100000`、`permission_timeout_ms=300`、`max_cycle_us=20000`）。 |
+| `yaw_direct` / `pitch_direct` | `DirectAxisCommand{valid, limit_clamped, ExternalVelocityInput}`；有效时走 `updateExternalVelocity()` 直驱路径（优先级高于 `yaw_trajectory` 与常规 `command`）。 |
+| `yaw_trajectory` | 分配器产生的小 Yaw 编码器轨迹；有效且新鲜时本周期接管 Yaw 目标，Pitch 保持常规或 `pitch_direct` 通道。 |
+| `yaw_output_valid` / `pitch_output_valid` | 独立声明两轴数学输入是否完整；单轴为 `false` 仅作废该轴暂存输出。 |
+| `yaw_use_rate_reference` / `pitch_use_rate_reference` | 视觉 Rate 桥接前馈开关；默认 `false`。 |
+| `yaw_restart_rate_session` / `pitch_restart_rate_session` | 来源切换或恢复时重建对应轴 Rate 会话；重启事件内部锁存至对应轴实际执行输出才消费。 |
+| `transport_ready` / `emergency_stop` / `clear_estop` | 总线就绪与急停控制；须先释放 `emergency_stop` 再置位 `clear_estop` 清除锁存。 |
+
+### 4. `GimbalExecutor` 诊断与重播种接口
+
+```cpp
+double GimbalExecutor::yawTargetRad() const;
+double GimbalExecutor::pitchTargetRad() const;
+control::PositionMotor::Telemetry GimbalExecutor::yawTelemetry() const;
+control::PositionMotor::Telemetry GimbalExecutor::pitchTelemetry() const;
+int GimbalExecutor::reseedYawTarget();
+int GimbalExecutor::reseedPitchTarget();
+const GimbalAxis::TargetStatus &GimbalExecutor::yawTargetDiagnostics() const;
+const GimbalAxis::TargetStatus &GimbalExecutor::pitchTargetDiagnostics() const;
+const RunStatus &GimbalExecutor::status() const;
+```
+
+上述只读查询与重播种方法仅限执行线程调用。
 
 ## 调用示例
 
-### 两轴持续更新，共享总线统一发布
+### 双轴执行与跨物理 CAN 统一提交
 
 ```cpp
-const auto status = executor.update(inputs, now_us);
-const auto published = bus.commit();
-// 若两轴跨物理 CAN，另一总线仍独立 commit；状态用于诊断。
+const auto status = gimbal.update(gimbal_inputs, tick.now_us);
+// 正式哨兵中：小 Yaw 与发射机构共用 CAN1，Pitch 独占 CAN2。
+// 所有机构完成 stage 后，每条已启动物理总线各提交一次。
+const auto yaw_tx = yaw_bus.commit();
+const auto pitch_tx = pitch_bus.commit();
+(void)status;
+(void)yaw_tx;
+(void)pitch_tx;
 ```
-
-应用周期片段，构造与实物配置以链接源码为准。
-
-## 调用顺序
-
-1. 确定 Continuous/Limited 和可信机械参考。
-2. 应用 attach/start，axis/executor.begin 配置。
-3. 每周期从真实新鲜输入持续更新目标。
-4. 本轴缺反馈只作废本轴 computed effort，其他轴继续。
-5. 每物理 CAN 周期末一次 commit；真实停止由 suspend/disable 处理。
 
 ## 配置与使用边界
 
-| 配置项 | 作用与前提 |
-| --- | --- |
-| `GimbalAxisConfig` | Continuous/Limited、机械范围、max_rate、hold_on_zero_rate、Preserve/CalibratedFeedback。 |
-| `GimbalExecutor::Config` | 来源/命令 100 ms、许可 300 ms、周期 20 ms；所有 stamp 保留原时刻。 |
-
-- 世界姿态须先经惯性适配，不能直接送编码器角。
-- reset 是业务目标/历史操作，不是电机恢复时重采原点。
-- 软件停止报告不能替代机械停止测量。
+- **机械限位与世界坐标**：世界姿态目标须先经 [头部惯性适配](inertial.md) 或 [双 Yaw 分配](big-yaw.md) 转换，不可直接把世界角写入编码器轴。
+- **标定确认**：默认 `kSentryCalibration.confirmations.connections` 为 `true`，但实车更换机构、重新装机或变更零点后仍须在台架复测小 Yaw 端点与 Pitch 限位。
+- **`reset()` 与电机恢复**：`reset()` / `reseed*Target()` 只重置软件控制目标，绝不改写底层编码器零点；软件停止状态不可替代物理停转测量。
 
 ## 正文与源码
 
-- [executors.md](../modules/robotics/executors.md)
-- [README.md](../../samples/robotics/gimbal_control/README.md)
-
-- [gimbal_axis.hpp](../../include/robotics/gimbal/gimbal_axis.hpp)
-- [gimbal_executor.hpp](../../include/robotics/gimbal/gimbal_executor.hpp)
-- [gimbal_axis.cpp](../../lib/robotics/gimbal_axis.cpp)
-- [gimbal_executor.cpp](../../lib/robotics/gimbal_executor.cpp)
+- [执行器架构](../modules/robotics/executors.md) · [单轴云台样例](../../samples/robotics/gimbal_control/README.md)
+- [gimbal_axis.hpp](../../include/robotics/gimbal/gimbal_axis.hpp) · [gimbal_executor.hpp](../../include/robotics/gimbal/gimbal_executor.hpp)
+- [gimbal_axis.cpp](../../lib/robotics/gimbal_axis.cpp) · [gimbal_executor.cpp](../../lib/robotics/gimbal_executor.cpp)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)

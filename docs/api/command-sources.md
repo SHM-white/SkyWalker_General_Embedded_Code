@@ -1,229 +1,163 @@
 # 来源适配与手动映射：接口与调用参考
 
-源码核对基线：`dd3f673`（2026-11-15）。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
-
-把接收器快照接到固定 Operator/Aim/Navigation 角色；裁判单独作为 Permission，保留原始时间与诊断。
-
-**接入状态：已有代码。** 注册来源与后台服务已实现；正式云台注册 Remote、Vision、Navigation 并绑定板间裁判许可，底盘不创建 CommandManager。所有来源都保留原输入年龄。
+> **定位**：定义 `ICommandSource` / `IPermissionSource` 扩展契约、五种内置接收器适配器、遥控状态机 `RcControlAdapter` 与归一化映射器 `ManualCommandMapper`。  
+> **头文件 / 命名空间**：`include/robotics/command/{command_source,receiver_sources,rc_control_adapter,manual_command_mapper}.hpp`（`skywalker::robotics`）。  
+> **Kconfig / 线程边界**：按适配器分别依赖 `CONFIG_SKYWALKER_REMOTE_RECEIVER` / `VISION_RECEIVER` / `NAVIGATION_RECEIVER` / `REFEREE` / `INTERBOARD_ENDPOINT`；所有源与接收器须静态存活，`start()` 由启动线程调用一次，`sample()` 与 `nextOperatorFrame()` 仅由 `CommandManager` 后台线程独占调用；`RcControlAdapter` 由单应用线程拥有。  
+> **核心单位与约定**：保留源原始生产时间戳，不以读取时刻覆盖；`ManualCommandMapper` 输出 `[-1, 1]` 归一化意图，限速与许可交由 `CommandArbiter` 施加。
 
 ## 职责与关联
 
-ICommandSource/IPermissionSource 是扩展入口；内置 RemoteSource、VisionSource、NavigationSource、RefereePermissionSource 与 InterBoardRefereeSource 适配接收器。ManualCommandMapper 把遥控值变成归一化操作意图，不输出电机电流。
-
-输入 / 依赖：[DR16 遥控输入](remote.md)、[视觉链路与 AB 协议](vision.md)、[裁判许可与功率预算](referee.md)
-
-消费者：[命令仲裁与后台服务](command.md)
+- **输入 / 依赖**：[DR16 遥控](remote.md)、[视觉链路](vision.md)、[裁判许可](referee.md)、[双主控板间通信](interboard.md)
+- **消费者**：[命令仲裁与后台服务](command.md)、[双主控应用](application.md)
 
 ## 接口契约
 
-### 1. `role()` / `start()` / `sample()`
+### 1. `ICommandSource`、`IPermissionSource` 与 `sourceStamp()`
 
 ```cpp
 virtual SourceRole ICommandSource::role() const = 0;
 virtual int ICommandSource::start() = 0;
-virtual int ICommandSource::sample(SourceSample &out) = 0
-```
+virtual int ICommandSource::sample(SourceSample &out) = 0;
+virtual int ICommandSource::nextOperatorFrame(RemoteState &out);
 
-输入扩展接口。role 固定为 Operator、Aim 或 Navigation；SourceValue 是 RemoteState、Measurement<AimCommand> 或 navigation::Command 的 variant，必须和角色相匹配。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `out` | 0 时写完整 value 与 diagnostics；value 即使离线/无效也应完整写出 |
-
-**返回 / 输出：** start：0 已调度；sample：0 更新缓存、-EAGAIN 保留上次缓存、其他负值清空该来源有效值。
-
-**线程 / 时序：** startup owner 只调用一次 start；只有 manager worker 调用 sample；采样应有界、不等待 I/O。
-
-**错误 / 边界：** 角色/variant 不匹配由 manager 视为 -EINVAL；其他错误进入诊断，不能留旧值继续有效。
-
-### 2. `start()` / `sample()`
-
-```cpp
 virtual int IPermissionSource::start() = 0;
-virtual int IPermissionSource::sample(std::uint64_t now_ms, RefereeState &out, SourceDiagnostics &diagnostics) = 0
+virtual int IPermissionSource::sample(std::uint64_t now_ms, RefereeState &out, SourceDiagnostics &diagnostics) = 0;
+
+core::Stamp sourceStamp(const CommandSnapshot &frame, ControlSource source);
 ```
 
-单独的许可约束接口；不占据 Operator/Aim/Navigation 来源槽。
+头文件：[command_source.hpp](../../include/robotics/command/command_source.hpp)。`SourceRole` 固定为 `Operator`、`Aim` 或 `Navigation`，对应 `SourceValue` variant 中的 `RemoteState`、`core::Measurement<AimCommand>` 或 `navigation::Command`。
 
-| 参数 | 含义与边界 |
+| 契约项 | 行为与错误语义 |
 | --- | --- |
-| `now_ms` | manager 的本机当前 ms，供接收轮询和过期判断 |
-| `out` | 完整裁判快照，保留字段时间 |
-| `diagnostics` | error、sample_error、state 与可用丢包计数 |
+| `sample()` 返回值 | `0`：写入完整样本（即使离线/无效也须完整写出）并替换缓存；`-EAGAIN`：保留上次缓存并记录 `sample_error=-EAGAIN`；其他负值：清空该源有效缓存。role 与 variant 不匹配被 `CommandManager` 视为 `-EINVAL`。 |
+| `nextOperatorFrame()` | 可选的完整帧事件队列接口，默认返回 `-ENOTSUP`（仅快照源）。仅 `CommandManager` 后台线程每轮最多消费 32 帧；无新帧返回 `-EAGAIN`；其他错误立即撤销当前鼠标发射意图。 |
+| `sourceStamp()` | 按实际选中的 `ControlSource` 取出对应生产时间戳（`Remote/KeyboardMouse` 取遥控原始戳、`Vision` 取 `selected_vision.stamp`、`Autonomous` 取导航戳、`LocalBehavior` 取 `decision.local_gimbal_stamp`），绝不借用仲裁时刻。 |
 
-**返回 / 输出：** 0 更新、-EAGAIN 保留、其他负值使许可缓存失效。
-
-**线程 / 时序：** start 单次；sample 只有 manager worker 所有。
-
-**错误 / 边界：** 没有绑定许可来源不单独导致 start 失败；合法离线数据可返回 0，由仲裁按原始 stamp 决定。
-
-### 3. `RemoteSource()` / `start()` / `sample()`
+### 2. 内置命令来源：`RemoteSource` / `VisionSource` / `NavigationSource`
 
 ```cpp
 explicit RemoteSource(communication::RemoteReceiver &receiver);
-int RemoteSource::start();
-int RemoteSource::sample(SourceSample &out)
-```
+int RemoteSource::start() override;
+int RemoteSource::sample(SourceSample &out) override;
+int RemoteSource::nextOperatorFrame(RemoteState &out) override;
 
-固定 Operator；start 转发 receiver.start，sample 拷贝 RemoteState、UART 状态与 dropped 诊断。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `receiver` | 静态遥控接收器；不要先手动启动 |
-| `out` | variant 中的 RemoteState 与同次接收诊断 |
-
-**返回 / 输出：** start 透传；sample 把 receiver 的 -EAGAIN 转成保留且已执行读者侧过期的 0，其余错误透传。
-
-**线程 / 时序：** 只给一个 manager 注册；receiver 与 source 持续存活。
-
-**错误 / 边界：** 预先 start 接收器会导致 manager 再启动时 -EALREADY；dropped_available=true。
-
-### 4. `VisionSource()` / `start()` / `sample()`
-
-```cpp
 explicit VisionSource(communication::vision::VisionReceiver &receiver);
-int VisionSource::start();
-int VisionSource::sample(SourceSample &out)
+int VisionSource::start() override;
+int VisionSource::sample(SourceSample &out) override;
+
+explicit NavigationSource(communication::navigation::NavigationReceiver &receiver);
+int NavigationSource::start() override;
+int NavigationSource::sample(SourceSample &out) override;
 ```
 
-固定 Aim；从 receiver.snapshot 提取原始 Measurement，不把读快照的时刻写到目标 stamp。
+头文件：[receiver_sources.hpp](../../include/robotics/command/receiver_sources.hpp)。适配器仅保存接收器引用，不拥有生命周期；**不要在注册前手动启动接收器**，否则 `CommandManager::start()` 透传 `-EALREADY`。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `receiver` | 静态视觉接收器及其 codec/DMA |
-| `out` | variant 中的 Measurement<AimCommand> 与 UART/丢包诊断 |
+| 适配器 | 固定角色 | 编译条件 | 行为要点 |
+| --- | --- | --- | --- |
+| `RemoteSource` | `Operator` | `CONFIG_SKYWALKER_REMOTE_RECEIVER` | `sample()` 拷贝 `RemoteState` 并执行读者侧过期检查（将 `-EAGAIN` 转为保留语义）；`nextOperatorFrame()` 从遥控接收队列逐帧取出以保留拨杆/鼠标边沿；`dropped_available=true`。 |
+| `VisionSource` | `Aim` | `CONFIG_SKYWALKER_VISION_RECEIVER` | 从 `VisionReceiver::snapshot()` 提取原始 `Measurement<AimCommand>` 与 UART/丢包诊断；`dropped_available=true`。 |
+| `NavigationSource` | `Navigation` | `CONFIG_SKYWALKER_NAVIGATION_RECEIVER` | 从 `NavigationReceiver`（AA/06 协议）提取 `navigation::Command` 及其原始时间戳与接收诊断。 |
 
-**返回 / 输出：** start 透传；sample 返回 0，目标可以无效/过期，由仲裁器判断。
-
-**线程 / 时序：** manager worker 采样；receiver 自己的 worker 接收字节。
-
-**错误 / 边界：** UART error 放在 diagnostics.error；样本存在不代表视觉请求正在控制；dropped_available=true。
-
-### 5. `RefereePermissionSource()` / `start()` / `sample()`
+### 3. 内置许可来源：`RefereePermissionSource` / `InterBoardRefereeSource`
 
 ```cpp
 explicit RefereePermissionSource(communication::RefereeReceiver &receiver);
-int RefereePermissionSource::start();
-int RefereePermissionSource::sample(std::uint64_t now_ms, RefereeState &out, SourceDiagnostics &diagnostics)
+int RefereePermissionSource::start() override;
+int RefereePermissionSource::sample(std::uint64_t now_ms, RefereeState &out, SourceDiagnostics &diagnostics) override;
+
+explicit InterBoardRefereeSource(communication::InterBoardEndpoint &endpoint);
+int InterBoardRefereeSource::start() override;
+int InterBoardRefereeSource::sample(std::uint64_t now_ms, RefereeState &out, SourceDiagnostics &diagnostics) override;
+void InterBoardRefereeSource::setFrameHandler(communication::RefereeParser::FrameHandler handler, void *context);
 ```
 
-start 为 0，真正 I/O 由 sample 调用 receiver.poll；裁判没有单独 worker。
+| 适配器 | 编译条件 | 行为要点 |
+| --- | --- | --- |
+| `RefereePermissionSource` | `CONFIG_SKYWALKER_REFEREE && CONFIG_SKYWALKER_UART_TRANSPORT` | 适用于单板直连裁判串口；`start()` 返回 `0`，`sample()` 独占轮询 `receiver.poll(now_ms)`（应用不可并发轮询同一 receiver）；`dropped_available=false`。 |
+| `InterBoardRefereeSource` | `CONFIG_SKYWALKER_REFEREE && CONFIG_SKYWALKER_INTERBOARD_ENDPOINT` | 正式云台板使用；`endpoint` 须由应用在 `CommandManager::start()` 前先行启动，`start()` 返回 `0` 不重复启停板间线程。`sample()` 消费板间重组后的裁判原帧并更新内部 `RefereeService`；可通过 `setFrameHandler()` 将原始裁判帧转发至 `NavigationReceiver::forwardRefereeFrame()`。 |
 
-| 参数 | 含义与边界 |
+### 4. `RcControlAdapter` 与 `defaultRemoteReceiverConfig()`
+
+```cpp
+communication::RemoteReceiver::Config defaultRemoteReceiverConfig();
+explicit RcControlAdapter(Config config);
+const RcControlState &RcControlAdapter::update(const RemoteState &remote, std::uint64_t now_ms, bool startup_no_action = false);
+void RcControlAdapter::withdraw();
+bool RcControlAdapter::controlsCentered() const;
+bool RcControlAdapter::armReady() const;
+std::uint64_t RcControlAdapter::neutralHeldMs() const;
+static float RcControlAdapter::normalize(std::int16_t raw);
+```
+
+头文件：[rc_control_adapter.hpp](../../include/robotics/command/rc_control_adapter.hpp)。负责遥控解锁、档位状态机（`RcMode::{Safe, Navigation, Manual}`）、自主子模式选择与掉线保持。
+
+| 配置字段（`RcControlAdapter::Config`） | 默认值与语义 |
 | --- | --- |
-| `receiver` | 唯一裁判 UART owner |
-| `now_ms` | 本机当前 ms |
-| `out / diagnostics` | 裁判值与 receiver.error |
+| `input_timeout_ms` | `100` ms，与 `defaultRemoteReceiverConfig()` 的 `offline_timeout_ms=100` 协同；读取缓存不延长租期。 |
+| `hold_navigation_on_link_loss` | `true`：已解锁且处于左 `Middle` 导航档失联时置 `navigation_hold=true` 保持导航授权；手动档（左 `Up`）失联立即 `withdraw()` 撤权。 |
+| `enable_cruise_switches` | `false`（`GimbalApp` 显式设为 `true`）：左 `Middle` 下由右拨杆选择 `Navigation` / `Cruise` / `CruiseSpin`。 |
+| `semantic_startup_unlock` | `false`（`GimbalApp` 显式设为 `true`）：上电首帧改由调用方传入的 `startup_no_action` 判定一次性快捷解锁资格，而非仅看 ±33 原始归中。 |
+| `default_auto_on_boot` / `default_boot_autonomous` | `false` / `AutonomousMode::Navigation`（`GimbalApp` 设为 `true` + `Navigation`）：无遥控器上电默认进入自主导航，直到遥控左拨杆显式拨至 `Down` 才转入 `Safe`。 |
+| `require_right_middle_to_arm` / `allow_auto` / `keyboard_mouse_selectable` | `true` / `false` / `false`；手动档须先经过一次右拨杆中位（`right_neutral_seen_`）才接受小陀螺或发射请求，防止解锁瞬间误触发。 |
 
-**返回 / 输出：** start/sample 当前均返回 0；在线、许可与接收错误在值/诊断中表达。
+**注意**：`update()` 返回内部 `RcControlState` 只读引用，调用方应复制到局部变量，不可跨线程保留引用；`neutralHeldMs()` 仅保留诊断兼容，恒返回 `0`（已移除旧 500 ms 定时基线）。
 
-**线程 / 时序：** manager worker 独占 poll；应用不能并行轮询同一裁判 receiver。
-
-**错误 / 边界：** RefereeReceiver 未公开丢块数，因此 dropped_available=false，不伪造为可用计数。
-
-### 6. `ManualCommandMapper()` / `map()`
+### 5. `ManualCommandMapper`
 
 ```cpp
 explicit ManualCommandMapper(const Config &config);
-int ManualCommandMapper::map(const RemoteState &remote, OperatorIntent &out) const
+static float ManualCommandMapper::normalizeChannel(float raw, float range, float deadband);
+int ManualCommandMapper::map(const RemoteState &remote, OperatorIntent &out) const;
 ```
 
-将中心化遥控值变为 [-1,1] 意图。默认 `RemoteInputProfile::KeyboardMouseSelectable` 下左 Down=Safe、Middle/Up=Manual，右拨杆不再选择键鼠来源；`auto_on_up=true`（仅视觉执行样例）才把左 Up 标为 Auto。`ShooterSelectable` 台架左 Middle/Up 均为 Manual。
+头文件：[manual_command_mapper.hpp](../../include/robotics/command/manual_command_mapper.hpp)。纯值映射器，无 I/O，不自行检查时间戳年龄。
 
-| 参数 | 含义与边界 |
+| 配置字段（`ManualCommandMapper::Config`） | 默认值与行为 |
 | --- | --- |
-| `remote` | 合法遥控快照，带在线与 stamp |
-| `out` | 模式、来源、归一化速度、摩擦轮/射击请求及原始 stamp |
+| `analog_deadband` / `channel_range` | `0.03f` / `660`；`normalizeChannel()` 先钳制 `raw/range` 再线性去除死区，死区内输出精确 `0`。 |
+| `mouse_yaw_scale` / `mouse_pitch_scale` | `0.002f` / `0.002f`（正式云台 `manual_profile.hpp` 覆盖为 `0.08f` / `0.04f`）；`ShooterSelectable` 另用 `mouse_yaw_rate_per_unit=0.002f`、`mouse_pitch_rate_per_unit=0.0016f`。 |
+| `input_profile` | 默认 `RemoteInputProfile::KeyboardMouseSelectable`（可选 `PhysicalRemote`、`ShooterSelectable`）。 |
+| `merge_keyboard_mouse` | 默认 `false`（正式云台为 `true`）：开启后手动档不需右拨杆切换键鼠，按轴独立——摇杆离开死区优先摇杆，回中后交给键盘/鼠标。 |
+| `auto_on_up` / `navigation_on_middle` / `cruise_on_middle` | 默认均为 `false`；正式云台通过 `CommandArbiter::Config` 与 `effectiveMapperConfig()` 开启 `navigation_on_middle` 和 `cruise_on_middle`，保持左 `Up` 为手动档。 |
 
-**返回 / 输出：** 0：映射；离线输入映射成 Safe/零值；-EINVAL：配置或开关非法。
-
-**线程 / 时序：** 纯值映射，无 I/O；后续 CommandArbiter 应用物理限速和许可。
-
-**错误 / 边界：** mapper 不自行按当前时刻判断 stamp 年龄，仲裁器必须先检查新鲜度。`Dr16Decoder` 默认 `decode_wheel=true`：正式云台把拨轮作为小陀螺强度（`dial_deadband` 0.05），底盘旋转由右拨杆 Down 或导航 `wz` 决定。
-
-### 7. 队列式遥控事件与来源诊断
-
-```cpp
-virtual int ICommandSource::nextOperatorFrame(RemoteState &out);
-int RemoteSource::nextOperatorFrame(RemoteState &out);
-```
-
-`nextOperatorFrame()` 是可选的完整帧队列接口：默认返回 `-ENOTSUP`，表示仅支持快照；`RemoteSource` 则从接收队列逐帧取出，保留原始时间、序号及拨杆/鼠标边沿。仅 CommandManager worker 消费此队列，独立快照读者不取走事件。无新帧返回 `-EAGAIN`；其他错误撤销本次鼠标发射意图并进入 `sample_error` 诊断。每轮 worker 最多消费 32 帧，避免事件处理无限占用仲裁周期。
-
-`CommandSnapshot` 分别保存 remote、vision、navigation 与 permission 诊断；`SourceDiagnostics::dropped_available` 用于区分计数不可提供和确实零丢包。
+轴向映射约定：`left_y → vx`、`-left_x → vy`、`-right_x → yaw_rate`、`right_y → pitch_rate`；`Dr16Decoder` 默认 `decode_wheel=true`，正式云台把拨轮用作小陀螺模拟强度调节（而非直接映射 `wz`）。
 
 ## 调用示例
 
-### 用内置适配器连接现有接收器
+### 云台应用装配来源与 `RcControlAdapter`
 
 ```cpp
-#include <robotics/command/receiver_sources.hpp>
 #include <robotics/command/command_manager.hpp>
-using namespace skywalker;
+#include <robotics/command/rc_control_adapter.hpp>
+#include <robotics/command/receiver_sources.hpp>
 
-// 示例调用位置：接收器构造后，manager.start 之前。
-int connectInputs(robotics::CommandManager &manager,
-                  robotics::ICommandSource &operator_source,
-                  robotics::ICommandSource &aim_source,
-                  robotics::IPermissionSource &permissions) {
-    int ret = manager.registerSource(operator_source);
-    if (ret == 0) ret = manager.registerSource(aim_source);
-    if (ret == 0) ret = manager.bindPermissions(permissions);
-    return ret;
-}
-// 实际静态对象声明：
-// robotics::RemoteSource operator_source(remote);
-// robotics::VisionSource aim_source(vision);
-// robotics::RefereePermissionSource permissions(referee);
-```
-
-source 对象及依赖长期存活，所有注册完成后统一 manager.start，不单独调用内置 source.sample。
-
-### 解释遥控映射，而后交仲裁器限速
-
-```cpp
-#include <robotics/command/manual_command_mapper.hpp>
 using namespace skywalker::robotics;
 
-int inspectIntent(const RemoteState &remote, OperatorIntent &intent) {
-    const ManualCommandMapper mapper({});
-    return mapper.map(remote, intent);
+void setupGimbalInputs(CommandManager &commands, RemoteSource &remote_src,
+                       InterBoardRefereeSource &referee_src,
+                       skywalker::communication::navigation::NavigationReceiver &nav_rx) {
+    referee_src.setFrameHandler(
+        [](const std::uint8_t *bytes, std::size_t size, void *ctx) {
+            auto &rx = *static_cast<skywalker::communication::navigation::NavigationReceiver *>(ctx);
+            (void)rx.forwardRefereeFrame(bytes, size);
+        },
+        &nav_rx);
+    (void)commands.registerSource(remote_src);
+    (void)commands.bindPermissions(referee_src);
 }
-// intent.chassis_vx_norm 为归一化值，不能直接送电机。
-// CommandArbiter 会将它乘 max_chassis_vx_m_s 并施加裁判许可。
 ```
 
-遥控 left_y→vx、-left_x→vy、-right_x→yaw_rate、right_y→pitch_rate；拨轮在正式云台映射为小陀螺强度而不是底盘 `wz`。键鼠 W/S、A/D、Shift/Q/E 与鼠标按固定映射提供意图，摇杆与鼠标按轴取幅值较大者。
+## 使用边界
 
-## 调用顺序
-
-1. 先构造接收器，再构造内置 source 引用。
-2. 固定来源 role，在同一启动线程注册并绑定许可。
-3. 由 manager.start 启动来源；之后只有 manager worker sample。
-4. 采样复制原始值与时间，按明确返回契约替换/保留/失效缓存。
-
-## 配置与使用边界
-
-| 配置项 | 作用与前提 |
-| --- | --- |
-| `ManualCommandMapper::Config` | analog_deadband=0.03、channel_range=660、mouse_yaw_scale/mouse_pitch_scale=0.002；`input_profile` 默认 KeyboardMouseSelectable，`auto_on_up=false`、`merge_keyboard_mouse=false`、`cruise_on_middle=false`。 |
-| `来源编译条件` | RemoteSource 需 REMOTE_RECEIVER，VisionSource 需 VISION_RECEIVER，NavigationSource 需 NAVIGATION_RECEIVER，RefereePermissionSource 需 REFEREE 与 UART_TRANSPORT；InterBoardRefereeSource 需 REFEREE 与 INTERBOARD_ENDPOINT。 |
-| `对象所有权` | source 只引用接收器；manager 只引用 source，不拥有它们，不负责释放。 |
-
-- 不要在 sample 中无限等待串口或重新刷新旧值时间；后台周期不能因此停滞。
-- SourceRole 为 Operator/Aim/Navigation；没有直接把所有消息源塞入同一优先级队列的接口。
-- 同一角色重复注册返回 -EEXIST；来源最多三个，至少需要一个 Operator。
-- 自定义来源不得发布与 role 不匹配的 variant；诊断的 unavailable 与数值 0 不同。
+- `sample()` 禁止阻塞等待串口或覆盖数据原始生产时间戳。
+- `SourceDiagnostics::dropped_available == false` 表示底层不统计丢包数，不可当成“确认零丢包”。
+- `RcControlAdapter::withdraw()` 仅应由用户停机、急停或真实输入/链路过期触发，电机或 CAN 恢复状态不可撤销操作员意图。
 
 ## 正文与源码
 
-- [来源与后台服务说明](../modules/robotics/command-service.md)
-- [来源样例](../../samples/robotics/command_manager/README.md)
-
-- [来源契约与快照](../../include/robotics/command/command_source.hpp)
-- [接收器适配器](../../include/robotics/command/receiver_sources.hpp)
-- [适配实现](../../lib/robotics/receiver_sources.cpp)
-- [手动映射](../../include/robotics/command/manual_command_mapper.hpp)
-- [映射实现](../../lib/robotics/command.cpp)
+- [命令后台服务](../modules/robotics/command-service.md) · [命令三源台架](../../samples/robotics/command_manager/README.md) · [云台应用拨杆说明](../../applications/sentry_gimbal/README.md)
+- [command_source.hpp](../../include/robotics/command/command_source.hpp) · [receiver_sources.hpp](../../include/robotics/command/receiver_sources.hpp) · [rc_control_adapter.hpp](../../include/robotics/command/rc_control_adapter.hpp) · [manual_command_mapper.hpp](../../include/robotics/command/manual_command_mapper.hpp)
+- [receiver_sources.cpp](../../lib/robotics/receiver_sources.cpp) · [command.cpp](../../lib/robotics/command.cpp)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)

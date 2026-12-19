@@ -1,74 +1,110 @@
 # 头部惯性云台适配：接口与调用参考
 
-源码核对基线：`dd3f673`（2026-11-15）。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
-
-头部 IMU 与机械反馈将惯性目标转成双轴关节 Rate；两轴数学有效性分别返回，电机恢复不改业务目标。
-
-**接入状态：接入 / 配置未完成。** 软件接口与整车装配已有；中央硬件/安装/测量确认未完成，不代表实机验收。
+> **定位**：提供基于头部 IMU 的两类惯性外环控制器——正式云台视觉直驱的 `HeadImuVisionController`，以及将惯性目标映射为关节 Rate 命令的 `InertialGimbalAdapter`。  
+> **头文件 / 命名空间**：`include/robotics/gimbal/{head_imu_vision_controller,inertial_gimbal}.hpp`（`skywalker::robotics`）。  
+> **Kconfig / 线程边界**：`CONFIG_SKYWALKER_ROBOTICS_INERTIAL_GIMBAL=y`（依赖 `SKYWALKER_ROBOTICS_GIMBAL`）；单一执行线程调用，不拥有电机、IMU 接收器或 CAN 总线；`HeadImuVisionController::update()` 为无状态纯计算 `const` 方法。  
+> **核心单位与约定**：角度 rad、角速度 rad/s、加速度 rad/s²、时间 `now_us`（µs）；两轴数学有效性各自独立输出；IMU 质量或参考不足仅使数学输出无效，不撤销电机运行授权。
 
 ## 职责与关联
 
-头部 IMU 与机械反馈将惯性目标转成双轴关节 Rate；两轴数学有效性分别返回，电机恢复不改业务目标。
+本模块包含两套互补的头部惯性控制接口：
 
-输入 / 依赖：[IMU：独立采集、姿态与加热](imu.md)、[云台单轴与本地执行](gimbal.md)、[命令仲裁与后台服务](command.md)
+1. **`HeadImuVisionController`（正式云台当前主视觉外环）**：直接使用 CAN3 外置头部 IMU 的世界姿态与陀螺仪角速度，输出 `PositionMotor::ExternalVelocityInput`，经 `GimbalExecutionInputs::{yaw_direct, pitch_direct}` 驱动底层速度内环，并集成软限位前瞻制动包络与越界回拉保护。
+2. **`InertialGimbalAdapter`（通用惯性关节速率适配器）**：结合头部 IMU 快照与两轴机械编码器快照，将惯性世界/速率命令转换为关节空间 Rate `GimbalCommand`，供标准位置环 `GimbalExecutor` 消费，适用于惯性台架与非直驱路径。
 
-消费者：[双主控应用与执行器](application.md)
+- **输入 / 依赖**：[IMU 接口](imu.md)、[云台执行器](gimbal.md)、[命令仲裁](command.md)
+- **消费者**：[双主控应用](application.md)
 
 ## 接口契约
 
-### 1. `InertialGimbalAdapter()` / `update()`
+### 1. `HeadImuVisionController`
 
 ```cpp
-InertialGimbalAdapter(const Config &);
-InertialGimbalOutput update(const InertialGimbalInputs &, core::TimeUs now_us)
+explicit HeadImuVisionController(const Config &config);
+int HeadImuVisionController::validate() const;
+HeadImuVisionOutput HeadImuVisionController::update(const HeadImuVisionInputs &in) const;
+const HeadImuVisionController::Config &HeadImuVisionController::config() const;
 ```
 
-输入头部 Snapshot、两轴 MotorSnapshot、command/source_stamp/prerequisites_ready。可选 `yaw_reference_rad`/`yaw_reference_rate_rad_s`（`yaw_reference_valid`）用分配器可行世界参考替代本地 Yaw 目标积分，`pitch_rate_feedforward_rad_s`（`pitch_rate_feedforward_valid`）为绝对视觉 Pitch 目标提供速度前馈。输出关节 command、原 stamp、两轴 output_valid、stabilization_valid、误差，以及仅供诊断的 `carrier_yaw_rate_rad_s`/`carrier_pitch_rate_rad_s` 与有效位。
+头文件：[head_imu_vision_controller.hpp](../../include/robotics/gimbal/head_imu_vision_controller.hpp)。无内部可变状态，每周期纯函数计算两轴外部速度环输入。
 
-**返回 / 输出：** 值副本；不写电机、不持有总线。
+| 输入字段（`HeadImuVisionInputs`） | 含义与边界 |
+| --- | --- |
+| `head_yaw_rad` / `head_pitch_rad` / `head_yaw_rate_rad_s` / `head_pitch_rate_rad_s` / `head_valid` | 头部 CAN IMU 世界欧拉角与世界角速度（rad、rad/s）。`head_valid=false` 时两轴均输出 `valid=false`。 |
+| `yaw_target_*` / `pitch_target_*`（角度、速率、加速度、valid） | 视觉目标或规划参考（rad、rad/s、rad/s²）；Pitch 目标会受 `±max_inertial_pitch_rad` 约束。 |
+| `yaw_joint_rad` / `pitch_joint_rad` 及对应 `valid` | 编码器坐标关节角；用于软限位制动包络与越界回拉计算。 |
+| `carrier_rate_rad_s` / `carrier_valid` 与 `yaw_outward_budget_{pos,neg}_rad_s` / `yaw_budget_valid` | 板载 BMI088 载体偏航角速度与双 Yaw 分配器提供的外向行程预算，用于叠加前馈与收紧小 Yaw 制动边界。 |
 
-**线程 / 时序：** 单一执行线程拥有状态；对象与引用须覆盖 worker 生命周期。
+**输出（`HeadImuVisionOutput`）：** `yaw_valid`、`pitch_valid`、`yaw_limit_clamped`、`pitch_limit_clamped`，以及已乘入电机方向符号的 `yaw_input` / `pitch_input`（`control::PositionMotor::ExternalVelocityInput`）。
 
-**错误 / 边界：** IMU/参考/质量不足时相应数学输出无效；视觉参考须匹配头部 frame_id/epoch。
+**错误 / 边界：** `validate()` 在 `GimbalApp::init()` 时校验方向（±1）、限位区间与非负增益/减速度，非法返回 `-EINVAL`。
+
+### 2. `InertialGimbalAdapter`
+
+```cpp
+explicit InertialGimbalAdapter(const Config &config);
+InertialGimbalOutput InertialGimbalAdapter::update(const InertialGimbalInputs &inputs, core::TimeUs now_us);
+InertialGimbalOutput InertialGimbalAdapter::suspend(core::TimeUs now_us, WaitReason reason, int error = 0);
+```
+
+头文件：[inertial_gimbal.hpp](../../include/robotics/gimbal/inertial_gimbal.hpp)。根据 `head` IMU 快照与 `yaw`/`pitch` 电机快照计算关节空间 Rate 命令。
+
+| 输入字段（`InertialGimbalInputs`） | 含义与边界 |
+| --- | --- |
+| `head` / `yaw` / `pitch` | 保留原始采集时间戳与 `OrientationReference` 的 IMU 与电机快照。 |
+| `command` / `source_stamp` / `prerequisites_ready` | 仲裁器云台命令、来源生产戳与前置就绪标志。 |
+| `yaw_reference_valid` / `yaw_reference_rad` / `yaw_reference_rate_rad_s` | 可选：来自双 Yaw 分配器的可行世界 Yaw 参考，启用时替代内部 Yaw 积分目标。 |
+| `pitch_rate_feedforward_valid` / `pitch_rate_feedforward_rad_s` | 可选：绝对视觉 Pitch 目标的世界角速度前馈。 |
+
+**输出（`InertialGimbalOutput`）：** 关节空间 Rate `command`、保留原生产时间的 `source_stamp`、`RunStatus`、`head_yaw_rad`/`head_pitch_rad`、误差、`stabilization_valid`、两轴独立的 `yaw_output_valid`/`pitch_output_valid`，以及仅供诊断导出的载体速率估计 `carrier_yaw_rate_rad_s`/`carrier_pitch_rate_rad_s`（不参与控制公式，与 BMI088 载体速率不同源）。
+
+**错误 / 边界：** 视觉目标的 `OrientationReference` 必须与头部 IMU 的 `frame_id`/`epoch` 匹配；IMU 超时、质量不足（`allow_unknown_quality=false` 时）或编码器快照过期将置对应轴 `output_valid=false`，且保留目标直至真实撤权。
 
 ## 调用示例
 
-### 头部惯性云台适配 周期
+### 正式云台直驱路径（`HeadImuVisionController` → `GimbalExecutor`）
 
 ```cpp
-const auto adapted = adapter.update(inputs, now_us);
-mechanical_inputs.command = adapted.command;
-mechanical_inputs.source_stamp = adapted.source_stamp;
-mechanical_inputs.yaw_output_valid = adapted.yaw_output_valid;
-mechanical_inputs.pitch_output_valid = adapted.pitch_output_valid;
-const auto status = gimbal.update(mechanical_inputs, now_us);
+const auto out = vision_control.update(vision_inputs);
+gimbal_inputs.yaw_direct = {
+    .valid = out.yaw_valid,
+    .limit_clamped = out.yaw_limit_clamped,
+    .input = out.yaw_input,
+};
+gimbal_inputs.pitch_direct = {
+    .valid = out.pitch_valid,
+    .limit_clamped = out.pitch_limit_clamped,
+    .input = out.pitch_input,
+};
+const auto status = gimbal.update(gimbal_inputs, tick.now_us);
 ```
 
-应用周期片段，构造与实物配置以链接源码为准。
+### 通用惯性适配路径（`InertialGimbalAdapter` → `GimbalExecutor`）
 
-## 调用顺序
+```cpp
+const auto adapted = adapter.update(inertial_inputs, tick.now_us);
+gimbal_inputs.command = adapted.command;
+gimbal_inputs.source_stamp = adapted.source_stamp;
+gimbal_inputs.yaw_output_valid = adapted.yaw_output_valid;
+gimbal_inputs.pitch_output_valid = adapted.pitch_output_valid;
+const auto status = gimbal.update(gimbal_inputs, tick.now_us);
+```
 
-1. 静态构造与校验实物配置。
-2. 保留原输入/测量时间及坐标身份。
-3. 唯一执行 owner 持续 update；应用统一物理 CAN commit。
-4. 真实输入停止才撤销；电机等待仅影响本轴计算。
+## 配置对比与边界
 
-## 配置与使用边界
-
-| 配置项 | 作用与前提 |
+| 配置结构 | 关键参数（库默认 vs 正式哨兵 `manual_profile.hpp`） |
 | --- | --- |
-| `InertialGimbalAdapter::Config` | 头部超时20ms、机械50ms、输入100ms；pitch_locked=true，方向/安装/姿态质量必须确认。 |
+| `HeadImuVisionController::Config` | 库默认：`yaw_angle_kp=15`、`pitch_angle_kp=14`、`yaw_max_rate=5`、`pitch_max_rate=4`、`yaw/pitch_brake_decel=12/20 rad/s²`、`limit_return_kp=6`。正式哨兵 `sentryVisionImuConfig()`：`yaw_angle_kp=16.5`、`pitch_angle_kp=13.0`、`yaw_max_rate=7.0`、`pitch_max_rate=5.5`、`yaw/pitch_brake_decel=20/25 rad/s²`、`limit_return_kp=8.0`、`yaw/pitch_limit_margin=0.03/0.02 rad`。 |
+| `InertialGimbalAdapter::Config` | 库默认：`imu_timeout_us=20000`、`source_timeout_us=100000`、`command_timeout_ms=100`、`mechanical_timeout_ms=50`、`max_cycle_us=20000`、`yaw_kp/pitch_kp=3`、`gyro_damping=0.1`、`pitch_locked=true`、`allow_unknown_quality=false`。`sentryInertialConfig()` 设 `pitch_locked=false`、`allow_unknown_quality=true`、`max_goal_lead_rad=0`。 |
 
-- API 已存在不等于实物标定和闭环通过。
-- 状态生产时间不能被读者/通信刷新。
+- 安装四元数（`ImuCalibration::head_sensor_to_body`）、关节方向符号（±1）与机械端点必须经实机核对，不可通过负 PID 增益修正方向。
+- `InertialGimbalAdapter` 对 Rate 模式 Pitch 目标不做 `pitch_max_goal_lead_rad` 截断，防止松杆后误差常驻导致向限位爬行。
 
 ## 正文与源码
 
-- [executors.md](../modules/robotics/executors.md)
-- [dual-controller.md](../applications/dual-controller.md)
-
-- [inertial_gimbal.hpp](../../include/robotics/gimbal/inertial_gimbal.hpp)
-- [inertial_gimbal.cpp](../../lib/robotics/inertial_gimbal.cpp)
-- [main.cpp](../../samples/robotics/inertial_gimbal/src/main.cpp)
+- [执行器架构](../modules/robotics/executors.md) · [双主控架构](../applications/dual-controller.md)
+- [head_imu_vision_controller.hpp](../../include/robotics/gimbal/head_imu_vision_controller.hpp) · [head_imu_vision_controller.cpp](../../lib/robotics/head_imu_vision_controller.cpp)
+- [inertial_gimbal.hpp](../../include/robotics/gimbal/inertial_gimbal.hpp) · [inertial_gimbal.cpp](../../lib/robotics/inertial_gimbal.cpp)
+- [manual_profile.hpp](../../include/robotics/vehicle/manual_profile.hpp) · [惯性云台样例](../../samples/robotics/inertial_gimbal/src/main.cpp)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)

@@ -1,212 +1,195 @@
-# VOFA、日志与一致快照：接口与调用参考
+# 统一诊断、VOFA 与一致快照：接口与调用参考
 
-通用 VOFA 接口基线为 `48984ed90898`（2026-10-25）；实车诊断布局和启用状态按 `dd3f673`（2026-11-15）核对。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
+> **定位**：提供实车统一诊断后端（VOFA / Log / Off / SirinLink V2，共享 UART7 921600 8N1 异步 DMA）、板载声光聚合 `BoardIndicator`，以及教学 `lib/vofa`、`Latest<T>`、`SnapshotCache<T>` 一致快照工具。  
+> **头文件 / 命名空间**：`include/robotics/vehicle/{diagnostics,diagnostics_config,board_indicator,led_status}.hpp`（`skywalker::robotics::vehicle`）；`include/robotics/diagnostics/{sirin_link,sirin_link_catalog}.hpp`；`include/lib/vofa/vofa.h`；`include/latest.hpp`；`include/robotics/execution/snapshot_cache.hpp`（`skywalker::robotics`）。  
+> **Kconfig / 线程边界**：`CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y`、`CONFIG_SKYWALKER_SIRIN_LINK=y`、`CONFIG_NOCACHE_MEMORY=y`（H7 必需）；`Diagnostics` 单线程提交，共享低优先级 `diagnostic_worker`（栈 2048 B、优先级 12）独占发送；`publish()` 可由控制线程直接调用；`SnapshotCache<T>` 禁止 ISR，`Latest<T>` 互斥锁禁止 ISR。  
+> **核心单位与约定**：实车诊断口 `diagnostic-uart` 为 **UART7（PE8 TX / PE7 RX），921600 8N1**；拥塞时丢观测计数，绝不阻塞控制循环或改变运动授权。
 
-从同一帧快照解释来源、目标、许可、反馈和错误；JustFloat 有界排队，主机离线不阻塞控制。
+## 诊断管线与运行时模式切换
 
-**接入状态：已有代码。** 实车工程可通过 Kconfig 启用单一 DAPLink 诊断 UART，使用固定 Log/Vofa 模式及有界队列；当前云台侧共享配置启用，底盘侧默认关闭。默认布局为 19 通道，正式云台使用 32 通道 schema 113。教学样例可继续使用 `lib/vofa`：单舵轮 16 通道、M2006 USB CDC 12 通道等，以各 README 为准。
+```mermaid
+flowchart LR
+    Ctrl["控制/应用线程"] -->|"status() / gimbalResponse() / event()"| ModeGate{"当前 output_mode<br/>(Vofa / Log / Off / SirinLink)"}
+    Ctrl -->|"publish(Variable, val, us)"| Sirin["SirinLink V2 引擎<br/>(目录订阅 + 参数)"]
+    Ctrl -->|"update(reason, active, estop, err)"| Ind["BoardIndicator<br/>(StatusLed + StatusBuzzer)"]
+    ModeGate -->|"Vofa / Log 帧"| DiagQ["diagnostic_queue<br/>(16 × 512 B)"]
+    Sirin -->|"Telemetry 帧"| DiagQ
+    Sirin -->|"HELLO/LIST/QOS 响应<br/>(0xA5 0x02 0x01)"| CtrlQ["control_queue<br/>(8 × 512 B 优先)"]
+    CtrlQ --> Worker["diagnostic_worker<br/>(优先级 12, 2048 B)"]
+    DiagQ --> Worker
+    Worker -->|"copy → tx_buffer (512 B __nocache)"| Uart["UART7 921600 8N1<br/>Async DMA / 轮询回退"]
+    Uart -->|"rx_buffers (2 × 256 B __nocache)"| Rx["diagnosticEvent()"]
+    Rx -->|"ASCII: mode=... / period=..."| ModeGate
+    Rx -->|"SirinLink 线帧"| Sirin
+```
 
-## 职责与关联
-
-VOFA 有界 JustFloat/调参行；Latest 与 SnapshotCache 交换值副本，应用观察线程不参与目标授权。
-
-输入 / 依赖：直接对接底层设备或算法。
-
-消费者：由应用或样例直接装配。
+两板正式应用（`config/vehicle/installed/gimbal.conf` 与 `chassis.conf`）**均已默认启用** `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y` 与 `CONFIG_SKYWALKER_SIRIN_LINK=y`（底盘额外选择 `CONFIG_SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS=y`）。`base.conf` 关闭默认 console/shell/banner 与串口日志后台，由 `vehicle_diagnostic_backend` 统一接管 LOG/printk 文本，禁止对同一 UART 再调用 `vofa_init()`。
 
 ## 实车统一诊断 API
 
-头文件：[diagnostics.hpp](../../include/robotics/vehicle/diagnostics.hpp)，命名空间 `skywalker::robotics::vehicle`。
+### 1. `Diagnostics` 构造、`start()`、`event()`、`status()`、`gimbalResponse()`
 
 ```cpp
-int Diagnostics::start(const char *application, const char *role,
-                       const char *limits = "see application profile");
+explicit Diagnostics(DiagnosticLayout layout = DiagnosticLayout::Legacy);
+int Diagnostics::start(const char *application, const char *role, const char *limits = "see application profile");
 void Diagnostics::event(const char *step, int result);
 void Diagnostics::status(const DiagnosticStatus &sample);
+bool Diagnostics::gimbalResponse(const GimbalResponseStatus &sample);
 ```
 
-- `start()` 在线程中尽早调用，提交启动状态；Log 模式输出应用/角色、源码版本、候选硬件/标定版本、协议和动作上限。返回诊断设备状态，通常为 0 或 `-ENODEV`；该结果不代表业务设备已经就绪。`application` 被保存为指针，使用字符串字面量或等同生命周期的存储。
-- `event()` 提交步骤及返回码；第一次负错误保留在该实例内，供后续状态报告，到复位或实例重建为止。Vofa 模式不发送事件文本，错误经状态通道报告。
-- `status()` 最快每 20 ms 提交一次当前状态；Log 模式通常 1 Hz，原因变化另报。`DiagnosticStatus` 包含 reason、valid、enabled、target、feedback、age_ms、dt_us、effort、detail、error、extra0/1，量纲由具体入口声明。
-- 每个 `Diagnostics` 实例只有一个应用/观测线程调用。发送内容复制到共享固定队列，UART 由唯一低优先级 worker 发送；提交不等待串口或主机。队列固定 16 项，每项报文缓冲 208 字节（扩展帧 200 字节；文本行缓冲 192 字节），拥塞丢观测并计数，不改变电机授权。
+头文件：[diagnostics.hpp](../../include/robotics/vehicle/diagnostics.hpp)，实现：[vehicle_diagnostics.cpp](../../lib/robotics/vehicle_diagnostics.cpp)。当 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS` 未开启时编译为空实现。
 
-先在工程配置中启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS`；再在 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 选择 `DiagnosticOutput::Log` 或 `DiagnosticOutput::Vofa`，重新编译烧录。关闭时接口为空实现，不输出诊断。当前候选 `diagnostic-uart` 为 UART7、115200 8N1，经 DAPLink 连接，实物接线仍待确认。
+| 接口 | 含义与边界 |
+| --- | --- |
+| `Diagnostics(layout)` | `DiagnosticLayout::Legacy` 用于底盘与常规台架（19 通道基础帧或 49 通道扩展帧）；`DiagnosticLayout::GimbalResponse` 用于正式云台（32 通道 schema 113，132 B/帧）。 |
+| `start()` | 启动初期调用一次，保存 `application` 指针（须为字面量或静态存储），Log 模式下打印版本、波特率（921600）、硬件/标定版本并提交初始状态；返回 `diagnostic_uart` 设备状态（`0` 或 `-ENODEV`），不代表业务外设就绪。 |
+| `event()` | 记录初始化步骤与返回码；首次负错误保存在实例 `first_error_` 内供后续状态报告。Log 模式输出文本行，Vofa 模式经错误通道上报。 |
+| `status()` | 仅 `Legacy` 布局生效；按当前周期（默认 20 ms）限频入队。VOFA 布局 1 输出 19 float（80 B，含拆分 16 位 seq/uptime/dropped；`valid=false` 时 `feedback=NaN`，未知 `age=-1`），`extended=true` 时追加 30 float 扩展（I19..I48，共 200 B）。Log 模式 1 Hz 输出且在 `reason` 变化时立即补发。 |
+| `gimbalResponse()` | 仅 `GimbalResponse` 布局生效；打包 32 float（`I0=113`、I1..I6 序号/时间/丢包、I7 state、I8 error、I9..I29 信号、I30 `max_dt_us`、I31 `events` 位或）。**仅当本窗口实际消费并入队成功时返回 `true`**，节流或丢帧返回 `false` 以便调用方保留窗口累计事件。 |
 
-`base.conf` 关闭 console/shell/banner 和默认串口日志后台。专用后台让 Log 模式的 LOG/printk 进入同一队列，Vofa 模式从初始化阶段丢弃文本。实车路径直接封装 JustFloat 经 worker 发送，不调用下文 `vofa_init()`；不要在这个 UART 再注册另一个回调或文本发送者。
-
-默认 Vofa 布局 1 为 19 个 float，80 字节/帧、上限 50 Hz：layout、seq低/高16、uptime_ms低/高16、reason、valid、enabled、target、feedback、age_ms、dt_us、effort、detail、error、dropped低/高16、extra0/1。valid=false 时 feedback=NaN，未知 age=-1；大值拆分避免 float 丢低位。完整通道和 reason 编号见 [上车说明](../../samples/bringup/README.md)，target/feedback/extra 的物理含义见各工程 README。正式云台调用 `gimbalResponse()` 输出 [32 通道 schema 113](../dev/云台双轴响应VOFA通道说明.md)，不能按布局 1 解读。
-
-诊断初始化失败或系统致命故障可能停流，主机必须保留时间，不能把最后一帧当作持续有效。普通 RAM 历史不跨复位/烧录保存，日志与波形由电脑留存。
-
-## 通用 VOFA 与快照接口
-
-以下接口供独占 USART/USB CDC 的教学或自建观测路径使用，其队列与实车 `Diagnostics` 队列相互独立。
-
-
-### 1. int vofa_init(Vofa *vofa, const struct device *uart)
+### 2. `Diagnostics::publish()` 与 `SirinLink V2` 计数
 
 ```cpp
-int vofa_init(Vofa *vofa, const struct device *uart)
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, float value, std::uint64_t sample_time_us, bool valid = true);
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, std::int32_t value, std::uint64_t sample_time_us, bool valid = true);
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, std::uint32_t value, std::uint64_t sample_time_us, bool valid = true);
+void Diagnostics::publish(skywalker::robotics::diagnostics::Variable variable, bool value, std::uint64_t sample_time_us, bool valid = true);
+std::uint32_t Diagnostics::linkRxErrors() const;
+std::uint32_t Diagnostics::linkTxDrops() const;
 ```
 
-一次性绑定支持 IRQ/FIFO API 的独占 USART 或 USB CDC ACM；不等待主机连接。
+仅在 `CONFIG_SKYWALKER_SIRIN_LINK=y` 时提供。控制线程直接发布只读 `SOURCE V2` 目录变量（云台目录默认、底盘目录由 `CONFIG_SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS=y` 切换），由内部 `SirinLink` 引擎按主机订阅频率推送。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `vofa` | 零初始化、静态或等同生命周期的 Vofa 实例 |
-| `uart` | 就绪设备，不能与 console/shell/AsyncUart 分享回调 |
+- **双队列分级**：`control_queue`（深度 **8 × 512 B**）专供 SirinLink V2 响应帧（`wire==true` 且 `bytes[2..4] == {0xA5, 0x02, 0x01}`），防止高频遥测饿死 `HELLO`/`LIST`/`QOS`；`diagnostic_queue`（深度 **16 × 512 B**）承载常规 VOFA、Log 文本与 SirinLink 遥测。
+- **异步 DMA 与 `__nocache`**：`SYS_INIT(initializeOutput, POST_KERNEL, 99)` 在支持异步 API 的串口启用 DMA，发送缓冲 `tx_buffer`（**512 B**，`alignas(32)`）与双交替接收缓冲 `rx_buffers`（**2 × 256 B**，`alignas(32)`）位于 `__nocache` 区；开启 `CONFIG_DCACHE` 时编译期强制断言 `CONFIG_NOCACHE_MEMORY=y`。若底层不支持异步发送（`-ENOSYS`/`-ENOTSUP`），自动退回 `uart_poll_out`。
 
-**返回 / 输出：** 0：初始化成功；负 errno：失败，失败后不能 send。
+### 3. 运行时 UART 模式与周期切换
 
-**线程 / 时序：** 线程中调用一次；初始化后不能复制、移动或重新初始化；USB 栈由应用/Zephyr 启动。
+上电默认常量位于 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp)：`diagnostic_output = DiagnosticOutput::Vofa`、`diagnostic_baudrate = 921600`、`diagnostic_period_ms = 20`。运行期间主机无需重编译即可通过 UART7 RX 动态切换：
 
-**错误 / 边界：** -EINVAL：参数非法；-ENODEV：设备未就绪；或 UART 回调注册错误。
+| 方式 | 指令 / 参数 | 生效语义与边界 |
+| --- | --- | --- |
+| ASCII 行命令（非 SirinLink 模式） | `mode=vofa` / `mode=log` / `mode=off` / `mode=sirinlink` / `mode=default` | 行尾 `\n`（忽略 `\r`）；允许整行前后空白，但 `=` 两侧不可有空格。切入 `sirinlink` 后同行剩余字节立即喂给 `SirinLink`；同步更新 SirinLink `CONFIG` 参数 0。 |
+| ASCII 周期命令 | `period=5` .. `period=1000` | 单位 ms；低于 5 自动钳位到 5，大于 1000 或非法数字忽略；同步更新参数 1。 |
+| SirinLink `CONFIG` 参数 | `index=0`（`diag.mode`）：`0=vofa`、`1=log`、`2=off`、`3=sirinlink` | 从 `3` 切离到其他模式时自动调用 `sirin_link.clearSubscriptions()` 清空订阅；`index=1`（`diag.period`）接受 `5..1000` ms。 |
 
-### 2. int vofa_send(Vofa *vofa, const float *data, uint8_t num)
+### 4. `BoardIndicator`（声光聚合）
 
 ```cpp
-int vofa_send(Vofa *vofa, const float *data, uint8_t num)
+void BoardIndicator::start(Diagnostics &diagnostics);
+void BoardIndicator::update(DiagnosticReason reason, bool active, bool emergency_stop = false, int execution_error = 0);
+void BoardIndicator::setBuzzerMuted(bool muted);
+bool BoardIndicator::isBuzzerMuted() const;
+led::StatusLed &BoardIndicator::led();
+buzzer::StatusBuzzer &BoardIndicator::buzzer();
 ```
 
-非阻塞复制完整 JustFloat 帧进入深度 4 的队列；成功后可立即复用 data，多生产者可共享实例。
+头文件：[board_indicator.hpp](../../include/robotics/vehicle/board_indicator.hpp)、[led_status.hpp](../../include/robotics/vehicle/led_status.hpp)。内部静态持有 `StatusLed` 与 `StatusBuzzer`，调用 `statusLedFor()` 与 `statusBuzzerFor()` 将 `DiagnosticReason`、`active`、`emergency_stop`、`execution_error` 分别映射为灯效与音型。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `vofa` | 成功初始化的实例 |
-| `data` | num 个 float 的数组 |
-| `num` | 1～19 个通道，VOFA_MAX_FLOATS=19 |
+- **开机保护窗**：`start()` 记录设备启动事件后置位 450 ms 保护窗口（`kBootChimeGraceMs = 450`），窗口内仅 `BuzzerSignal::EStop` 与 `BuzzerSignal::InitFault` 可抢占开机音；普通状态在窗口结束后由后续 `update()` 生效。
+- **静音控制**：`setBuzzerMuted(true)` 静音蜂鸣器但不影响 LED；完整声光状态映射见 [声光驱动模块](../modules/drivers/indicators.md)。
 
-**返回 / 输出：** 0：完整帧已入队，不表示主机接收；负 errno：整帧拒绝。
+## 教学 VOFA 与一致快照接口
 
-**线程 / 时序：** 可在线程或普通 ISR 中调用；无等待 USB/DTR。
+以下接口供独占串口/USB CDC 的独立教学样例或跨线程状态发布使用，队列与实车 `Diagnostics` 完全独立。
 
-**错误 / 边界：** -ENOBUFS：队列满，丢本次完整帧；-EINVAL：参数非法；-ENODEV/驱动错误：设备发送不可用。
-
-### 3. int vofa_set_handler(Vofa *vofa, uint8_t *rx_buf, size_t rx_buf_size, vofa_cmd_handler on_cmd)
+### 5. `vofa_init()` / `vofa_send()` / `vofa_set_handler()`
 
 ```cpp
-int vofa_set_handler(Vofa *vofa, uint8_t *rx_buf, size_t rx_buf_size, vofa_cmd_handler on_cmd)
+int vofa_init(Vofa *vofa, const struct device *uart);
+int vofa_send(Vofa *vofa, const float *data, uint8_t num);
+int vofa_set_handler(Vofa *vofa, uint8_t *rx_buf, size_t rx_buf_size, vofa_cmd_handler on_cmd);
 ```
 
-设置一次接收行缓冲与 key=value handler，自动启用 IRQ 接收，支持 LF/CRLF。
+头文件：[vofa.h](../../include/lib/vofa/vofa.h)，开关 `CONFIG_SKYWALKER_LIB_VOFA`（依赖 `UART_INTERRUPT_DRIVEN`）。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `rx_buf / rx_buf_size` | 持续存活的接收缓冲，至少 2 字节 |
-| `on_cmd` | void (*)(const char *key, float val)，key 只在回调期间有效 |
+| 接口 | 参数与边界 | 返回值与线程 |
+| --- | --- | --- |
+| `vofa_init()` | 静态零初始化 `Vofa` 与独占 IRQ/FIFO UART 或 USB CDC ACM；不等待 DTR。 | 线程调用一次；返回 `0`、`-EINVAL`、`-ENODEV` 或回调注册错误。 |
+| `vofa_send()` | `num` 为 `1..19`（`VOFA_MAX_FLOATS=19`），非阻塞整帧拷入深度 `4`（`VOFA_TX_QUEUE_DEPTH`）队列。 | 线程或普通 ISR 可调用；队列满返回 `-ENOBUFS`，整帧丢弃。 |
+| `vofa_set_handler()` | 静态 `rx_buf`（≥ 2 B）与 `void (*)(const char *key, float val)`；支持 LF/CRLF。 | 线程配置一次；回调运行于驱动上下文（可能 ISR），禁止阻塞。 |
 
-**返回 / 输出：** 0：handler 已设置；负 errno：失败。
-
-**线程 / 时序：** 线程配置一次；handler 在 UART 驱动回调运行，可能 ISR/工作队列，不能阻塞。要执行控制变更时先入队给应用线程。
-
-**错误 / 边界：** -EINVAL/-ENODEV/-EALREADY；超长或含 NUL 的行丢弃至下一换行，不并发配置或热替换 handler。
-
-### 4. int Latest<T>::put(const T &value); int Latest<T>::get(T &value)
+### 6. `Latest<T>` 与 `SnapshotCache<T>`
 
 ```cpp
 int Latest<T>::put(const T &value);
-int Latest<T>::get(T &value)
+int Latest<T>::get(T &value);
+
+int SnapshotCache<T>::publish(const T &value);
+int SnapshotCache<T>::snapshot(T &out) const;
 ```
 
-用 K_NO_WAIT mutex 拷贝完整最新值，没有 I/O 和回调；get 非消费且不保证新的序号。
+头文件：[latest.hpp](../../include/latest.hpp)、[snapshot_cache.hpp](../../include/robotics/execution/snapshot_cache.hpp)。两者均为非消费、值拷贝快照容器，读取绝不刷新内部生产时间戳。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `value` | put 的输入或 get 的读者输出；跨线程传值，不保存内部引用 |
-
-**返回 / 输出：** 0：完整复制；-EAGAIN：锁忙。初始内部值为 T{}。
-
-**线程 / 时序：** 线程之间交换适当大小的快照；mutex 不用于 ISR。
-
-**错误 / 边界：** Latest 本身没有 have_value/时间有效性标志；读者必须检查值里的 stamp.valid/sequence，-EAGAIN 时保留旧值仍要过期。
-
-### 5. `start()` / `emit()`
-
-```cpp
-int bench::Telemetry::start(const device *vofa_uart);
-void bench::Telemetry::emit(const skywalker::robotics::CommandSnapshot &frame)
-```
-
-命令 sample 私有封装：日志约每 100 ms 输出同帧的模式/来源/年龄/原因，VOFA 可选每 20 ms 输出最终命令与拆分原因位。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `vofa_uart` | 观测专属设备 |
-| `frame` | manager.snapshot 得到的同一次发布，主通道使用 decision.command |
-
-**返回 / 输出：** start 返回 VOFA 初始化结果（未编译 VOFA 时为 0）；emit 不返回，记录拒绝帧计数。
-
-**线程 / 时序：** sample 观测线程调用；不是 lib 的通用机器人 telemetry 服务。
-
-**错误 / 边界：** VOFA 背压不会阻塞 manager；telemetry 不应反复重发旧运动命令或在控制线程打印高频长日志。
+| 对比项 | `Latest<T>` | `SnapshotCache<T>` |
+| --- | --- | --- |
+| 同步原语 | `k_mutex`（`K_NO_WAIT`） | `k_spinlock`（短临界区拷贝） |
+| 首次写入前读取 | 返回 `0`（输出默认构造 `T{}`） | 返回 `-EAGAIN`，不修改 `out` |
+| 锁竞争 / ISR | 锁忙返回 `-EAGAIN`；不可用于 ISR | 阻塞等待自旋锁；ISR 调用直接返回 `-EWOULDBLOCK` |
+| 适用场景 | 较大对象线程间非阻塞最新值传递 | 执行状态、命令与跨模块一致快照发布 |
 
 ## 调用示例
 
-### 将同一次发布的最终命令送到 VOFA
+### 实车诊断、SirinLink 发布与板载声光
+
+```cpp
+#include <core/clock.hpp>
+#include <robotics/vehicle/board_indicator.hpp>
+#include <robotics/vehicle/diagnostics.hpp>
+
+using namespace skywalker::robotics::vehicle;
+
+void initDiagnostics(Diagnostics &diag, BoardIndicator &indicator) {
+    (void)diag.start("sentry_chassis", "chassis", "steer=0.8A; drive=0.5A");
+    indicator.start(diag);
+}
+
+void reportCycle(Diagnostics &diag, BoardIndicator &indicator, float dt_us, bool active) {
+    const auto now_us = skywalker::core::monotonicTimeUs();
+    indicator.update(DiagnosticReason::Ready, active);
+    diag.status({.reason = DiagnosticReason::Ready, .valid = true, .enabled = active, .dt_us = dt_us});
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+    diag.publish(skywalker::robotics::diagnostics::Variable::ChassisDtUs, dt_us, now_us);
+#endif
+}
+```
+
+### 教学样例独立使用 `lib/vofa`
 
 ```cpp
 #include <lib/vofa/vofa.h>
 #include <robotics/command/command_manager.hpp>
-using namespace skywalker;
 
-int telemetryLoop(const device *telemetry_uart,
-                  const robotics::CommandManager &manager) {
+int telemetryLoop(const device *uart, const skywalker::robotics::CommandManager &manager) {
     static Vofa vofa{};
-    const int init = vofa_init(&vofa, telemetry_uart);
-    if (init < 0) return init;
-    robotics::CommandSnapshot frame{};
+    const int init = vofa_init(&vofa, uart);
+    if (init < 0) {
+        return init;
+    }
+    skywalker::robotics::CommandSnapshot frame{};
     for (;;) {
         if (manager.snapshot(frame) == 0) {
             const auto &c = frame.decision.command;
-            const float values[] = {c.chassis.vx_m_s, c.chassis.vy_m_s,
-                                    c.chassis.wz_rad_s, c.gimbal.yaw_rate_rad_s,
-                                    float(frame.decision.error)};
-            const int ret = vofa_send(&vofa, values, 5);
-            // ret==-ENOBUFS 时记录丢观测帧，继续下一周期。
-            (void)ret;
+            const float values[] = {c.chassis.vx_m_s, c.chassis.vy_m_s, c.chassis.wz_rad_s,
+                                    c.gimbal.yaw_rate_rad_s, float(frame.decision.error)};
+            (void)vofa_send(&vofa, values, 5);
         }
         k_sleep(K_MSEC(20));
     }
 }
 ```
 
-本函数仅调用一次，telemetry_uart 与遥控/裁判/视觉/板间设备独立。通道单位和顺序在主机侧对应配置。
+## 使用边界
 
-## 调用顺序
-
-1. 选独占观测 UART/CDC，静态构造 Vofa 并 vofa_init 一次。
-2. 采集一份完整 CommandSnapshot/执行快照；只在观测线程组装通道和低频日志。
-3. vofa_send 复制整帧，有背压则丢本次观测，下一周期用新值。
-4. 接收调参行时回调只复制请求，应用线程决定何时应用参数，保留控制所有权。
-
-## 配置与使用边界
-
-| 配置项 | 作用与前提 |
-| --- | --- |
-| `CONFIG_SKYWALKER_LIB_VOFA` | 依赖 SERIAL 与 SERIAL_SUPPORT_INTERRUPT，选择 UART_INTERRUPT_DRIVEN。 |
-| `VOFA_MAX_FLOATS / VOFA_TX_QUEUE_DEPTH` | 19 个 float 通道、4 帧有界队列；不是无限数据缓存。 |
-| `CONFIG_COMMAND_MANAGER_VOFA` | 三源 sample 的可选观测开关；串口选择和通道顺序见该 sample 配置。 |
-| `日志与观测周期` | 控制/仲裁线程持续运行，观测采用更低频率；当前命令台架 log=100 ms、VOFA=20 ms。 |
-
-- 浮点通道不要直接存完整 32 位 bitmask/大序号；需要精确原因位可像台架一样拆为低/高 16 位。
-- data 入队成功不等于主机已显示；串口断开也不能卡住控制循环。
-- Latest.get 的 0 不证明已经 publish；值类型要包含有效标志。
-- 对比仲裁观测和最终输出时用同一个 CommandSnapshot，避免分别读导致跨帧误判。
+- 32 位序号、毫秒时间或位掩码不要直接压进单个 float，应拆分为低/高 16 位（`Diagnostics` 内部已按此规范拆分）。
+- `gimbalResponse()` 输出的 32 通道 schema 113 与 `Legacy` 19/49 通道布局互不兼容，主机侧须按 `I0` 布局号区分。
+- 诊断发生硬故障时不会同步阻塞写串口，主机须基于单调时间戳判断停流，不可把最后一帧当成持续有效。
 
 ## 正文与源码
 
-- [统一诊断实现](../../lib/robotics/vehicle_diagnostics.cpp)
-- [共享资源与模式选择](../../config/vehicle/installed/README.md)
-- [调试指南](../guides/debugging.md)
-- [命令观测通道](../../samples/robotics/command_manager/README.md)
-- [视觉 VOFA 示例](../../samples/communication/vision/README.md)
-- [README.md](../../samples/motor/m2006_speed_control/README.md)
-- [README.md](../../samples/robotics/swerve/README.md)
-
-- [vofa.h](../../include/lib/vofa/vofa.h)
-- [latest.hpp](../../include/latest.hpp)
-- [snapshot_cache.hpp](../../include/robotics/execution/snapshot_cache.hpp)
-- [telemetry.cpp](../../samples/robotics/command_manager/src/telemetry.cpp)
-- [main.cpp](../../samples/motor/m2006_speed_control/src/main.cpp)
+- [统一诊断实现](../../lib/robotics/vehicle_diagnostics.cpp) · [诊断接口](../../include/robotics/vehicle/diagnostics.hpp) · [诊断默认配置](../../include/robotics/vehicle/diagnostics_config.hpp)
+- [SirinLink V2 引擎](../../include/robotics/diagnostics/sirin_link.hpp) · [变量目录](../../include/robotics/diagnostics/sirin_link_catalog.hpp) · [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp)
+- [云台双轴响应 VOFA 通道说明](../dev/云台双轴响应VOFA通道说明.md) · [声光驱动模块](../modules/drivers/indicators.md) · [调试指南](../guides/debugging.md)
+- [vofa.h](../../include/lib/vofa/vofa.h) · [latest.hpp](../../include/latest.hpp) · [snapshot_cache.hpp](../../include/robotics/execution/snapshot_cache.hpp) · [共享资源配置](../../config/vehicle/installed/README.md)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)
