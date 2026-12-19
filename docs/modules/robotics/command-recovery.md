@@ -1,19 +1,43 @@
 # 命令持续控制与电机独立恢复
 
-更新日期：2026-10-25。CommandManager 持续采样来源、仲裁并发布 CommandSnapshot。消费者分别检查最终命令和原始来源年龄。电机暂时掉线不能撤销来源、清掉用户运行意图或停止仍可计算的目标生产。
+SkyWalker 将 **上层输入授权（“该不该动”）** 与 **底层电机/总线恢复（“轴通不通”）** 彻底解耦：
 
-`sourceStamp()` 位于 `command_source.hpp`，提取遥控/视觉原始生产时间。快照读取、通信重发和 CAN commit 都不续期原输入。用户主动停止、急停、来源停更以及真实板启动身份变化仍按输入有效性处理。
+- **上层持续生产目标**：只要用户输入意图有效且新鲜，应用每周期持续下发目标，**绝不因为单台电机掉线或总线抖动就撤销运行意图或要求重新解锁**。
+- **底层独立逐轴恢复**：每台 `Motor` 与每条 `CanBus` 在底层独立执行清错、重新使能和重试；历史上的 `MotorSession`、`RecoveryGate` 与旧 `Group` 授权状态机已移除。
 
-MotorSession、RecoveryGate 和旧 Group 授权状态机已删除。Executor 直接检查用户意图和命令年龄，每周期更新各轴；Motor/CAN 独立清错、使能、重试。单台电机的恢复不创建新的操作授权，也不要求用户重新解锁。这个结论不适用于真实输入或板间上下文失效：当前双板操作授权在曾上线的对端掉线或 boot 改变后撤销，必须重新归中解锁。
+## 故障分类与恢复边界
 
-RunStatus.requested、member_count/active_count/waiting_count 是观测。state、ready 和 waiting reason 用于诊断，不是上层是否继续生产目标的统一条件；具体业务可以把真实测量、头部稳定性作为回中或供弹的输入条件。commit 的传输错误记录到诊断，不因单次 TX 错误调用全机构 suspend；suspend 用于真实输入停止和初始化配置错误。
+```mermaid
+flowchart TD
+    Event["运行期异常事件"] --> Type{"异常属于哪一类边界？"}
 
-SwerveHardware 逐轴读反馈、逐轴暂存或作废计算输出。舵向需要绝对角和速度，轮驱只需要速度；四模块没有全体事务回滚或对齐门控，但每个模块按最终优化角的 cos³ 缩速（`cosine_compensation` 默认 true）。GimbalAxis 保存业务目标；有效 Rate 输入的目标时间轴不因单轴执行掉线而重建。InertialGimbalAdapter 用两轴 output_valid 表达数学测量是否足够，电机执行状态不创建新输入边界；IMU frame_id/epoch 仍是真实坐标身份。
+    Type -- "输入 / 会话边界失效<br/>• 遥控左拨 Down / 急停<br/>• 手动档遥控断流或命令过期<br/>• 板间对端离线或 Boot ID 变化<br/>• 初始化配置错误" --> InputFault["撤销授权 / 挂起执行器<br/>• 云台 RcControlAdapter::withdraw()<br/>• 底盘 suspend() 挂起四轮与大 Yaw<br/>• 退回 Safe，必须重新归中解锁"]
 
-板间使用 v4，已删除 resume_generation。Endpoint 按实际 boot/link 建立上下文；生产序号、原始 source/command age 与接收缓存年龄共同保护输入有效期。库不要求 BigYaw ready/armed 才能发送请求；独立 `gimbal_dual_yaw` 上车策略对非零速度额外要求真实远端反馈新鲜，无反馈时最多发送已授权的零速 FollowCenter。`Disabled + 0` 和启用速度控制下的零速请求不同，详见[协议 v4 契约](../../protocols/interboard-v4.md)。
+    Type -- "执行器 / 物理总线瞬断<br/>• 单台电机掉线或报驱动错<br/>• 单次 CAN TX 失败或总线恢复<br/>• 单个舵轮模块反馈超时" --> MotorFault["保留上层运行意图<br/>• 仅隔离故障轴/故障总线，其他轴继续工作<br/>• CanBus/Motor 后台独立清错与重使能<br/>• 反馈恢复后控制器自动重建本轴历史<br/>• 不改写 Boot ID，不要求用户重新解锁"]
+```
 
-两个最终 sentry 应用均在自己的 `src/main.cpp` 中装配并执行，不再调用公共 vehicle_bench。云台使用物理遥控与 `manualCommandConfig()` 的 `require_external_run_gate=true`，每周期通过 `setOperatorGate()` 同步本地解锁/清故障会话；输入过期或安全档撤销授权。底盘不创建 CommandManager，只消费真实板间 OperatorControl、行走命令和大 Yaw 请求，并分别检查 boot、年龄和当前执行条件。
+## 核心设计原则
 
-当前最终云台已构造视觉来源、板间裁判来源和 ShooterExecutor；应用在 `vision-uart` 与接收器存在时覆盖 `allow_auto=true`（不受 `vision_execute_confirmed=false` 约束），视觉跟踪可用，发射执行器不要求热量/许可；底盘不启用实测功率闭环。这些能力不能从缺省零值、确认 bool 或功能开关推导为已验收。历史 [vehicle_integration](../../../samples/robotics/vehicle_integration/README.md) 仍保留公共运行体及宏组合；历史 shooter 的离散事件消费规则仍须遵守，恢复不补执行离线期间的旧动作。
+### 1. 原始时间戳不可续期
+`sourceStamp()`（见 `command_source.hpp`）提取遥控、视觉或导航的原始生产时刻。**快照读取、板间重发、CAN `commit()` 都不会刷新原始时间戳**。消费者同时检查最终命令年龄和原始来源年龄，防止重发旧帧把过期指令“续命”。
 
-硬件与控制参数来自[共享实车配置](../../../config/vehicle/installed/README.md)和 `include/robotics/vehicle/`；现场按[独立上车入口](../../../samples/bringup/README.md)选择具体模块与输出上限。旧[持续指令实施指南](../../dev/电机持续指令与独立自动恢复重构实施指南.md)记录先前迁移背景，当前装配以应用和上车入口为准。编译记录不能代替实板断电恢复、电气接线和停止时限确认。
+### 2. 状态仅作观测，不反控上层意图
+`RunStatus.requested`、`member_count / active_count / waiting_count`、`state / ready / waiting_reason` 仅用于诊断观测，**不是**上层是否继续生产目标的统一门禁：
+- 单次 `CanBus::commit()` 发送失败只记入诊断错误，不触发全机构 `suspend()`；`suspend()` 仅用于真实输入停止或初始化配置错误。
+- `Group` 仅负责显式批量 `enable()` / `disable()`，不向其他成员传播单轴故障。
+
+### 3. 各机构的独立容错行为
+
+| 机构 / 模块 | 单轴掉线或恢复时的行为 |
+| --- | --- |
+| **四舵轮 `SwerveHardware`** | 逐轴读取反馈并暂存输出：舵向需要绝对角与速度，轮驱只需速度。四轮无全体事务回滚，也不设全体对齐死锁，仅按最终转向误差的 $\cos^3$ 逐轮缩速（`cosine_compensation = true`）。 |
+| **云台 `GimbalAxis`** | 有效 Rate 输入的目标时间轴不因单轴执行掉线而重建；单轴恢复后由 `PositionMotor` 自动重置本轴控制历史。 |
+| **惯性适配 `InertialGimbalAdapter`** | 用 `output_valid` 表达数学测量是否足够；IMU `frame_id / epoch` 是真实坐标身份，电机执行恢复不重定义世界业务目标。 |
+| **大 Yaw 与板间 v4** | 库层不要求大 Yaw `ready / armed` 才发请求；`Disabled + 0` 与“已授权零速 `FollowCenter`（`heading_hold`）”语义严格区分，详见 [板间 v4 契约](../../protocols/interboard-v4.md)。 |
+| **发射 `ShooterExecutor`** | 单发按 `fire_event_id` 与原始事件时间去重；离线或恢复期间无法执行的旧发射事件直接丢弃，**恢复后绝不补发历史动作**。机械卡弹与热量策略仍由业务层管理，不能指望电机自动清错解除卡弹。 |
+
+## 相关入口
+
+- 电机持续控制调用细节：[电机工作链路](../../guides/motor-workflow.md) · [公共电机模型](../drivers/motor.md)
+- 双板主循环中的实际落点：[双主控 main() 与控制循环](../../applications/main-loop-flow.md)
+- 实车分阶段上车验证：[独立上车入口](../../../samples/bringup/README.md)

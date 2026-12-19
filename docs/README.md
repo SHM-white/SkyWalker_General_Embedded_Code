@@ -1,70 +1,105 @@
 # SkyWalker 文档中心
 
-文档按当前源码边界组织：工程与板级入口、可复用模块、跨模块工作流、整机应用。旧的 docs/01…19 文件名保留为迁移提示；正文以本目录链接指向的新页面为准。设计记录和待实施方案仍放在 dev/，不能当作当前 API 契约。
+这里按“**先看全局 → 再看核心机制 → 按模块查源码与 API → 上车调试与排障**”四条主线组织文档，同时提供面向 **开发者与 AI Agent 的代码速查表**，帮助在 1～2 跳内直达真实源码与配置。
 
-正式应用由云台 `GimbalApp` 和底盘 `ChassisApp` 分别装配。两板共享车型标定和声光诊断，接线、授权条件与未验收项见[双主控应用](applications/dual-controller.md)。**27 项编译成功仅为 2026-10-25 旧基线记录**。本次文档更新未运行构建、测试、烧录或实板验证。
+## 文档全景地图
 
-## 按任务开始
+```mermaid
+flowchart LR
+    Start["文档中心<br/>docs/README.md"] --> Arch["1. 全局架构与运行流"]
+    Start --> Mech["2. 核心机制与协议"]
+    Start --> Mod["3. 模块与 API 手册"]
+    Start --> Ops["4. 上车、标定与排障"]
 
-| 目标 | 阅读路线 |
-|---|---|
-| 换设备 / VS Code 容器 | [预构建开发容器](getting-started/devcontainer.md)：SDK/west 预初始化，C/C++ 固定 1.17.4 |
-| 首次构建和烧录 | [快速开始](getting-started/quickstart.md) → [板级支持](getting-started/boards.md) → [样例索引](getting-started/samples.md) |
-| 当前实车逐模块上车 | [独立上车入口表](../samples/bringup/README.md) → [共享实车配置](../config/vehicle/installed/README.md) → [诊断与观测](guides/debugging.md) |
-| 对接另一套底盘 / 云台 | [板间 v4 字节与物理量契约](protocols/interboard-v4.md) → [无输出板间观察](../samples/bringup/gimbal_link_observe/README.md) |
-| 直接查接口，不开服务 | [独立 Markdown 接口参考](api/README.md)；签名、参数、示例和时序均可直接阅读 |
-| 理解源码分层 | [架构与构建](getting-started/architecture.md) → [模块目录](modules/README.md) |
-| 控制 DJI / 达妙电机 | [公共电机模型](modules/drivers/motor.md) → [DJI](modules/drivers/motor-dji.md) / [达妙](modules/drivers/motor-dm.md) → [控制器](modules/control/motor-control.md) → [工作流](guides/motor-workflow.md)；旧代码见[迁移](guides/motor-migration.md) |
-| 读取 IMU 或姿态 | [IMU](modules/drivers/imu.md) → [Kalman 与矩阵](modules/drivers/kalman-matrix.md) → [双 IMU 样例](../samples/imu/dual_imu/README.md) |
-| 接收遥控、裁判或板间消息 | [通信模块](modules/communication/communication.md) → [调用示例](modules/call-examples.md) |
-| 从命令走到云台或底盘 | [命令来源服务](modules/robotics/command-service.md) → [机器人模块](modules/robotics/robotics.md) → [模块联动](applications/module-integration.md) |
-| 跟读 main()、定位某一控制周期 | [双板启动与主循环流程图](applications/main-loop-flow.md) → [声光诊断与观测](guides/debugging.md) |
-| 切换车型或新增标定 | [多车型标定与配置选择](guides/vehicle-calibration.md) → [共享硬件配置](../config/vehicle/installed/README.md) |
-| 配置双主控应用 | [双主控应用](applications/dual-controller.md) → [板间参考 v4](protocols/interboard-v4.md) → [模块联动](applications/module-integration.md) |
-| 查现场问题 | [调试与观测](guides/debugging.md) → [故障排查](guides/troubleshooting.md)；UART DMA 专项见 [说明](guides/uart-dma.md) |
+    Arch --> A1["架构与构建<br/>getting-started/architecture.md"]
+    Arch --> A2["双主控整车应用<br/>applications/dual-controller.md"]
+    Arch --> A3["main() 与逐周期流程<br/>applications/main-loop-flow.md"]
 
-## 接口与维护
+    Mech --> M1["模块联动与控制逻辑<br/>applications/module-integration.md"]
+    Mech --> M2["命令仲裁与授权门控<br/>modules/robotics/command-service.md"]
+    Mech --> M3["电机持续控制与恢复<br/>guides/motor-workflow.md"]
+    Mech --> M4["板间 v4 通信协议<br/>protocols/interboard-v4.md"]
 
-- [独立接口参考](api/README.md)：21 个模块的契约、参数、错误、生命周期和示例；浏览器模块页读取同一 Markdown。多函数声明已按行拆分，完整签名直接在 VS Code 或 GitHub 中可读。
-- [在线阅读器](architecture-browser/README.md#阅读器与手机端)：Qt 手册式标题层级、C/C++ 着色、手机目录与宽表格独立横向滚动。右上角可切换深色/浅色/跟随系统，并统一控制全部代码块的横向滚动或自动换行。
-- [移动端架构图和提交历史](architecture-browser/README.md#外观代码布局与移动端关系图)：手机优先显示关系文字与纵向调用链；文档更新记录由 Git 自动筛选，不再人工编写。
-- [文档同步清单](maintenance.md)：按源码变更定位文档，每次更新逐项完成接口、工作流、应用、图与发布。
-- [电机迁移](guides/motor-migration.md)：持续目标、逐轴自动恢复、取消 / 执行代次与旧 API 替换。
+    Mod --> D1["公共模块地图<br/>modules/README.md"]
+    Mod --> D2["21 份独立 API 手册<br/>api/README.md"]
+    Mod --> D3["调用示例手册<br/>modules/call-examples.md"]
 
-## 按源码层查找
+    Ops --> O1["实车逐模块上车 (21 工程)<br/>samples/bringup/README.md"]
+    Ops --> O2["多车型标定<br/>guides/vehicle-calibration.md"]
+    Ops --> O3["声光与遥测诊断<br/>guides/debugging.md"]
+    Ops --> O4["故障排查与 UART DMA<br/>guides/troubleshooting.md"]
+```
 
-### 工程与板级
+## 1. 人类开发者按任务查阅
 
-- [快速开始](getting-started/quickstart.md)：west workspace、构建、烧录与第一次上电。
-- [架构与构建](getting-started/architecture.md)：module、Kconfig/CMake、线程与消息边界。
-- [板级支持](getting-started/boards.md)：MC02、RoboMaster Type-C C 板与设备树。
-- [样例索引](getting-started/samples.md)：独立构建项目及硬件前提。
+| 你现在想做什么 | 推荐阅读路线 |
+| --- | --- |
+| **首次搭建环境 / 换机器** | [预构建开发容器](getting-started/devcontainer.md) → [快速开始](getting-started/quickstart.md) → [板级支持](getting-started/boards.md) |
+| **理清整车架构与双板分工** | [架构与构建](getting-started/architecture.md) → [双主控整车应用](applications/dual-controller.md) → [模块联动与控制逻辑](applications/module-integration.md) |
+| **跟读 `main()` 和每个控制周期** | [双主控 main() 与控制循环](applications/main-loop-flow.md) → [云台 README](../applications/sentry_gimbal/README.md) / [底盘 README](../applications/sentry_chassis/README.md) |
+| **调 DJI / 达妙电机与闭环** | [公共电机模型](modules/drivers/motor.md) → [DJI](modules/drivers/motor-dji.md) / [达妙](modules/drivers/motor-dm.md) → [电机控制器](modules/control/motor-control.md) → [电机工作链路](guides/motor-workflow.md) |
+| **看遥控、视觉、导航与命令仲裁** | [通信模块](modules/communication/communication.md) → [命令来源与仲裁服务](modules/robotics/command-service.md) → [执行器与双 Yaw](modules/robotics/executors.md) |
+| **对接另一套底盘或云台** | [板间 v4 协议](protocols/interboard-v4.md) → [板间传输后端](modules/communication/interboard-transports.md) → [无输出板间观察](../samples/bringup/gimbal_link_observe/README.md) |
+| **切换车型或修改机械/PID 标定** | [多车型标定与配置选择](guides/vehicle-calibration.md) → [共享实车配置](../config/vehicle/installed/README.md) |
+| **实车分阶段上车测试** | [21 个独立上车入口](../samples/bringup/README.md) → [样例索引](getting-started/samples.md) |
+| **查声光报错、VOFA / SirinLink 曲线** | [声光与遥测诊断](guides/debugging.md) → [故障排查](guides/troubleshooting.md) → [UART DMA 专项](guides/uart-dma.md) |
+| **直接查函数签名与生命周期** | [独立 Markdown API 手册](api/README.md) · [在线架构浏览器](architecture-browser/README.md) |
 
-### 可复用模块
+## 2. Agent 与开发者代码速查索引（Source of Truth）
 
-| 源码区域 | 文档 | 核心调用对象 |
-|---|---|---|
-| drivers/motor | [DJI](modules/drivers/motor-dji.md)、[达妙](modules/drivers/motor-dm.md) | Motor、Group、CanBus |
-| drivers/imu | [IMU](modules/drivers/imu.md) | ImuSource、ImuReceiver |
-| lib/control、lib/matrix | [控制算法](modules/control/algorithms.md)、[电机控制器](modules/control/motor-control.md)、[Kalman 与矩阵](modules/drivers/kalman-matrix.md) | C PID、KalmanFilter、QuaternionEkf、VelocityMotor、PositionMotor |
-| lib/communication | [UART、遥控、裁判、板间](modules/communication/communication.md)、[视觉](modules/communication/vision.md) | AsyncUart、RemoteReceiver、RefereeReceiver、InterBoardEndpoint、VisionReceiver |
-| lib/robotics | [命令来源服务](modules/robotics/command-service.md)、[云台与舵轮](modules/robotics/robotics.md)、[机构执行器](modules/robotics/executors.md)、[恢复](modules/robotics/command-recovery.md) | CommandManager、CommandArbiter、GimbalExecutor、ChassisExecutor、BigYawExecutor、ShooterExecutor |
-| 所有封装对象 | [调用示例手册](modules/call-examples.md) | 初始化、快照、周期更新与错误路径 |
+在定位源码或规划修改时，优先直接核对下表中的**权威源码与配置文件**，避免被 `docs/dev/` 中的历史方案误导：
 
-### 工作流与应用
+| 问题域 / 任务 | 权威源码与配置路径 | 对应主线文档 |
+| --- | --- | --- |
+| 云台主循环、模式切换、视觉接管、双 Yaw 分配 | `applications/sentry_gimbal/src/gimbal_app.{hpp,cpp}`、`head_imu_tracker.{hpp,cpp}` | [main() 控制循环](applications/main-loop-flow.md) · [云台应用](../applications/sentry_gimbal/README.md) |
+| 底盘主循环、四舵轮、大 Yaw 航向跟随、裁判转发 | `applications/sentry_chassis/src/chassis_app.{hpp,cpp}`、`chassis_telemetry.{hpp,cpp}` | [main() 控制循环](applications/main-loop-flow.md) · [底盘应用](../applications/sentry_chassis/README.md) |
+| 实车串口速率、CAN/UART 设备树别名、诊断开关 | `config/vehicle/installed/{common,gimbal,chassis}.overlay`、`{base,gimbal,chassis}.conf` | [共享实车配置](../config/vehicle/installed/README.md) |
+| 车型切换、电机 ID、方向、零点、PID 与限幅 | `include/robotics/vehicle/active_vehicle.hpp`、`calibration.hpp`、`profiles/sentry.hpp` | [多车型标定](guides/vehicle-calibration.md) |
+| 命令源注册、外部门控 revision、后台仲裁 | `include/robotics/command/`、`lib/robotics/command*.cpp` | [命令来源与仲裁](modules/robotics/command-service.md) · [命令 API](api/command.md) |
+| 双 Yaw 分配、惯性云台、舵轮、发射执行器 | `include/robotics/{gimbal,chassis,shooter,execution}/`、`lib/robotics/` | [机构执行器](modules/robotics/executors.md) · [持续控制与恢复](modules/robotics/command-recovery.md) |
+| 统一电机模型、CanBus 异步收发、DJI / 达妙协议 | `include/drivers/motor/`、`drivers/motor/` | [公共电机模型](modules/drivers/motor.md) · [电机工作链路](guides/motor-workflow.md) |
+| 纯 C PID/前馈/斜坡、Kalman/EKF、速度/位置环 | `include/control/`、`lib/control/`、`lib/matrix/` | [控制算法](modules/control/algorithms.md) · [Kalman 与矩阵](modules/drivers/kalman-matrix.md) |
+| 板载 BMI088、CAN3 外置头部 IMU、温控 | `include/drivers/imu/`、`drivers/imu/` | [IMU 模块](modules/drivers/imu.md) · [IMU API](api/imu.md) |
+| 板间 v4 协议编解码、Boot ID、0x0201 裁判分片 | `include/communication/interboard/`、`lib/communication/interboard/` | [板间 v4 协议](protocols/interboard-v4.md) · [板间 API](api/interboard.md) |
+| 视觉 AB 协议、DR16 遥控、裁判解析、AsyncUart | `include/communication/`、`lib/communication/` | [通信模块](modules/communication/communication.md) · [视觉模块](modules/communication/vision.md) |
+| WS2812 状态灯、蜂鸣器、`BoardIndicator`、VOFA/SirinLink | `drivers/{led,buzzer}/`、`include/robotics/vehicle/diagnostics*` | [声光与遥测诊断](guides/debugging.md) · [遥测 API](api/telemetry.md) |
 
-- [电机公共模型](modules/drivers/motor.md)：运行意图、命令 / 参考代次、停止进度、共享帧与独立恢复。
-- [电机端到端链路](guides/motor-workflow.md)：反馈、控制目标、总线提交、停机与恢复。
-- [模块联动](applications/module-integration.md)：遥控到云台、双主控到舵轮底盘。
-- [双主控应用](applications/dual-controller.md)：应用线程、默认阻断和硬件配置。
-- [调试](guides/debugging.md)、[故障排查](guides/troubleshooting.md)、[UART DMA 缓冲](guides/uart-dma.md)。
+### 关键运行时不变量（改代码前必看）
 
-## 资料、交互图和开发记录
+- **节拍与周期**：云台 `GimbalApp` 主循环 **1 ms (1 kHz)**，板间控制发送 **2 ms (500 Hz)**；底盘 `ChassisApp` 主循环 **2 ms (500 Hz)**；均使用 `core::PeriodicLoop` 绝对节拍。
+- **先快照后取时**：每周期必须先读取全部异步快照，再调用 `loop.beginCycle(...)` 获取校验时刻，防止高优先级工作线程写入“未来时间戳”。
+- **零堆与非缓存 DMA**：应用配置 `CONFIG_HEAP_MEM_POOL_SIZE=0`，所有对象静态构造；STM32H7 硬件 UART 的 `AsyncUart::DmaBuffers` 必须单独加 `__nocache`。
+- **单总线单提交**：一条物理 CAN 只创建一个 `CanBus`，所有轴 `update()` 后由应用主线程每周期统一 `commit()` 一次；执行器不持有总线也不调用 `commit()`。
+- **不刷新原始时间戳**：快照读取、板间重发与 CAN 提交均不延长遥控/视觉/裁判原始生产时间。
 
-- datasheets/ 保存电机、传感器、裁判系统和开发板 PDF；下载索引见 [DOWNLOAD_LINKS.txt](datasheets/DOWNLOAD_LINKS.txt)。
-- [架构与接口浏览器](architecture-browser/README.md) 提供当前双主控架构、最终上车蓝图、可点击模块关系、接口契约、调用示例和端到端链路；支持在页面内阅读本目录的 Markdown 正文及本地源码。运行 `bash docs/architecture-browser/run.sh`，打开脚本打印的地址。
-- [开发专题索引](dev/README.md) 收录设计方案、分析与待实施记录；以模块文档和源码判断当前状态。
-- `samples/bringup/` 是共享实车配置的固定上车入口；`applications/sentry_*` 各自装配对应控制器。其他 `samples/` 保留教学与历史台架用法，接线及输出路径以各自 README 为准。
-- 共享接线、驱动后端与串口所有权见 [installed 配置](../config/vehicle/installed/README.md)；协议唯一规范入口为 [interboard-v4.md](protocols/interboard-v4.md)。视觉、功率实测与有载发射的接入状态单独登记。
+## 3. 按层次完整目录
 
-> 独立示例与正式固件的装配不同；当前正式入口、诊断布局与实车参数优先查看各应用 README 和源码。
+### 入门与工程构建
+
+- [预构建开发容器](getting-started/devcontainer.md)：拉取已配置好的 SDK / west 环境。
+- [快速开始](getting-started/quickstart.md)：west workspace 初始化、编译与烧录。
+- [架构与构建](getting-started/architecture.md)：五层软件架构、Kconfig 能力树、数据与线程边界。
+- [板级支持](getting-started/boards.md)：`dm_mc02/stm32h723xx`、`rm_typec` 外设与烧录配置。
+- [样例索引](getting-started/samples.md)：独立可构建样例与硬件前提。
+
+### 整机应用与协议
+
+- [双主控整车应用](applications/dual-controller.md)：两板物理总线拓扑、跨板时序与构建命令。
+- [双主控 main() 与控制循环](applications/main-loop-flow.md)：`GimbalApp`（9 阶段）与 `ChassisApp`（6 阶段）完整启动与逐周期流程图。
+- [模块联动与控制逻辑](applications/module-integration.md)：双 Yaw 协同分配、云台系→车体系坐标换系、配置与诊断边界。
+- [板间 v4 协议](protocols/interboard-v4.md)：帧格式、消息 ID、Boot ID 会话绑定与 `0x0201` 裁判原始帧分片。
+
+### 可复用模块与 API
+
+- [公共模块地图](modules/README.md)：模块依赖图与源码/样例映射。
+- [独立 Markdown 接口参考](api/README.md)：21 个模块的签名、参数、错误码与生命周期手册。
+- [封装模块调用示例](modules/call-examples.md)：初始化、快照、周期更新与错误路径范例。
+- **驱动与控制**：[公共电机模型](modules/drivers/motor.md) · [DJI 电机](modules/drivers/motor-dji.md) · [达妙电机](modules/drivers/motor-dm.md) · [IMU](modules/drivers/imu.md) · [Kalman 与矩阵](modules/drivers/kalman-matrix.md) · [纯 C 控制算法](modules/control/algorithms.md) · [电机控制器](modules/control/motor-control.md)
+- **通信与机器人**：[通信层总览](modules/communication/communication.md) · [板间传输后端](modules/communication/interboard-transports.md) · [视觉与 AB 协议](modules/communication/vision.md) · [命令来源与仲裁服务](modules/robotics/command-service.md) · [机器人算法总览](modules/robotics/robotics.md) · [机构执行器](modules/robotics/executors.md) · [持续控制与独立恢复](modules/robotics/command-recovery.md)
+
+### 调试、标定与维护
+
+- [电机持续控制工作流](guides/motor-workflow.md) · [旧版电机 API 迁移](guides/motor-migration.md)
+- [多车型标定与配置选择](guides/vehicle-calibration.md)
+- [声光诊断与遥测观测](guides/debugging.md) · [故障排查](guides/troubleshooting.md) · [STM32 UART DMA nocache 说明](guides/uart-dma.md)
+- [架构浏览器说明](architecture-browser/README.md) · [文档同步维护清单](maintenance.md) · [开发专题归档（非现行契约）](dev/README.md)

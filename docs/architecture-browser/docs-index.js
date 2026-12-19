@@ -7,14 +7,34 @@ window.SKYWALKER_DOCS = [
     "group": "文档入口"
   },
   {
-    "title": "双主控整车框架",
+    "title": "双主控整车应用",
     "path": "docs/applications/dual-controller.md",
     "group": "整机与联动"
   },
   {
-    "title": "模块联动与调用路线",
+    "title": "双主控 main() 与控制循环",
+    "path": "docs/applications/main-loop-flow.md",
+    "group": "整机与联动"
+  },
+  {
+    "title": "模块联动与控制逻辑",
     "path": "docs/applications/module-integration.md",
     "group": "整机与联动"
+  },
+  {
+    "title": "板间协议 v4 契约",
+    "path": "docs/protocols/interboard-v4.md",
+    "group": "整机与联动"
+  },
+  {
+    "title": "多车型标定与配置选择",
+    "path": "docs/guides/vehicle-calibration.md",
+    "group": "调试与工作流"
+  },
+  {
+    "title": "公共电机模型与状态契约",
+    "path": "docs/modules/drivers/motor.md",
+    "group": "模块与接口"
   },
   {
     "title": "架构与接口浏览器",

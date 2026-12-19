@@ -1,43 +1,81 @@
 # 注册式命令来源与后台仲裁服务
 
-更新日期：2026-11-16。按当前 `main@4c6cba8` 的 `command_source.hpp`、`command_manager.hpp` 和 `command_manager.cpp` 补齐运行契约。命令库分成同步策略核心和后台服务两层；下图表示可组合的库能力，不表示最终应用会同时启动三类来源：
+命令模块分为两层：**同步仲裁核心 `CommandArbiter`** 与 **后台服务 `CommandManager`**。`CommandManager` 负责管理输入来源与许可源、在后台线程定期采样并调用 `CommandArbiter`，最后发布**非消费式 `CommandSnapshot`**，自身不操作任何执行器或 CAN 总线。
 
-~~~text
-Remote / Vision / Navigation ─┐
-                               ├─ CommandManager worker
-UART / 板间裁判许可来源 ────────┘       │
-                                      ▼
-                           CommandArbiter::update()
-                                      │
-                         CommandSnapshot publication
-                           ┌──────────┴──────────┐
-                           ▼                     ▼
-                      current()              snapshot()
-~~~
+## 1. 服务架构与数据流
 
-CommandArbiter 接收一次 CommandInputs 并同步生成 CommandDecision。CommandManager 负责注册输入源和许可源、启动来源、按配置周期调用仲裁器，并发布非消费式结果快照。CommandManager 本身没有 update、configError、reset 或 stop/restart 接口。
+```mermaid
+flowchart LR
+    subgraph Sources["可注册输入源 (每角色至多 1 个)"]
+        S1["RemoteSource<br/>(Operator · 必选)"]
+        S2["VisionSource<br/>(Aim · 可选)"]
+        S3["NavigationSource<br/>(Navigation · 可选)"]
+    end
 
-## 来源接口与内置适配器
+    subgraph Perm["可选裁判许可源"]
+        P1["InterBoardRefereeSource<br/>(正式云台：消费板间重组帧)"]
+        P2["RefereePermissionSource<br/>(独立裁判 UART)"]
+    end
 
-ICommandSource 表示一个输入来源，role 固定为 Operator、Aim 或 Navigation。一个 CommandManager 最多注册三个输入来源，每个角色至多一个；必须注册 Operator，Aim/Navigation 可选。IPermissionSource 单独提供裁判许可，不与运动目标竞争。
+    App["应用主线程 (GimbalApp)<br/>setOperatorGate(run, session, selection) → revision<br/>setPlantState(pitch_rad, valid)"]
 
-内置适配器位于 [receiver_sources.hpp](../../../include/robotics/command/receiver_sources.hpp)：
+    CM["CommandManager 后台线程<br/>(默认 10 ms 周期 · 每轮最多取 32 条遥控队列帧)"]
+    ARB["CommandArbiter::update()<br/>同步优先级与新鲜度仲裁"]
+    SNAP["非消费式 CommandSnapshot<br/>(观测输入 + 最终决策 + 来源诊断 + revision)"]
 
-- RemoteSource 把 RemoteReceiver 快照适配为 Operator 消息。
-- VisionSource 把 VisionReceiver 的 Aim Measurement 适配为 Aim 消息。
-- NavigationSource 把 NavigationReceiver 的 Command 适配为 Navigation 消息。
-- InterBoardRefereeSource 在云台端消费经板间 Endpoint 重组的裁判原始帧，不额外占用本地裁判 UART。
-- RefereePermissionSource 在后台 worker 调用 RefereeReceiver::poll() 并提供裁判许可。
+    S1 --> CM
+    S2 --> CM
+    S3 --> CM
+    P1 --> CM
+    P2 --> CM
+    App --> CM
+    CM --> ARB --> SNAP
+    SNAP --> Out1["snapshot()：完整观测 + 决策 + 诊断"]
+    SNAP --> Out2["current()：仅复制 RobotCommand"]
+```
 
-适配器传递原始时间戳。消息拷贝不能刷新来源有效期。来源 sample 返回 -EAGAIN 时管理器保留上次缓存；其他错误会让对应缓存失效，并把错误放入诊断字段。RefereeReceiver 不公开串口丢块计数，因此裁判诊断不会伪造该计数。
+## 2. 操作授权与模式切换状态机
 
-## 初始化与非消费式读取
+执行线程通过 `setOperatorGate(run_allowed, unlock_session, selection)` 将本地真实遥控解锁与档位意图发布给 `CommandManager`，并取回单调递增的 **`revision`**（**注意：返回值是版本号，不是错误码**）。只有 `run_allowed`、解锁 `session`、主模式或行为类别发生变化时才推进 `revision`；每帧更新遥控时间戳不会无故递增 `revision`。
 
-注册、绑定和启动只能由一个启动线程在 start 前完成。manager、source、receiver、协议对象和 DMA 缓冲区都需要静态或等同的长期生命周期。start 依次启动来源和已绑定的许可源，然后创建后台仲裁线程；返回 0 只表示线程已创建，不代表输入在线或已经发布首个仲裁结果。
+```mermaid
+stateDiagram-v2
+    [*] --> Safe: 上电默认未授权 (require_external_run_gate=true)
 
-下面使用当前手动云台的配置方式，注册物理遥控并由执行线程显式提供运行授权：
+    Safe --> Manual: 归中解锁且拨杆进入手动/键鼠档
+    Safe --> Autonomous: 归中解锁且进入导航/巡航档 (需 setupReady)
 
-~~~cpp
+    Manual --> Autonomous: 拨杆切换至导航/巡航档
+    Autonomous --> Manual: 拨杆切回手动/键鼠档
+
+    Autonomous --> NavHold: 已获权导航档下遥控断流\n(navigation_hold 保持自主选择)
+    NavHold --> Autonomous: 遥控恢复且仍为导航档
+
+    Manual --> Safe: 左拨 Down 急停 / 遥控断流 / 对端离线或 Boot ID 变化
+    Autonomous --> Safe: 左拨 Down 急停 / 对端离线或 Boot ID 变化
+    NavHold --> Safe: 对端离线或 Boot ID 变化 (withdraw)
+```
+
+执行线程读到 `CommandSnapshot` 后，通过核对 **`(snapshot 成功 && session 匹配 && revision 匹配 && 主模式/自主行为匹配)`** 来拒绝异步线程尚未同步完的旧决策；在约 10 ms 的跨线程同步窗口内，若仍获权且上轮为 Active，云台可用本地 `Hold` 平滑过渡，避免 J4310 瞬间失能。
+
+## 3. 来源接口与内置适配器
+
+- **`ICommandSource`**：固定角色为 `Operator`、`Aim` 或 `Navigation`。一个 `CommandManager` 最多注册 3 个输入源（每角色至多 1 个），`Operator` 必选，`Aim` / `Navigation` 可选。
+- **`IPermissionSource`**：独立提供裁判输出许可，不与运动目标竞争。**未绑定许可源不会导致 `start()` 失败**；运行期缺失或过期的许可不会伪装成明确拒绝，仅有效拒绝才会触发限制。
+- 内置适配器位于 [receiver_sources.hpp](../../../include/robotics/command/receiver_sources.hpp)：
+  - `RemoteSource`：适配 `RemoteReceiver`，并实现 `nextOperatorFrame()` 逐帧交付原始遥控/鼠标边沿事件（worker 每轮最多消费 32 帧，先按边界处理 Safe 与鼠标发射边沿，再执行仲裁）。
+  - `VisionSource`：适配 `VisionReceiver` 的 Aim Measurement。
+  - `NavigationSource`：适配 `NavigationReceiver` 的自主运动命令。
+  - `InterBoardRefereeSource`：云台端消费经板间 Endpoint 重组的裁判原始帧，不占本地 UART。
+  - `RefereePermissionSource`：在后台 worker 轮询本地 `RefereeReceiver::poll()`。
+
+> **时间戳规则**：所有适配器原样传递原始采样时间戳；`sample()` 返回 `-EAGAIN` 时保留上次缓存，其他错误使缓存失效并写入诊断字段。读取 `snapshot()` / `current()` 绝不消费队列边沿，也绝不续期来源时间戳。
+
+## 4. 初始化与典型调用
+
+注册、绑定和 `start()` 必须由启动线程在运行前顺序完成，所有 `manager`、来源、接收器与 DMA 缓冲区需具备静态或同等长期生命周期。所有接口仅限线程上下文调用，**禁止在 ISR 中调用**（ISR 调用 `setOperatorGate()` 不写入且返回 0）。
+
+```cpp
 #include <robotics/command/receiver_sources.hpp>
 #include <robotics/vehicle/manual_profile.hpp>
 
@@ -53,81 +91,47 @@ static CommandManager manager(vehicle::manualCommandConfig());
 int startCommandService() {
     int ret = manager.registerSource(operator_source);
     if (ret == 0) ret = manager.start();
-    return ret;
+    return ret;  // 返回 0 仅表示后台线程已创建，首次发布前 snapshot() 返回 -EAGAIN
 }
 
-void executionCycle(bool run_allowed, std::uint32_t clear_event_id) {
-    // run_allowed 来自真实遥控解锁状态；清故障事件改变授权会话。
-    manager.setOperatorGate(run_allowed, clear_event_id);
+void executionCycle(bool run_allowed, std::uint32_t unlock_session,
+                    const OperatorSelection &selection,
+                    float pitch_joint_rad, bool pitch_valid) {
+    const auto revision = manager.setOperatorGate(
+        run_allowed, unlock_session, selection);
+    manager.setPlantState(pitch_joint_rad, pitch_valid);  // 供巡航摆头播种
+
     CommandSnapshot frame{};
     if (manager.snapshot(frame) == 0) {
-        // 仍须检查 command 与 sourceStamp(frame, source) 的年龄。
-        // 将当前命令交给本工程显式构造的本地执行器。
+        // 核对 frame.decision 的 session / revision，以及 command 与 sourceStamp 年龄
     }
-}
-~~~
-
-`manualCommandConfig()` 使用 PhysicalRemote，`require_external_run_gate=true`、`require_referee_for_chassis/gimbal/shooter=false`、`allow_auto=false`。启用外部门控后，服务初始不允许运行；应用根据真实遥控安全档归中和解锁动作调用 `setOperatorGate()`，不能在启动时写入永久 true 来代替操作输入。`setRunAllowed(bool)` 是不指定会话号时的便捷入口。授权或 session 改变会撤销旧鼠标发射意图；接收队列里跨越授权边界的帧仍按其原始时间处理。
-
-需要裁判约束的独立工程可另行构造 RefereeReceiver 和 RefereePermissionSource，在 `start()` 前调用 `bindPermissions(permission_source)`，并按机构把 `require_referee_for_chassis/gimbal/shooter` 设为 true，同时确认构建期裁判版本与电气接口。库默认的 require_referee 策略与上述手动应用配置不同。**未绑定许可来源不会单独导致 `start()` 失败**；运行期缺失/过期许可字段不应假装为明确拒绝，只有当前有效的许可拒绝才构成相应约束。
-
-需要自动瞄准时，另行静态构造 VisionReceiver、AbProtocol 和 VisionSource，在 manager.start() 前 registerSource(vision_source)。注册顺序不代表优先级；仲裁规则由 CommandArbiter 配置决定。没有组装视觉来源时应设置 allow_auto=false。
-
-snapshot() 提供同一时刻的观测输入、最终决策和来源诊断；current() 只复制最终 RobotCommand。读取不消费结果，也不会更新时间戳或保证收到新序号。首次发布前返回 -EAGAIN；start 失败会发布无效的 Disabled 结果，已启动来源仍须保持存活。所有接口只能在线程上下文使用，不能在 ISR 调用。
-
-## 操作档位、队列边沿与本地扫描
-
-执行线程调用完整的 `setOperatorGate(run_allowed, session, selection)`：三个参数一次写入授权意图、解锁会话以及 `OperatorSelection`。返回值是门控 revision，用于执行侧识别旧版本决策，**不是错误码**。是否允许运行、session、模式或行为类别变化才推进 revision；每帧更新 `accepted_remote_stamp` 不应让鼠标连点/长按每轮失效。两个巡航转速子档归属同一行为类别。ISR 调用不写入，返回 0。
-
-```cpp
-const auto revision = manager.setOperatorGate(
-    run_allowed, unlock_session, operator_selection);
-manager.setPlantState(pitch_joint_rad, pitch_feedback_valid);
-CommandSnapshot frame{};
-if (manager.snapshot(frame) == 0) {
-    // 将 revision 与 frame.decision 内的操作版本约束一并核对。
-    // snapshot() 不延长任何原始来源的有效期。
 }
 ```
 
-`setPlantState()` 提供 Pitch 实测关节角与有效位，用于巡航摆头进入时播种。它不更新电机，也不代替真实反馈。若没有有效 Pitch 反馈，执行者不得根据文档假设扫描已就绪。
+需要自行控制采集线程与周期时，可直接实例化单写入者对象 `CommandArbiter`：
 
-`ICommandSource::nextOperatorFrame()` 默认为 `-ENOTSUP`；`RemoteSource` 可逐帧提供原始操作事件。manager worker 每轮最多取 32 帧，先按边界/许可处理遥控 Safe 与鼠标发射事件，再完成本轮仲裁；`snapshot()` / `current()` 均为非消费读取，不取走队列中的边沿。来源、Navigation 和裁判诊断各有独立字段，不能用读快照的时间替换消息生产时间。
-
-## 同步仲裁核心
-
-需要自行管理采集线程和周期的程序可直接使用 CommandArbiter：
-
-~~~cpp
+```cpp
 CommandArbiter arbiter(config);
 if (arbiter.configError() < 0) {
-    // 阻止启动并记录配置错误。
+    // 阻止启动并记录配置错误
 }
-
 CommandInputs input{};
 input.now_us = core::monotonicTimeUs();
-input.remote = remote_state;     // 保留遥控源的 stamp
-input.vision = aim_measurement;  // 保留视觉源的 stamp
-input.referee = referee_state;   // 保留权限字段的 stamp
-
+input.remote = remote_state;
+input.vision = aim_measurement;
+input.referee = referee_state;
 const CommandDecision decision = arbiter.update(input);
-if (decision.error == 0) {
-    // 使用本次 decision.command；错误时不要转发上一次命令。
-}
-~~~
+```
 
-CommandArbiter 是单写入者对象；调用者负责序列化 update 与 reset。其配置类型由 CommandManager::Config 作为别名提供，但两类对象职责不同。
+## 5. 各工程接入与 Kconfig 开关
 
-## 当前接入状态与配置
+| 工程 | 接入方式 |
+| --- | --- |
+| `applications/sentry_gimbal` | 注册 `RemoteSource` + 可选 `VisionSource` / `NavigationSource`，绑定 `InterBoardRefereeSource`；在 `manualCommandConfig()` 之上覆盖裁判许可、视觉与巡航策略，每周期调用 `setOperatorGate()` |
+| `applications/sentry_chassis` | **不运行** `CommandManager`，直接消费经 Boot ID 与年龄校验的板间运动请求 |
+| `samples/robotics/command_manager` | 注册遥控 + 视觉 + 本地裁判三源，用于台架验证 |
+| `samples/robotics/command_safety` | 仅注册 `RemoteSource`，用于验证 Safe/Manual 与断流恢复 |
 
-- samples/robotics/command_manager 注册 RemoteSource、VisionSource 和 RefereePermissionSource，三路都进入 CommandManager worker；sample README 记录当前台架策略和接线。
-- samples/robotics/command_safety 只注册 RemoteSource，使用同一后台服务观察 Safe/Manual 和遥控断流恢复。
-- [applications/sentry_gimbal](../../../applications/sentry_gimbal/README.md) 在独立 main 中注册 RemoteSource、VisionSource 和 NavigationSource，并通过 `InterBoardRefereeSource` 绑定板间裁判许可；使用物理 RC 外部 `setOperatorGate()` 门控策略。它在 `manualCommandConfig()` 之上覆盖 `require_referee_for_chassis/gimbal=true`、`allow_auto`（按 alias 与接收器）和巡航映射，因此不能只看共享工厂的默认值判断应用门控。惯性适配、机械执行和板间发送由其主循环装配，CommandManager 不代替这些对象。
-- [applications/sentry_chassis](../../../applications/sentry_chassis/README.md) 不创建 CommandManager 或本地永久授权，直接消费经过 boot/年龄校验的板间操作授权与运动请求。其固定手动配置不启用功率闭环或有载发射。
-- [samples/bringup](../../../samples/bringup/README.md) 的执行入口按阶段选择真实 RC 或板间授权，观察入口只观察输入；硬件与控制值来自[共享实车配置](../../../config/vehicle/installed/README.md)。每个 main 自己装配，不通过历史角色宏调用公共 run。
-- 历史 [vehicle_integration](../../../samples/robotics/vehicle_integration/README.md) 仍保留 vehicle_bench 与 VEHICLE_* 宏组合，仅描述旧运行体；其附加 conf 不构成最终应用的配置入口。
-- 应用的 GimbalExecutor 与 ChassisExecutor 负责本地反馈、执行条件、使能和故障恢复；CommandManager 不操作电机或 CAN。
+启用后台服务需开启 `SKYWALKER_ROBOTICS_COMMAND` 与 `SKYWALKER_COMMAND_SERVICE`（默认周期 `SKYWALKER_COMMAND_PERIOD_MS = 10`）；仅观察 IMU 或单轴机械测试的工程无需开启。
 
-使用后台服务需要启用 SKYWALKER_ROBOTICS_COMMAND 与 SKYWALKER_COMMAND_SERVICE，并打开相应通信来源。只观察 IMU、只执行机械单轴且不创建 CommandManager 的工程无需开启后台服务；共享 gimbal_profile 中的硬件/PID/轴/IMU配置不依赖命令线程。遥控来源还需要 SKYWALKER_REMOTE_RECEIVER；裁判来源需要 SKYWALKER_REFEREE 与 SKYWALKER_UART_TRANSPORT；视觉来源需要 SKYWALKER_VISION_RECEIVER 与 AB 协议。周期、优先级和栈由 SKYWALKER_COMMAND_PERIOD_MS、SKYWALKER_COMMAND_PRIORITY、SKYWALKER_COMMAND_STACK_SIZE 配置，默认周期为 10 ms。
-
-相关入口：[机器人模块](robotics.md)、[双主控应用](../../applications/dual-controller.md)、[三源命令管理样例](../../../samples/robotics/command_manager/README.md)。
+相关文档：[机器人模块总览](robotics.md) · [机构执行器](executors.md) · [持续控制与独立恢复](command-recovery.md) · [命令 API 手册](../../api/command.md)

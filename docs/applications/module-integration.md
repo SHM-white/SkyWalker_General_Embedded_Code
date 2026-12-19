@@ -1,59 +1,111 @@
-# 模块联动与调用路线
+# 模块联动与控制逻辑
 
-当前正式应用概览按 2026-11-15（代码基线 `dd3f673`）整理。当前两个 sentry 应用各自持有 `main.cpp`、设备实例、初始化顺序和执行循环；上车阶段也分别有独立工程。共同使用 [实车配置与 profile](../../config/vehicle/installed/README.md) 以及已有驱动、协议、控制器和执行器 API，不再由公共 `vehicle_bench::run()` 调度最终应用。
+本文串联 SkyWalker 各个公共模块在**正式双主控应用**中的真实协作逻辑，重点用流程图说明最容易混淆的三条细节链路：**分层职责边界**、**双 Yaw 运动分配与大 Yaw 世界航向跟随**、以及**底盘云台系→车体系坐标换系**。
 
-| 层 | 当前职责与边界 |
-| --- | --- |
-| Remote / IMU 来源 | 保存实际采样 stamp、质量和参考；读取快照不续期 |
-| RcControlAdapter | 对 DR16 输入执行归中与解锁；导航档允许满足条件的掉线保持，细节见云台应用 |
-| CommandManager | 后台采样与仲裁，并接受执行循环发布的真实操作门控 |
-| 航向适配 / 运动学 | 正式云台使用外置头部 IMU 与板载 BMI088，底盘将云台系速度变到车体系 |
-| Executor | 检查命令、来源、许可和反馈时效，保存目标并处理停止与恢复边界 |
-| Motor / CanBus | 保存电机意图，推进协议使能、反馈和总线恢复；由应用协调每周期提交 |
-| InterBoardEndpoint | 编解码 v4、boot 绑定、转发年龄和状态生产时效；不代替执行器判定 |
-| Diagnostics | 接受观测快照，统一日志/JustFloat 输出；不写目标或影响解锁 |
+逐周期代码顺序请对照 [双主控 main() 与控制循环](main-loop-flow.md)，物理接线与构建命令见 [双主控整车应用](dual-controller.md)。
 
-## 当前云台链
+## 1. 模块分层与职责边界
 
-[云台 main](../../applications/sentry_gimbal/src/main.cpp) 装配 DR16、板载 BMI088、CAN3 外置头部 IMU、视觉与导航来源、双轴及发射执行器；视觉和导航来源同时受设备树别名与 Kconfig 控制。遥控或自主命令经 `CommandManager` 仲裁，双 Yaw 分配器生成小 Yaw 和大 Yaw 运动意图。外置 IMU 提供视觉世界姿态参考，板载 BMI088 提供载体航向与角速度。
+两个正式应用各自在 `src/main.cpp` 中静态装配 `GimbalApp` / `ChassisApp`，与 [21 个独立上车工程](../../samples/bringup/README.md) 共享 [installed 物理配置](../../config/vehicle/installed/README.md) 和 `include/robotics/vehicle/` 车型标定，不再使用旧的公共 `vehicle_bench::run()`。
 
-```text
-遥控 / 导航 / 视觉 → CommandManager → 云台 / 发射执行器
-头部 IMU + 载体 BMI088 → 视觉适配与双 Yaw 分配
-行走、大 Yaw 和载体航向 → USART10 Endpoint → 底盘
-底盘裁判原始帧 → 云台重组并转发至导航
+| 模块层 | 负责什么 | 明确不负责什么 |
+| --- | --- | --- |
+| **Remote / IMU / Vision 来源** | 采集原始数据并保留真实采样时间戳、质量位与参考代次 | 不在读取快照时刷新时间戳 |
+| **`RcControlAdapter`** | DR16 归中解锁、急停撤权、导航档掉线保持 (`navigation_hold`) | 不直接操作电机或执行器 |
+| **`CommandManager`** | 后台轮询来源、消费遥控队列边沿、同步调用 `CommandArbiter` 发布非消费快照 | 不持有执行器、不操作 CAN |
+| **`DualYawMotionAllocator` / 运动学适配** | 拆分头部世界速率到小 Yaw/大 Yaw；底盘将云台系平移旋转至车体系 | 不直接写 CAN 或决定全局解锁 |
+| **`Executor`（云台/底盘/大 Yaw/发射）** | 校验命令、来源、许可与反馈年龄，维护业务目标、停止与恢复边界 | 不创建或 `commit()` 物理 CAN |
+| **`Motor` / `CanBus` / `Group`** | 保存每轴暂存目标，独立推进使能/清错/总线恢复；`Group` 仅批量启停 | 不传播单轴故障到其他轴 |
+| **`InterBoardEndpoint`** | v4 帧编解码、Boot ID 绑定、转发年龄统计与 `0x0201` 裁判分片重组 | 不替执行器放行过期命令 |
+| **`Diagnostics` / `BoardIndicator`** | 后台队列输出 Log/VOFA/SirinLink V2 与声光状态提示 | 不阻塞控制线程，不影响输出授权 |
+
+## 2. 双 Yaw 协同分配与大 Yaw 航向跟随逻辑
+
+哨兵双 Yaw 的核心设计是：**云台只表达头部世界角速度/姿态意图，由 `DualYawMotionAllocator` 拆成小 Yaw 关节轨迹 + 大 Yaw 世界角速度（`0x0402`）；底盘不直接接收大 Yaw 关节速度，而是结合自身车体陀螺与云台载体航向（`0x0404`）解算大 Yaw 关节速度**。
+
+```mermaid
+flowchart TD
+    subgraph GimbalSide["云台板 · GimbalApp (1 kHz)"]
+        Intent["头部世界速率/目标意图<br/>(手动 / 巡航 Scan / 视觉外推)"]
+        Sens["传感器输入<br/>板载 BMI088 载体航向 + 头部 IMU<br/>小 Yaw 编码器 + 对端大 Yaw 反馈"]
+        Alloc["DualYawMotionAllocator::update()<br/>行程与制动包络 · 载体加速度补偿 · 居中项"]
+        HeadPath{"头部 IMU 就绪且<br/>满足直控条件？"}
+        HeadCtrl["HeadImuVisionController<br/>头部世界惯性直控"]
+        EncPath["编码器回退路径<br/>(优先用分配关节速率，否则扣载体角速度)"]
+        GExec["GimbalExecutor::update() → CAN1/CAN2"]
+        BigAuth{"小 Yaw 本地就绪(100 ms 容忍)<br/>+ 操作/云台授权 + 对端在线<br/>+ 载体航向新鲜？"}
+        TxBig["0x0402 BigYawRequest<br/>mode=FollowCenter + 世界角速度<br/>0x0404 载体航向 (500 Hz)"]
+        TxHold["0x0402 mode=FollowCenter (零速)<br/>或 mode=Disabled"]
+
+        Intent --> Alloc
+        Sens --> Alloc
+        Alloc --> HeadPath
+        HeadPath -->|是| HeadCtrl --> GExec
+        HeadPath -->|否| EncPath --> GExec
+        GExec --> BigAuth
+        BigAuth -->|全部满足| TxBig
+        BigAuth -->|未就绪/未授权| TxHold
+    end
+
+    subgraph ChassisSide["底盘板 · ChassisApp (500 Hz)"]
+        RxCheck{"0x0402 有效且<br/>mode==FollowCenter？"}
+        GyroCheck{"车体 BMI088 陀螺新鲜(≤50 ms)<br/>且 BigYawWorldHeadingFollower 成功？"}
+        RateOut["限幅大 Yaw 关节目标速度<br/>(rate_abs_max_rad_s)"]
+        HeadingHold["保留 FollowCenter<br/>关节目标速度清零 (heading_hold)<br/>防止 J4310 失能自由转动"]
+        BExec["BigYawExecutor::update() → CAN3 (大 Yaw)"]
+
+        RxCheck -->|是| GyroCheck
+        RxCheck -->|否| BExec
+        GyroCheck -->|是| RateOut --> BExec
+        GyroCheck -->|否| HeadingHold --> BExec
+    end
+
+    TxBig --> RxCheck
+    TxHold --> RxCheck
 ```
 
-控制循环为 5 ms；板间请求每 10 ms 提交。授权、新鲜度和参考有效性决定实际输出，详见[云台应用](../../applications/sentry_gimbal/README.md)与[双主控应用](dual-controller.md)。
+**关键设计点**：
+- **为什么底盘航向暂失时用零速 `FollowCenter`（`heading_hold`）而不是立即 `Disabled`？** 避免因载体航向短暂丢包就让大 Yaw J4310 失能自由滑转；同时该保持仍受执行器门控，遇到明确停机、对端离线或请求过期仍会立即撤销。
+- **为什么小 Yaw 就绪保留 100 ms 容忍窗？** 吸收单轴反馈偶发抖动，避免大 Yaw 通道频繁启停；但前提依然要求授权有效、决策匹配且对端在线。
 
-## 当前底盘链
+## 3. 底盘云台系→车体系坐标换系与舵轮执行
 
-[底盘 main](../../applications/sentry_chassis/src/main.cpp) 显式创建八个舵轮 Motor、Group、SwerveHardware、ChassisExecutor、大 Yaw Motor/BigYawExecutor 和三条物理 CAN。CAN1 是四舵向，CAN2 是四轮驱，CAN3 是大 Yaw；旧“CAN3 轮驱、CAN2 大 Yaw”的表述已过期。
+云台发出的 `0x0101` 平移速度 `(vx, vy)` 位于**云台坐标系**。底盘每 2 ms 读取大 Yaw 展开编码器角与车体旋转角速度，将平移速度旋回**车体系**后送入四舵轮运动学：
 
-```text
-USART1 endpoint → OperatorControl + boot/年龄检查
-  0x0101 云台系平移 + 大 Yaw 原生角 → 车体系 → ChassisExecutor → 八电机目标
-  0x0402 世界角速度 + 双板 BMI088 角速度 → 补偿限幅 → BigYawExecutor
-  单一执行循环 → CAN1 / CAN2 / CAN3 每周期各提交一次
-  真实执行状态与实测大 Yaw 速度 → endpoint / 诊断
+```mermaid
+flowchart LR
+    Rx["0x0101 ChassisCommand<br/>云台系 (vx, vy) + wz<br/>校验 Active / 对端在线 / Boot ID"]
+    Enc["大 Yaw J4310 原生展开角<br/>(每 25 rad 回绕需连续展开)<br/>+ 标定前向零位 + 减速比"]
+    Spin["旋转角速度来源<br/>车体 BMI088 gyro-z (≤50 ms)<br/>不可用时回退命令 wz"]
+    Rot["referenceV4ChassisToBody()<br/>角度提前补偿: spin_rate × 0.04 s<br/>云台系 (vx, vy) → 车体系 (vx_b, vy_b)"]
+    Guard{"大 Yaw 原生展开角有效？"}
+    Zero["平移 (vx_b, vy_b) 清零<br/>仅保留合法旋转/停机处理"]
+    Exec["ChassisMotionAdapter → ChassisExecutor<br/>四舵轮最短转向 + 翻转迟滞 + cos³ 逐轮缩速"]
+    Bus["CAN1 四舵向 · CAN2 四轮驱<br/>每 2 ms 统一 commit 一次"]
+
+    Rx --> Guard
+    Enc --> Guard
+    Spin --> Rot
+    Guard -->|是| Rot --> Exec --> Bus
+    Guard -->|否| Zero --> Exec
 ```
 
-底盘为 2 ms 绝对节拍，命令需同时满足对端在线、接收方 boot、真实操作授权和对应时效。大 Yaw 保留来源年龄、命令年龄、许可与本轴反馈检查；不能用一条持续心跳保活过期运动。初次看到 peer boot 或 boot 改变时，两执行器跨越恢复边界。当前入口不启用功率预算/实测闭环，按中央舵向 2.0 A、轮驱 20.0 A 上限运行手动机械链。
+- **逐轮独立、无全体对齐死锁**：四个舵轮模块各自独立判断 `steer_valid` / `drive_valid`，按最终转向误差的 $\cos^3$ 缩减该轮驱动速度（`cosine_compensation = true`）；单轮故障不触发全底盘事务回滚。
+- **CAN 映射（现行实车）**：底盘 **CAN1 = 四舵向**、**CAN2 = 四轮驱**、**CAN3 = 大 Yaw**（FL/FR/RL/RR 顺次排列）。
 
-执行器与电机恢复各自管理故障边界；普通电机恢复不会改写板间 boot 或生成新的 RC 授权。物理总线故障仍会影响该总线成员，不能据此承诺所有机构故障完全隔离。授权撤销、实际板重启、链路失效与输入过期由应用和协议共同处理。
+## 4. 故障边界与会话隔离
 
-## 配置、诊断与工程选择
+- **板间会话变化（对端离线 / Boot ID 变化）**：云台立即 `withdraw()` 撤销操作授权，清除手动、导航保持与自主模式并退回 Safe；底盘检测到 `sender_boot_id` 变化时立即挂起四轮与大 Yaw 执行器。
+- **单电机 / 总线异常**：电机与 `CanBus` 各自在底层独立清错与重试，**不会**改写板间 Boot ID，也**不会**撤销用户运行意图或要求重新归中解锁。详细对照见 [命令持续控制与电机独立恢复](../modules/robotics/command-recovery.md)。
 
-[gimbal.overlay / chassis.overlay](../../config/vehicle/installed/README.md) 固定实车资源；`base.conf` 与板级 conf 固定系统和驱动设置。`calibration.hpp` 提供 ID、方向、传动比、零点、限位和安装变换，相关 profile 提供 PID 与策略值。阶段可以选择更保守输出上限，不能复制标定或改变接线来让某个 sample 单独运行。
+## 5. 共享配置、串口速率与诊断输出
 
-云台板间口为 USART10、底盘板间口为 USART1，均为 460800 8N1；两板 DAPLink 候选诊断口统一为 UART7、115200 8N1。现场接线尚未实查，UART7 由诊断独占，不留视觉复用别名。当前云台启用诊断，底盘默认关闭；启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS` 的工程可修改 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 的 `diagnostic_output` 并重编译，选择 Log 或 Vofa。
+| 链路 | 物理接口 | 参数（以 `config/vehicle/installed/` 为准） |
+| --- | --- | --- |
+| 板间通信 v4 | 云台 `USART10` ↔ 底盘 `USART1` | **1 Mbps (1000000) 8N1**，云台 500 Hz (2 ms) 发送 |
+| 导航上位机 | 云台 `USART1` (`PA9/PA10`) | **921600 8N1**（双向：导航指令 + 裁判转发） |
+| 视觉上位机 | 云台 `USB CDC ACM` (`PA11/PA12`) | 全速 USB，无 DMA；2 ms 周期回传 AB 反馈 |
+| 裁判系统 | 底盘 `USART10` (`PE2` RX) | **115200 8N1**；CRC 校验后经 `0x0201` 分片转发云台 |
+| 诊断输出 | 两板 `UART7` (DAPLink) | **921600 8N1**；两板均默认启用 `DIAGNOSTICS` + `SIRIN_LINK` |
 
-诊断从初始化开始接受身份、失败步骤和错误码；独立 worker 发送固定队列中的观测。队列满时丢观测并累计统计，控制线程不等待串口。VOFA 模式丢弃日志与 printk 文本，console、shell、banner 均关闭；无效测量保留有效位/NaN 和年龄，复位后没有上次 RAM 故障记录。上车工程通道布局见 [入口表](../../samples/bringup/README.md)，正式云台的 32 通道布局见 [VOFA 通道表](../dev/云台双轴响应VOFA通道说明.md)。
-
-操作者选择具体目录和固定构建产物，先观察、再单机构、再组合；不通过 `VEHICLE_*` 角色/场景宏切换新应用。[vehicle_integration](../../samples/robotics/vehicle_integration/README.md) 与原电机持续指令[实施指南](../dev/电机持续指令与独立自动恢复重构实施指南.md)保留历史上下文，当前接线和入口以本次独立工程与共享配置为准。
-
-## 未完成的验证
-
-视觉、导航、裁判与发射执行器已有应用装配；云台发射的热量与许可要求当前关闭，实测功率闭环、拨盘参考和有载发射仍需单独确认。代码接入不等于现场验收通过。
-
-2026-10-25 的旧基线有 27 个工程编译通过记录；本轮尚未重新构建、测试、烧录或运行实板机构动作/故障场景。中央确认 bool 与编译通过均不能升级为接线、机构方向、停止时限或组合性能已经通过，仍须按阶段记录实车结论。完整应用关系见 [双主控应用](dual-controller.md)，协议布局和时效语义见 [interboard-v4](../protocols/interboard-v4.md)。
+诊断后端使用独立工作线程从固定队列发送观测数据，队列满时丢弃新观测并累计丢包计数，**绝不阻塞控制主循环**。VOFA 模式自动关闭 console/shell/printk 文本输出，无效测量保留有效位/NaN 与年龄戳。

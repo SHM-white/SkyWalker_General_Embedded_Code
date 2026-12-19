@@ -8,6 +8,25 @@
 
 先阅读[公共电机模型](../modules/drivers/motor.md)：输入入口决定意图，机构产生目标，控制器按本轴反馈计算，Motor 保存命令，CanBus 统一发布并逐轴恢复，Group 只做显式批量操作。
 
+```mermaid
+sequenceDiagram
+    participant App as 应用主线程 (1 kHz / 500 Hz)
+    participant Ctrl as VelocityMotor / PositionMotor
+    participant Motor as Motor 端点 (每轴独立)
+    participant Bus as CanBus I/O 工作线程
+
+    loop 每个控制周期
+        Bus-->>Ctrl: MotorSnapshot (最新反馈 + 执行代次)
+        App->>Motor: enable() 或 disable() (按输入意图)
+        App->>Ctrl: update(target, dt)
+        Ctrl->>Motor: 暂存最新目标 (携带同一快照执行代次)
+        Note over App: 同物理 CAN 的全部轴更新完毕后
+        App->>Bus: commit() (每总线每周期一次)
+        Bus->>Bus: 组装 DJI 共享帧 / DM 独立帧并异步发送
+        Note over Bus: 若某轴掉线或报错：仅该轴独立清错与重试<br/>其他轴与上层目标生产不受影响
+    end
+```
+
 ## 从初始化到持续运行
 
 1. 静态构造电机、总线和控制器。
