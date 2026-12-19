@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="SkyWalker 架构与接口手册：双主控控制循环、多车型标定、板间协议、声光诊断与离线 Mermaid 图示。">
   <title>SkyWalker · 架构与接口手册</title>
-  <link rel="stylesheet" href="styles.css?v=99a97c9">
-  <link rel="stylesheet" href="reader.css?v=20261220-1">
-  <link rel="stylesheet" href="reader-ui.css?v=20261220-1">
+  <link rel="stylesheet" href="styles.css?v=20261220-2">
+  <link rel="stylesheet" href="reader.css?v=20261220-2">
+  <link rel="stylesheet" href="reader-ui.css?v=20261220-2">
   <script>
     (() => {
       let theme = 'system', layout = 'auto';
@@ -32,15 +32,15 @@
 <body>
   <a class="skip-link" href="#main">跳到正文</a>
   <aside class="sidebar" id="sidebar" aria-label="文档导航">
-    <a class="brand" href="#overview"><span class="brand-symbol">SW<span></span></span><span>SkyWalker<small>架构与接口手册</small></span></a>
+    <a class="brand" href="#overview"><span class="brand-symbol" aria-hidden="true">SW<span></span></span><span>SkyWalker<small>架构与接口手册</small></span></a>
     <div class="sidebar-caption">从代码模块，到完整机器人</div>
     <nav class="primary-nav" aria-label="阅读入口">
-      <a href="#overview" data-nav="overview"><span class="nav-icon">◫</span>整车架构<span class="nav-hint">01</span></a>
-      <a href="#relations" data-nav="relations"><span class="nav-icon">⌘</span>模块关系<span class="nav-hint">02</span></a>
-      <a href="#modules" data-nav="modules"><span class="nav-icon">▤</span>接口与示例<span class="nav-hint">03</span></a>
-      <a href="#workflows" data-nav="workflows"><span class="nav-icon">⇢</span>端到端调用链<span class="nav-hint">04</span></a>
-      <a href="#docs" data-nav="docs"><span class="nav-icon">▱</span>Markdown 文档<span class="nav-hint">05</span></a>
-      <a href="#history" data-nav="history"><span class="nav-icon">◷</span>文档更新记录<span class="nav-hint">06</span></a>
+      <a href="#overview" data-nav="overview"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>整车架构<span class="nav-hint" aria-hidden="true">01</span></a>
+      <a href="#relations" data-nav="relations"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="6" rx="1"/><path d="M12 9v4M5 16v-3h14v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/></svg>模块关系<span class="nav-hint" aria-hidden="true">02</span></a>
+      <a href="#modules" data-nav="modules"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>接口与示例<span class="nav-hint" aria-hidden="true">03</span></a>
+      <a href="#workflows" data-nav="workflows"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M8 6h10a3 3 0 0 1 0 6H6a3 3 0 0 0 0 6h10"/></svg>端到端调用链<span class="nav-hint" aria-hidden="true">04</span></a>
+      <a href="#docs" data-nav="docs"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6zM14 3v6h5M9 13h7M9 17h5"/></svg>Markdown 文档<span class="nav-hint" aria-hidden="true">05</span></a>
+      <a href="#history" data-nav="history"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 6M12 7v5l3 2"/></svg>文档更新记录<span class="nav-hint" aria-hidden="true">06</span></a>
     </nav>
     <div class="nav-section-label">模块速查</div>
     <nav id="module-nav" class="module-nav" aria-label="模块目录"></nav>
@@ -49,10 +49,10 @@
   <button type="button" class="nav-dismiss" id="nav-dismiss" aria-label="关闭文档导航" hidden></button>
   <div class="page-shell">
     <header class="topbar">
-      <div class="topbar-left"><button id="menu-toggle" class="icon-button" aria-label="打开导航" aria-expanded="false" aria-controls="sidebar">☰</button><span id="breadcrumb">系统 / 整车架构</span></div>
-      <form id="search-form" class="global-search" role="search"><label class="sr-only" for="global-search">搜索模块、接口或文档</label><span aria-hidden="true">⌕</span><input id="global-search" type="search" placeholder="搜索模块、接口、文档…" autocomplete="off"><kbd>/</kbd></form>
+      <div class="topbar-left"><button id="menu-toggle" class="icon-button" aria-label="打开导航" aria-expanded="false" aria-controls="sidebar"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button><span id="breadcrumb">系统 / 整车架构</span></div>
+      <form id="search-form" class="global-search" role="search"><label class="sr-only" for="global-search">搜索模块、接口或文档</label><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg><input id="global-search" type="search" aria-keyshortcuts="/" enterkeyhint="search" placeholder="搜索模块、接口、文档…" autocomplete="off"><kbd aria-hidden="true">/</kbd></form>
       <details class="display-settings" id="display-settings">
-        <summary title="阅读外观设置" aria-label="阅读外观设置">显示 <span aria-hidden="true">◐</span></summary>
+        <summary title="阅读外观设置" aria-label="阅读外观设置">显示 <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 1 0 18z"/></svg></summary>
         <div class="display-settings-panel">
           <label for="theme-choice">界面主题</label>
           <select id="theme-choice">

@@ -13,6 +13,17 @@
   const content = document.getElementById('content');
   const breadcrumb = document.getElementById('breadcrumb');
   const input = document.getElementById('global-search');
+  const sidebar = document.getElementById('sidebar');
+  const menuToggle = document.getElementById('menu-toggle');
+  const mobile = window.matchMedia('(max-width: 760px)');
+  const topbar = document.querySelector('.topbar');
+  const storagePrefix = `skywalker-reader:${location.pathname}:`;
+  const savedSidebar = loadState('sidebar');
+  const positions = new Map(listPositions());
+  let reader = null;
+  let saveTimer;
+  let sidebarTimer;
+  let spyFrame;
   const statusText = {ready: '已有代码', partial: '接入 / 配置未完成', planned: '目标 / 待实现'};
   let renderVersion = 0;
   let mermaidRenderId = 0;
@@ -29,6 +40,32 @@ function loadPreference(key, values, fallback) {
 function persistPreference(key, value) {
   try { localStorage.setItem(key, value); } catch { /* Private browsing may disable storage. */ }
 }
+
+  function loadState(name) {
+    try { return JSON.parse(localStorage.getItem(storagePrefix + name)); }
+    catch { return null; }
+  }
+
+  function listPositions() {
+    const saved = loadState('positions');
+    return Array.isArray(saved) ? saved.filter(entry => Array.isArray(entry) &&
+      typeof entry[0] === 'string' && Number.isFinite(entry[1]) && entry[1] >= 0).slice(-40) : [];
+  }
+
+  function savePosition() {
+    clearTimeout(saveTimer);
+    if (!reader?.ready) return;
+    positions.delete(reader.route);
+    positions.set(reader.route, Math.max(0, window.scrollY));
+    if (positions.size > 40) positions.delete(positions.keys().next().value);
+    persistPreference(storagePrefix + 'positions', JSON.stringify([...positions]));
+  }
+
+  function saveSidebar() {
+    clearTimeout(sidebarTimer);
+    const expanded = [...sidebar.querySelectorAll('details[open][data-group]')].map(item => item.dataset.group);
+    persistPreference(storagePrefix + 'sidebar', JSON.stringify({expanded, top: sidebar.scrollTop}));
+  }
 
 function applyThemePreference(mode) {
   const root = document.documentElement;
@@ -110,10 +147,24 @@ function setThemePreference(mode) {
   const documentWarning = () => documentError ? `<div class="notice warn" role="status">${esc(documentError)} <button class="secondary-button" data-refresh-docs>重试加载</button></div>` : '';
 
   function nav() {
+    const expanded = new Set(list(savedSidebar?.expanded));
     document.getElementById('module-nav').innerHTML = categories.map(category => {
       const items = modules.filter(module => module.category === category);
-      return items.length ? `<details><summary>${esc(category)} · ${items.length}</summary>${items.map(module => `<a href="#module/${esc(module.id)}" data-module-nav="${esc(module.id)}">${esc(module.title)}</a>`).join('')}</details>` : '';
+      return items.length ? `<details data-group="${esc(category)}" ${expanded.has(category) ? 'open' : ''}><summary>${esc(category)} · ${items.length}</summary>${items.map(module => `<a href="#module/${esc(module.id)}" data-module-nav="${esc(module.id)}">${esc(module.title)}</a>`).join('')}</details>` : '';
     }).join('');
+    if (Number.isFinite(savedSidebar?.top)) sidebar.scrollTop = savedSidebar.top;
+    sidebar.addEventListener('toggle', saveSidebar, true);
+    sidebar.addEventListener('scroll', () => {
+      clearTimeout(sidebarTimer);
+      sidebarTimer = setTimeout(saveSidebar, 150);
+    }, {passive: true});
+  }
+
+  function setBreadcrumb(label, parent, href) {
+    const chars = Array.from(label);
+    const short = chars.length > 16 ? chars.slice(0, 15).join('') + '…' : label;
+    breadcrumb.innerHTML = `<a href="${esc(href)}">${esc(parent)}</a> / <span aria-current="page">${esc(short)}</span>`;
+    breadcrumb.title = `${parent} / ${label}`;
   }
 
   function activateNav(page, id) {
@@ -240,8 +291,8 @@ function vehicleSummary(graph) {
       ${sectionHeading('建议的阅读顺序')}<div class="reading-path"><a href="#relations"><small>01 / 看关系</small><strong>谁调用谁</strong><p>选择模块，高亮上下游依赖。</p></a><a href="#modules"><small>02 / 查接口</small><strong>如何正确调用</strong><p>参数、返回、时序、线程和示例。</p></a><a href="#workflows"><small>03 / 串主线</small><strong>从输入走到电机</strong><p>逐步阅读遥控、自瞄与恢复链路。</p></a><a href="#docs"><small>04 / 看正文</small><strong>现有 Markdown</strong><p>配置、长篇说明和完整样例。</p></a></div>`;
   }
 
-  function card(module) {
-    return `<article class="module-card"><div class="module-category">${esc(module.category)}</div><h3><a href="#module/${esc(module.id)}">${esc(module.title)}</a></h3><p>${esc(module.summary)}</p><small>${esc(module.statusNote)}</small><div class="module-card-footer">${pill(module.status)}<a href="#module/${esc(module.id)}">Markdown 接口与示例 →</a></div></article>`;
+  function card(module, highlight = esc, excerpt = '') {
+    return `<article class="module-card"><div class="module-category">${highlight(module.category)}</div><h3><a href="#module/${esc(module.id)}">${highlight(module.title)}</a></h3><p>${highlight(module.summary)}</p><small>${highlight(module.statusNote)}</small>${excerpt ? `<p class="search-match">${highlight(excerpt)}</p>` : ''}<div class="module-card-footer">${pill(module.status)}<a href="#module/${esc(module.id)}">Markdown 接口与示例 →</a></div></article>`;
   }
 
   function moduleCatalog(params) {
@@ -328,7 +379,11 @@ function vehicleSummary(graph) {
 
   function docsPage() {
     const groups = [...new Set(documents.map(doc => doc.group))];
+    const last = [...positions.keys()].reverse().find(route => route.startsWith('#read/') || route.startsWith('#module/'));
+    const recent = documents.find(doc => routeFile(doc.path) === last) ||
+      modules.find(module => `#module/${module.id}` === last);
     content.innerHTML = heading('05 / Markdown library', '工作区文档，自动汇入目录。', '自动提取 Markdown 标题、路径和目录分组，点击即可在这里阅读。新增、删除或改名文档无需维护索引。', `<span class="pill neutral">${documentMode ? documents.length : '—'} 篇文档 / 样例</span><button class="secondary-button" data-refresh-docs>刷新目录</button>`) +
+      (recent ? `<a class="secondary-button" href="${esc(last)}">继续阅读 · ${esc(recent.title)} →</a>` : '') +
       documentWarning() + (documentMode ? `<div class="notice">${documentMode === 'workspace' ? '当前目录来自工作区实时扫描，包含尚未提交的 Markdown。进入本页或点击“刷新目录”会重新扫描。' : '当前目录由部署时自动扫描生成，新增文档将在下一次部署后出现；刷新可加载最新部署目录。'}</div>` : '') +
       `<div class="notice"><strong>阅读边界：</strong>正文保留各自的编写基线。当前装配以应用源码、车型标定和 installed 配置为准，docs/dev 包含设计记录与待实施方案。</div>${!documents.length && documentMode ? empty('当前工作区没有可索引的 Markdown 文档。') : ''}<div class="docs-layout">${groups.map(group => `<section class="panel doc-group"><h2>${esc(group)}</h2>${documents.filter(doc => doc.group === group).map(doc => `<a class="doc-entry" href="${routeFile(doc.path)}"><span>${esc(doc.title)}<small>${esc(doc.path)}</small></span><span class="doc-arrow">↗</span></a>`).join('')}</section>`).join('')}</div>`;
   }
@@ -375,12 +430,28 @@ async function historyPage(version) {
   function searchPage(params) {
     const query = (params.get('q') || '').trim();
     input.value = query;
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const terms = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
     const matches = value => terms.every(term => value.toLowerCase().includes(term));
-    const foundModules = terms.length ? modules.filter(module => matches(JSON.stringify(module) + ' ' + (documents.find(doc => doc.path === module.reference)?.searchText || ''))) : [];
+    const references = new Map(documents.map(doc => [doc.path, doc.searchText || '']));
+    const foundModules = terms.length ? modules.filter(module => matches(JSON.stringify(module) + ' ' + (references.get(module.reference) || ''))) : [];
     const foundDocs = terms.length ? documents.filter(doc => matches(`${doc.title} ${doc.path} ${doc.group}`)) : [];
+    // Match literal text only. Escape each fragment before introducing markup.
+    const pattern = terms.length && new RegExp('(' + terms.map(term =>
+      term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+    const highlight = value => String(value ?? '').split(pattern).map((part, index) =>
+      index % 2 ? `<mark>${esc(part)}</mark>` : esc(part)).join('');
+    function resultCard(module) {
+      const visible = [module.category, module.title, module.summary, module.statusNote].join(' ').toLowerCase();
+      const extra = [module.id, module.reference, module.responsibility, references.get(module.reference)].join(' ');
+      const lower = extra.toLowerCase();
+      const missing = terms.find(term => !visible.includes(term) && lower.includes(term));
+      if (!missing) return card(module, highlight);
+      const offset = lower.indexOf(missing);
+      const start = Math.max(0, offset - 35), end = offset + missing.length + 65;
+      return card(module, highlight, (start ? '…' : '') + extra.slice(start, end) + (end < extra.length ? '…' : ''));
+    }
     content.innerHTML = heading('Search / 搜索', query ? `“${query}”的搜索结果` : '输入一个模块名或接口名。', '搜索模块说明、Markdown 接口签名、参数、配置、示例和文档标题 / 路径。可用多个关键词缩小范围。') +
-      documentWarning() + `<div class="search-results">${foundModules.length ? `<h2>模块 / 接口 · ${foundModules.length}</h2><div class="module-grid">${foundModules.map(module => card(module, query.toLowerCase())).join('')}</div>` : ''}${foundDocs.length ? `<h2>Markdown / 样例 · ${foundDocs.length}</h2><div class="panel doc-group">${foundDocs.map(doc => `<a class="doc-entry" href="${routeFile(doc.path)}"><span>${esc(doc.title)}<small>${esc(doc.path)}</small></span><span>→</span></a>`).join('')}</div>` : ''}${!foundModules.length && !foundDocs.length ? empty(query ? '没有匹配结果。可尝试 CommandManager、snapshot、CAN、参考或 IMU。' : '顶部搜索框支持 / 快捷键。') : ''}</div>`;
+      documentWarning() + `<div class="search-results">${foundModules.length ? `<h2>模块 / 接口 · ${foundModules.length}</h2><div class="module-grid">${foundModules.map(resultCard).join('')}</div>` : ''}${foundDocs.length ? `<h2>Markdown / 样例 · ${foundDocs.length}</h2><div class="panel doc-group">${foundDocs.map(doc => `<a class="doc-entry" href="${routeFile(doc.path)}"><span>${highlight(doc.title)}<small>${highlight(doc.group)} · ${highlight(doc.path)}</small></span><span>→</span></a>`).join('')}</div>` : ''}${!foundModules.length && !foundDocs.length ? empty(query ? '没有匹配结果。可尝试 CommandManager、snapshot、CAN、参考或 IMU。' : '顶部搜索框支持 / 快捷键。') : ''}</div>`;
   }
 
   function linkForMarkdown(target, path) {
@@ -391,7 +462,10 @@ async function historyPage(version) {
       if (!url.href.startsWith(rootUrl.href)) return '';
       const relative = decodeURIComponent(url.pathname.slice(rootUrl.pathname.length));
       const fragment = url.hash.slice(1);
-      if (/\.md$/i.test(relative)) return routeFile(relative) + (fragment ? `?anchor=${encodeURIComponent(decodeURIComponent(fragment))}` : '');
+      if (/\.md$/i.test(relative)) {
+        const route = relative === path && reader ? reader.route : routeFile(relative);
+        return route + (fragment ? `?anchor=${encodeURIComponent(decodeURIComponent(fragment))}` : '');
+      }
       if (/\.(cpp|hpp|h|c|conf|overlay|yaml|yml|sh|py|txt|json|dts|dtsi|cmake)$/i.test(relative) || /(^|\/)(Kconfig|CMakeLists\.txt)$/.test(relative)) return routeFile(relative, true);
       return url.href;
     } catch { return ''; }
@@ -437,9 +511,8 @@ async function historyPage(version) {
     return html + esc(value.slice(offset));
   }
 
-  function markdown(source, path) {
+  function markdown(source, path, headings = [], ids = new Set()) {
     const lines = source.replace(/\r/g, '').split('\n');
-    const headings = [], ids = new Map();
     const chunks = [];
     const tableCells = line => line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
     const isTableDelimiter = line => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
@@ -484,10 +557,13 @@ async function historyPage(version) {
       if (title) {
         const label = title[2].replace(/[`*_]/g, '');
         const base = label.toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').trim().replace(/\s+/g, '-') || 'section';
-        const count = ids.get(base) || 0; ids.set(base, count + 1);
-        const id = count ? `${base}-${count}` : base;
+        let id = base, count = 0;
+        while (ids.has(id)) id = `${base}-${++count}`;
+        ids.add(id);
+        const href = `${reader.route}?anchor=${encodeURIComponent(id)}`;
         headings.push({id, title: label, level: title[1].length});
-        chunks.push(`<h${title[1].length} id="${esc(id)}">${inlineMarkdown(title[2], path)}</h${title[1].length}>`);
+        const permalink = `<a class="quiet-link" href="${esc(href)}" aria-label="链接到章节：${esc(label)}" title="本节链接">#</a>`;
+        chunks.push(`<h${title[1].length} id="${esc(id)}" tabindex="-1">${inlineMarkdown(title[2], path)} ${permalink}</h${title[1].length}>`);
         index++; continue;
       }
       if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) { chunks.push('<hr>'); index++; continue; }
@@ -501,7 +577,7 @@ async function historyPage(version) {
       if (/^\s*>/.test(line)) {
         const quote = [];
         while (index < lines.length && /^\s*>/.test(lines[index])) quote.push(lines[index++].replace(/^\s*>\s?/, ''));
-        chunks.push(`<blockquote>${markdown(quote.join('\n'), path).html}</blockquote>`); continue;
+        chunks.push(`<blockquote>${markdown(quote.join('\n'), path, headings, ids).html}</blockquote>`); continue;
       }
       const firstItem = line.match(listPattern);
       if (firstItem) {
@@ -601,8 +677,96 @@ async function historyPage(version) {
     } while (version === renderVersion && pending !== mermaidQueue);
   }
 
+  function readerRoute(path, isSource, module) {
+    return module ? `#module/${module.id}` : routeFile(path, isSource);
+  }
+
+  async function addDocumentLinks(state, path, module) {
+    if (!module && !documentMode) await loadDocuments();
+    if (state !== reader) return;
+    const entries = module
+      ? categories.flatMap(category => modules.filter(item => item.category === category))
+      : documents;
+    const index = entries.findIndex(item => module ? item === module : item.path === path);
+    if (index < 0 || entries.length < 2) return;
+    const link = (item, rel, key, label) => {
+      if (!item) return '';
+      const href = module ? `#module/${item.id}` : routeFile(item.path);
+      return `<a class="secondary-button" rel="${rel}" href="${esc(href)}" aria-keyshortcuts="${key}" title="${esc(item.title)}">${label} <kbd>${key}</kbd></a>`;
+    };
+    const previous = link(entries[index - 1], 'prev', '[', '← 上一篇');
+    const next = link(entries[index + 1], 'next', ']', '下一篇 →');
+    content.querySelector('.reader-toolbar div').insertAdjacentHTML('afterbegin', previous + next);
+    content.insertAdjacentHTML('beforeend', `<nav class="reader-toolbar" aria-label="连续阅读"><span>${index + 1} / ${entries.length}</span><div>${previous}${next}</div></nav>`);
+  }
+
+  function scheduleSpy() {
+    if (!reader?.sections?.length || spyFrame) return;
+    spyFrame = requestAnimationFrame(() => {
+      spyFrame = 0;
+      if (!reader?.sections?.length) return;
+      const {sections, current} = reader;
+      const threshold = topbar.getBoundingClientRect().bottom + 32;
+      let low = 0, high = sections.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (sections[mid].getBoundingClientRect().top <= threshold) low = mid + 1;
+        else high = mid;
+      }
+      const atEnd = window.scrollY > 0 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+      const active = atEnd ? sections.length - 1 : Math.max(0, low - 1);
+      if (current === active) return;
+      reader.current = active;
+      for (const links of reader.tocs) {
+        if (links[current]) {
+          links[current].removeAttribute('aria-current');
+          links[current].classList.remove('active');
+          links[current].firstElementChild.hidden = true;
+        }
+        const link = links[active];
+        link.setAttribute('aria-current', 'location');
+        link.classList.add('active');
+        link.firstElementChild.hidden = false;
+        // Scroll just the outline so tracking never moves the document itself.
+        const pane = link.parentElement;
+        if (!pane.clientHeight) continue;
+        const box = link.getBoundingClientRect(), bounds = pane.getBoundingClientRect();
+        if (box.top < bounds.top) pane.scrollTop += box.top - bounds.top;
+        else if (box.bottom > bounds.bottom) pane.scrollTop += box.bottom - bounds.bottom;
+      }
+    });
+  }
+
+  function positionReader(state) {
+    if (state !== reader) return;
+    const anchor = state.anchor;
+    const target = anchor && (state.sections
+      ? state.sections.find(section => section.id === anchor)
+      : document.getElementById(anchor));
+    if (target && content.contains(target)) {
+      const top = target.getBoundingClientRect().top + window.scrollY - topbar.offsetHeight - 20;
+      window.scrollTo({top, behavior: 'instant'});
+      if (state.sections) target.focus({preventScroll: true});
+    } else if (anchor || !state.ready) {
+      const top = anchor ? 0 : positions.get(state.route);
+      if (top != null) window.scrollTo({top, behavior: 'instant'});
+    } else {
+      window.scrollTo({top: 0, behavior: 'instant'});
+    }
+    state.ready = true;
+    scheduleSpy();
+    savePosition();
+  }
+
+  function readerAnchor(params, source) {
+    return params.get('anchor') || (source && params.get('line') ? `line-${params.get('line')}` : '');
+  }
+
   async function readFile(path, isSource, params, version, module = null) {
-    breadcrumb.textContent = `${isSource ? '工作区源码' : 'Markdown'} / ${path.split('/').at(-1)}`;
+    const fileName = path.split('/').at(-1);
+    if (module) setBreadcrumb(module.title, '接口与示例', '#modules');
+    else if (isSource && /\.md$/i.test(path)) setBreadcrumb('源文', fileName, routeFile(path));
+    else setBreadcrumb(fileName, isSource ? '工作区源码' : '文档目录', '#docs');
     content.innerHTML = '<div class="loading" role="status">正在读取本地文件…</div>';
     try {
       const url = repositoryFile(path);
@@ -610,18 +774,22 @@ async function historyPage(version) {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const source = await response.text();
       if (version !== renderVersion) return;
+      const state = reader = {
+        route: readerRoute(path, isSource, module), anchor: readerAnchor(params, isSource), ready: false
+      };
       const raw = `<a class="secondary-button" href="${esc(url.href)}" target="_blank" rel="noreferrer">打开原始文件 ↗</a>`;
-      const toolbar = `<div class="reader-toolbar"><span>${esc(path)}</span><div><a class="secondary-button" href="#docs">← 文档目录</a>${isSource ? '' : `<a class="secondary-button" href="${routeFile(path, true)}">查看 Markdown 源文</a>`}${raw}</div></div>`;
+      const toolbar = `<div class="reader-toolbar"><span>${esc(path)}</span><div><a class="secondary-button" href="#docs">← 文档目录</a>${isSource ? '<button type="button" class="secondary-button" data-copy-code>复制源码</button>' : `<a class="secondary-button" href="${routeFile(path, true)}">查看 Markdown 源文</a>`}${raw}</div></div>`;
       if (isSource) {
+        state.source = source;
         content.innerHTML = toolbar + `<pre class="source-view"><code>${source.split('\n').map((line, index) => `<span class="source-line" id="line-${index + 1}"><span class="line-no">${index + 1}</span>${esc(line)}</span>`).join('')}</code></pre>`;
         document.title = `${path.split('/').at(-1)} · SkyWalker 源码`;
       } else {
         const rendered = markdown(source, path);
-        const toc = rendered.headings.filter(item => item.level <= 3);
-        const tocLinks = toc.map(item =>
-          '<a style="padding-left:' + (item.level > 1 ? 13 : 0) + 'px" href="' +
-          routeFile(path) + '?anchor=' + encodeURIComponent(item.id) + '">' + esc(item.title) + '</a>'
-        ).join('');
+        const toc = rendered.headings;
+        const tocLinks = toc.map(item => {
+          const indent = ' '.repeat(Math.min(3, item.level - 1));
+          return `<a href="${esc(state.route)}?anchor=${encodeURIComponent(item.id)}"><strong hidden aria-hidden="true">▸ </strong>${indent}${esc(item.title)}</a>`;
+        }).join('');
         const mobileToc = toc.length ? '<details class="reader-mobile-toc"><summary>本页目录 · ' +
           toc.length + ' 节</summary><nav aria-label="本页章节">' + tocLinks + '</nav></details>' : '';
         const references = module ? `<div class="notice"><strong>当前装配 · ${esc(architecture.baseline.commit)}</strong>
@@ -629,12 +797,24 @@ async function historyPage(version) {
           ${sourceLinks(list(module.sources).map(path => ({path, label: path.split('/').at(-1)})))}</div>` : '';
         content.innerHTML = (module ? heading('03 / Module reference', module.title, module.summary, `${pill(module.status)}<a class="quiet-link" href="#relations?selected=${esc(module.id)}">在关系图中定位 ↗</a>`) : '') + references + toolbar + mobileToc + `${path.startsWith('docs/dev/') ? '<div class="notice warn">这是开发记录或待实施方案。本文中的设计建议不代表当前接口已经实现。</div>' : ''}<div class="reader-layout"><article class="markdown-body">${rendered.html}</article><nav class="section-toc" aria-label="文档目录"><div class="toc-title">文档目录</div>${tocLinks}</nav></div>`;
         document.title = `${rendered.headings[0]?.title || path.split('/').at(-1)} · SkyWalker`;
+        const article = content.querySelector('.markdown-body');
+        state.sections = [...article.querySelectorAll('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')];
+        state.tocs = [...content.querySelectorAll('.section-toc, .reader-mobile-toc nav')].map(nav => nav.querySelectorAll('a'));
+        if (!toc.length) content.querySelector('.section-toc').hidden = true;
+        if (window.ResizeObserver) {
+          state.observer = new ResizeObserver(scheduleSpy);
+          state.observer.observe(article);
+        }
+        void addDocumentLinks(state, path, module);
+        scheduleSpy();
         await renderMermaidDiagrams(content, version);
         if (version !== renderVersion) return;
       }
-      scrollToAnchor(params.get('anchor') || (isSource && params.get('line') ? `line-${params.get('line')}` : ''));
+      positionReader(state);
     } catch (error) {
       if (version !== renderVersion) return;
+      reader?.observer?.disconnect();
+      reader = null;
       content.innerHTML = `<div class="error-panel"><h2>暂时无法读取这个本地文件。</h2><p>${esc(path)} · ${esc(error.message)}</p><p>请用仓库提供的脚本启动静态服务器，目录需覆盖整个仓库，才能同时读取 Markdown 与源码。</p><code>bash docs/architecture-browser/run.sh</code><p style="margin-top:18px">打开脚本打印的地址：<a href="http://127.0.0.1:4173/docs/architecture-browser/">http://127.0.0.1:4173/docs/architecture-browser/</a></p><a href="#docs">返回文档目录 →</a></div>`;
     }
   }
@@ -646,14 +826,25 @@ async function historyPage(version) {
     });
   }
 
-  function setNavigationOpen(open) {
-    document.getElementById('sidebar').classList.toggle('open', open);
-    document.getElementById('menu-toggle').setAttribute('aria-expanded', String(open));
+  function setNavigationOpen(open, destination = menuToggle) {
+    open = mobile.matches && open;
+    const wasOpen = sidebar.classList.contains('open');
+    sidebar.classList.toggle('open', open);
+    sidebar.inert = mobile.matches && !open;
+    document.querySelector('.page-shell').inert = open;
+    document.querySelector('.skip-link').inert = open;
+    menuToggle.setAttribute('aria-expanded', String(open));
+    menuToggle.setAttribute('aria-label', open ? '关闭导航' : '打开导航');
     document.getElementById('nav-dismiss').hidden = !open;
+    if (open) {
+      sidebar.tabIndex = -1;
+      sidebar.focus({preventScroll: true});
+    } else if (wasOpen && mobile.matches) {
+      destination.focus({preventScroll: true});
+    }
   }
 
   async function render() {
-    const version = ++renderVersion;
     const hash = window.location.hash.slice(1) || 'overview';
     const split = hash.indexOf('?');
     const path = split < 0 ? hash : hash.slice(0, split);
@@ -661,13 +852,24 @@ async function historyPage(version) {
     let parts;
     try { parts = path.split('/').map(decodeURIComponent); } catch { parts = ['overview']; }
     const page = parts[0], id = parts.slice(1).join('/');
+    setNavigationOpen(false, document.getElementById('main'));
+    // A section change is local to the mounted reader, including during diagram rendering.
+    if (reader && ['module', 'read', 'source'].includes(page) &&
+        reader.route === readerRoute(id, page === 'source', page === 'module' && byId.get(id))) {
+      reader.anchor = readerAnchor(params, page === 'source');
+      if (reader.ready) positionReader(reader);
+      return;
+    }
+    savePosition();
+    reader?.observer?.disconnect();
+    reader = null;
+    const version = ++renderVersion;
     const labels = {overview: '整车架构', relations: '模块关系', modules: '接口与示例', module: '模块接口', workflows: '端到端调用链', docs: 'Markdown 文档', history: '变更来历', search: '搜索'};
-    breadcrumb.textContent = `系统 / ${labels[page] || '文档'}`;
+    setBreadcrumb(labels[page] || '文档', '系统', '#overview');
     document.title = `${labels[page] || '架构与接口手册'} · SkyWalker`;
     activateNav(page, id);
-    setNavigationOpen(false);
     const previousScroll = window.scrollY;
-    if (!params.has('anchor') && page !== 'relations' && !(page === 'workflows' && params.has('step'))) window.scrollTo({top: 0});
+    if (page !== 'relations' && !(page === 'workflows' && params.has('step'))) window.scrollTo({top: 0});
     if (!architecture || !modules.length) { content.innerHTML = empty('架构数据未加载，请确认通过 run.sh 打开，并保留同目录全部脚本。'); return; }
     if (['overview', 'docs', 'search'].includes(page) || !labels[page] && !['read', 'source'].includes(page)) {
       if (!documentMode || page === 'docs') content.innerHTML = empty('正在扫描 / 加载 Markdown 文档目录…');
@@ -699,28 +901,74 @@ async function historyPage(version) {
 
   async function copy(value) {
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value);
-      else {
-        const field = document.createElement('textarea');
-        field.value = value; field.className = 'sr-only';
-        document.body.append(field); field.select();
-        const copied = document.execCommand('copy'); field.remove();
-        if (!copied) throw new Error('copy');
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        toast('代码已复制');
+        return;
       }
+    } catch { /* Try local selection when clipboard access is denied. */ }
+    const active = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = value;
+    field.className = 'sr-only';
+    document.body.append(field);
+    try {
+      field.focus({preventScroll: true});
+      field.select();
+      if (!document.execCommand('copy')) throw new Error('copy');
       toast('代码已复制');
     } catch { toast('复制未完成，可直接选择代码复制'); }
+    finally {
+      field.remove();
+      active?.focus({preventScroll: true});
+    }
   }
 
+  input.setAttribute('aria-keyshortcuts', '/');
   document.getElementById('search-form').addEventListener('submit', event => {
-    event.preventDefault(); window.location.hash = `search?q=${encodeURIComponent(input.value.trim())}`;
+    event.preventDefault();
+    input.blur();
+    window.location.hash = `search?q=${encodeURIComponent(input.value.trim())}`;
   });
-  document.getElementById('menu-toggle').addEventListener('click', () => {
-    setNavigationOpen(!document.getElementById('sidebar').classList.contains('open'));
+  menuToggle.addEventListener('click', () => setNavigationOpen(!sidebar.classList.contains('open')));
+  sidebar.addEventListener('click', event => {
+    if (event.target.closest('a[href]') && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      setNavigationOpen(false, document.getElementById('main'));
+    }
   });
   document.getElementById('nav-dismiss').addEventListener('click', () => setNavigationOpen(false));
+  document.querySelector('.skip-link').addEventListener('click', event => {
+    event.preventDefault();
+    document.getElementById('main').focus();
+    window.scrollTo({top: 0});
+  });
   document.addEventListener('keydown', event => {
-    if (event.key === '/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.isContentEditable) { event.preventDefault(); input.focus(); }
-    if (event.key === 'Escape') { setNavigationOpen(false); input.blur(); }
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+    const settings = document.getElementById('display-settings');
+    if (event.key === 'Escape') {
+      if (sidebar.classList.contains('open')) setNavigationOpen(false);
+      else if (settings.open) {
+        settings.open = false;
+        settings.querySelector('summary').focus();
+      } else if (document.activeElement === input) input.blur();
+      return;
+    }
+    if (event.repeat || event.shiftKey || event.target.isContentEditable ||
+        event.target.closest('input, textarea, select, [role="textbox"], [role="combobox"]')) return;
+    if (event.key === '/') {
+      event.preventDefault();
+      setNavigationOpen(false, input);
+      settings.open = false;
+      input.focus();
+      input.select();
+    } else if (reader && !sidebar.classList.contains('open') && (event.key === '[' || event.key === ']')) {
+      const rel = event.key === '[' ? 'prev' : 'next';
+      const link = content.querySelector(`.reader-toolbar a[rel="${rel}"]`);
+      if (link) {
+        event.preventDefault();
+        link.click();
+      }
+    }
   });
   content.addEventListener('change', event => {
     if (event.target.id === 'relation-module-picker') {
@@ -728,6 +976,16 @@ async function historyPage(version) {
     }
   });
   content.addEventListener('click', event => {
+    const anchor = event.target.closest('a[href*="?anchor="]');
+    if (reader && anchor && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      const outline = anchor.closest('.reader-mobile-toc');
+      if (outline) outline.open = false;
+      if (anchor.hash === location.hash && anchor.getAttribute('href').startsWith('#')) {
+        event.preventDefault();
+        if (reader.ready) positionReader(reader);
+        return;
+      }
+    }
     if (event.target.closest('[data-refresh-docs]')) { render(); return; }
     const mermaidButton = event.target.closest('[data-mermaid-zoom], [data-copy-mermaid]');
     if (mermaidButton) {
@@ -752,6 +1010,8 @@ async function historyPage(version) {
     if (copyButton) {
       const code = copyButton.closest('.code-example')?.querySelector('pre code');
       if (code) copy(code.textContent);
+      else if (reader?.source != null) copy(reader.source);
+      return;
     }
     const zoomButton = event.target.closest('[data-diagram-zoom]');
     if (zoomButton) {
@@ -777,7 +1037,8 @@ async function historyPage(version) {
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (themeMode === 'system') applyThemePreference(themeMode);
   });
-  window.matchMedia('(max-width: 760px)').addEventListener('change', () => {
+  mobile.addEventListener('change', () => {
+    setNavigationOpen(false);
     if (codeMode === 'auto') applyCodePreference(codeMode);
   });
   if (architecture?.baseline) {
@@ -787,6 +1048,18 @@ async function historyPage(version) {
   applyThemePreference(themeMode);
   applyCodePreference(codeMode);
   nav();
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  window.addEventListener('scroll', () => {
+    if (!reader?.ready) return;
+    scheduleSpy();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(savePosition, 180);
+  }, {passive: true});
+  window.addEventListener('resize', scheduleSpy);
+  window.addEventListener('pagehide', () => {
+    savePosition();
+    saveSidebar();
+  });
   window.addEventListener('hashchange', render);
   render();
 })();
