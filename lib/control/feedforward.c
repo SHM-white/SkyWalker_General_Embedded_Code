@@ -8,7 +8,34 @@
 static bool feedforward_fields_are_finite(const control_feedforward_config *config) {
     return isfinite(config->k_bias) && isfinite(config->k_static) && isfinite(config->k_velocity) &&
            isfinite(config->k_acceleration) && isfinite(config->k_gravity) && isfinite(config->velocity_epsilon) &&
-           isfinite(config->acceleration_epsilon);
+           isfinite(config->acceleration_epsilon) && isfinite(config->gravity_angle_offset_rad);
+}
+
+static bool gravity_table_is_valid(const control_gravity_point *table, size_t count) {
+    if (table == NULL || count == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!isfinite(table[i].angle_rad) || !isfinite(table[i].torque) ||
+            (i > 0 && table[i].angle_rad <= table[i - 1].angle_rad)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static float gravity_table_torque(const control_gravity_point *table, size_t count, float angle) {
+    if (angle <= table[0].angle_rad) {
+        return table[0].torque;
+    }
+    for (size_t i = 1; i < count; ++i) {
+        if (angle < table[i].angle_rad) {
+            const control_gravity_point a = table[i - 1], b = table[i];
+            const float t = (angle - a.angle_rad) / (b.angle_rad - a.angle_rad);
+            return a.torque + t * (b.torque - a.torque);
+        }
+    }
+    return table[count - 1].torque;
 }
 
 static float direction_from_reference(const control_feedforward_config *config,
@@ -34,11 +61,16 @@ int control_feedforward_validate(const control_feedforward_config *config) {
     if (config->velocity_epsilon < 0.0f || config->acceleration_epsilon < 0.0f) {
         return -EINVAL;
     }
-    if (config->gravity_model != CONTROL_GRAVITY_NONE && config->gravity_model != CONTROL_GRAVITY_SIN &&
-        config->gravity_model != CONTROL_GRAVITY_COS) {
+    switch (config->gravity_model) {
+    case CONTROL_GRAVITY_NONE:
+    case CONTROL_GRAVITY_SIN:
+    case CONTROL_GRAVITY_COS:
+        return 0;
+    case CONTROL_GRAVITY_TABLE:
+        return gravity_table_is_valid(config->gravity_table, config->gravity_table_count) ? 0 : -EINVAL;
+    default:
         return -EINVAL;
     }
-    return 0;
 }
 
 int control_feedforward_calculate(const control_feedforward_config *config,
@@ -65,10 +97,13 @@ int control_feedforward_calculate(const control_feedforward_config *config,
         gravity = 0.0f;
         break;
     case CONTROL_GRAVITY_SIN:
-        gravity = config->k_gravity * sinf(reference->position_ref_rad);
+        gravity = config->k_gravity * sinf(reference->position_ref_rad - config->gravity_angle_offset_rad);
         break;
     case CONTROL_GRAVITY_COS:
-        gravity = config->k_gravity * cosf(reference->position_ref_rad);
+        gravity = config->k_gravity * cosf(reference->position_ref_rad - config->gravity_angle_offset_rad);
+        break;
+    case CONTROL_GRAVITY_TABLE:
+        gravity = gravity_table_torque(config->gravity_table, config->gravity_table_count, reference->position_ref_rad);
         break;
     default:
         return -EINVAL;

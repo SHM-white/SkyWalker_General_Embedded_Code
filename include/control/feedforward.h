@@ -1,6 +1,8 @@
 #ifndef SKYWALKER_CONTROL_FEEDFORWARD_H
 #define SKYWALKER_CONTROL_FEEDFORWARD_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -9,7 +11,13 @@ typedef enum {
     CONTROL_GRAVITY_NONE = 0,
     CONTROL_GRAVITY_SIN,
     CONTROL_GRAVITY_COS,
+    CONTROL_GRAVITY_TABLE,
 } control_gravity_model;
+
+typedef struct {
+    float angle_rad;
+    float torque;
+} control_gravity_point;
 
 typedef struct {
     float k_bias;
@@ -20,6 +28,9 @@ typedef struct {
     float velocity_epsilon;
     float acceleration_epsilon;
     control_gravity_model gravity_model;
+    float gravity_angle_offset_rad;
+    const control_gravity_point *gravity_table;
+    size_t gravity_table_count;
 } control_feedforward_config;
 
 typedef struct {

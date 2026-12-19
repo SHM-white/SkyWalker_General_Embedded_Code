@@ -39,6 +39,9 @@ public:
         // Optional DM MIT drive-side viscous damping kd (kp=0, v_des=0, t_ff=effort).
         // Zero keeps pure torque/current staging.
         float mit_damping_kd = 0.0f;
+        // Defaults retain the resolved target. A non-default mapping uses measured position.
+        float encoder_gravity_zero_rad = 0.0f;
+        float encoder_gravity_direction = 1.0f;
     };
 
     struct Telemetry {

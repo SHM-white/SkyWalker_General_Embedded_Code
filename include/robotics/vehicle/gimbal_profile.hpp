@@ -170,8 +170,23 @@ inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
     c.loop.velocity.requested_velocity_abs_max_rad_s = 6.0f;
     c.loop.velocity.effort_abs_max = 5.0f;
     c.loop.velocity_feedforward_gain = pitch_velocity_feedforward_gain;
-    // 外置头部 IMU 陀螺速度内环（实车安全起调参数：8 ms 陀螺滤波 + 温和增益 + 先关重力/静摩擦/MIT kd，
-    // 解锁稳住后读取水平保持力矩再填入实测 k_gravity，随后逐项拉高 kp 与外环 pitch_angle_kp）。
+    // 两个速度内环共用重力补偿，编码器回退时将实测角度转换到与头部 IMU 一致的坐标系。
+    c.encoder_gravity_zero_rad = vision_pitch_horizontal_rad;
+    c.encoder_gravity_direction = pitch.direction;
+    control_feedforward_config gravity{};
+    gravity.velocity_epsilon = 0.08f;
+    if constexpr (pitch_gravity_use_table) {
+        gravity.gravity_model = CONTROL_GRAVITY_TABLE;
+        gravity.gravity_table = pitch_gravity_table.data();
+        gravity.gravity_table_count = pitch_gravity_table.size();
+    } else {
+        gravity.gravity_model = CONTROL_GRAVITY_COS;
+        gravity.k_gravity = pitch_gravity_torque_nm;
+        gravity.gravity_angle_offset_rad = pitch_gravity_angle_offset_rad;
+    }
+    c.loop.velocity.regulator.feedforward = gravity;
+    c.external_velocity.regulator.feedforward = gravity;
+    // 外置头部 IMU 陀螺速度内环。
     c.has_external_velocity = true;
     c.external_velocity.regulator.feedback = {.kp = 0.85f,
                                               .ki = 1.0f,
@@ -184,14 +199,6 @@ inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
                                               .deadband = 0.0f,
                                               .dt_min_s = 0.0002f,
                                               .dt_max_s = 0.020f};
-    c.external_velocity.regulator.feedforward = {.k_bias = 0.0f,
-                                                 .k_static = 0.0f,
-                                                 .k_velocity = 0.0f,
-                                                 .k_acceleration = 0.0f,
-                                                 .k_gravity = 0.0f,
-                                                 .velocity_epsilon = 0.08f,
-                                                 .acceleration_epsilon = 0.0f,
-                                                 .gravity_model = CONTROL_GRAVITY_COS};
     c.external_velocity.reference_slew = {40.0f, 40.0f};
     c.external_velocity.measurement_filter_tau_s = 0.008f;
     c.external_velocity.soft_deadband_rad_s = 0.01f;

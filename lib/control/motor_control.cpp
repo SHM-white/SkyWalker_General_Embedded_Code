@@ -12,6 +12,11 @@ namespace {
 bool finiteFloat(double value) {
     return std::isfinite(value) && std::fabs(value) <= static_cast<double>(std::numeric_limits<float>::max());
 }
+float encoderGravityAngle(const PositionMotor::Config &config, double position, double resolved) {
+    if (config.encoder_gravity_zero_rad != 0.0f || config.encoder_gravity_direction != 1.0f)
+        return config.encoder_gravity_direction * (static_cast<float>(position) - config.encoder_gravity_zero_rad);
+    return static_cast<float>(resolved);
+}
 int validateEffort(const motor::MotorInfo &info, EffortUnit unit, float requested) {
     if (!std::isfinite(requested) || requested < 0)
         return -EINVAL;
@@ -177,6 +182,9 @@ int PositionMotor::configure() {
     if (config_.reference != PositionReference::StartupRelative &&
         config_.reference != PositionReference::DriverContinuous &&
         config_.reference != PositionReference::AbsoluteNearest)
+        return -EINVAL;
+    if (!std::isfinite(config_.encoder_gravity_zero_rad) ||
+        (config_.encoder_gravity_direction != 1.0f && config_.encoder_gravity_direction != -1.0f))
         return -EINVAL;
     const auto info = motor_.info();
     ret = validateEffort(info, config_.effort_unit, config_.loop.velocity.effort_abs_max);
@@ -375,13 +383,14 @@ int PositionMotor::updateImpl(double target, float reference_velocity_rad_s, flo
     }
     if (!finiteFloat(resolved))
         return fail(-ERANGE, snapshot, ControlIssue::InvalidTarget);
+    const float gravity_angle_rad = encoderGravityAngle(config_, position, resolved);
     if (handover_from_external) {
         const float v_max = config_.loop.velocity.requested_velocity_abs_max_rad_s;
         const float init_vel = std::clamp(snapshot.feedback.velocity_rad_s, -v_max, v_max);
         ret = control_motor_velocity_reset(&state_.velocity, snapshot.feedback.velocity_rad_s, init_vel);
         if (ret < 0)
             return fail(ret, snapshot, ControlIssue::InvalidMeasurement);
-        const control_feedforward_reference ff_ref{static_cast<float>(resolved), init_vel, 0.0f};
+        const control_feedforward_reference ff_ref{gravity_angle_rad, init_vel, 0.0f};
         float ff_out = 0.0f;
         if (control_feedforward_calculate(&config_.loop.velocity.regulator.feedforward, &ff_ref, &ff_out) == 0 &&
             std::isfinite(ff_out)) {
@@ -408,7 +417,7 @@ int PositionMotor::updateImpl(double target, float reference_velocity_rad_s, flo
                                                  static_cast<float>(position - origin),
                                                  snapshot.feedback.velocity_rad_s,
                                                  dt,
-                                                 static_cast<float>(resolved),
+                                                 gravity_angle_rad,
                                                  true,
                                                  use_reference ? reference_velocity_rad_s : 0.0f,
                                                  use_reference,

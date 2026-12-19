@@ -5,6 +5,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <control/feedforward.h>
 #include <core/measurement.hpp>
 
 namespace skywalker::robotics::vehicle {
@@ -248,6 +249,22 @@ inline constexpr float pitch_min_rad = 2.60f, pitch_max_rad = 3.40f;
 // 自瞄几何：枪口水平时的 Pitch 编码器位置，rad；3.00 为待实测的初值。
 // 与限位独立，不能用修改限位来修正视觉零位。
 inline constexpr float vision_pitch_horizontal_rad = 3.00f;
+// Pitch gravity compensation in motor-torque coordinates (N*m, positive = nose up).
+// theta is zero at horizontal and positive nose down.
+// Model: tau_g(theta) = pitch_gravity_torque_nm * cos(theta - pitch_gravity_angle_offset_rad),
+// or piecewise-linear interpolation over pitch_gravity_table when pitch_gravity_use_table is true.
+// CAD defaults (m=0.982 kg, com=(0.1026, 0.0106) m). Replace with bench-measured static holding torque.
+inline constexpr float pitch_gravity_torque_nm = 0.9937f;
+inline constexpr float pitch_gravity_angle_offset_rad = 0.1028f;
+inline constexpr bool pitch_gravity_use_table = false;
+inline constexpr std::array<control_gravity_point, 5> pitch_gravity_table{{
+    {-0.45f, 0.846f},
+    {-0.20f, 0.949f},
+    {0.00f, 0.989f},
+    {0.10f, 0.994f},
+    {0.25f, 0.983f},
+}};
+static_assert(finiteConstant(pitch_gravity_torque_nm) && finiteConstant(pitch_gravity_angle_offset_rad));
 static_assert(vision_pitch_horizontal_rad >= pitch_min_rad && vision_pitch_horizontal_rad <= pitch_max_rad);
 static_assert(yaw_min_rad < yaw_max_rad && yaw_center_rad > yaw_min_rad && yaw_center_rad < yaw_max_rad &&
                   pitch_min_rad < pitch_max_rad,
