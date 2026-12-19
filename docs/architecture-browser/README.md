@@ -1,8 +1,8 @@
 # 架构与接口浏览器
 
-浏览器负责把已有文字文档和当前源码组织成可阅读的整车视图。`docs/getting-started`、`docs/modules`、`docs/applications`、`docs/guides` 和 `docs/dev` 目录继续保留；正文在页面内直接读取，源码也直接读取本地工作区。
+从两块 MC02 的整车图进入模块、控制循环与协议，直接阅读工作区 Markdown 和源码。
 
-## Github Pages 在线部署链接
+## GitHub Pages 在线部署链接
 
 [https://shm-white.github.io/SkyWalker_General_Embedded_Code/docs/architecture-browser/](https://shm-white.github.io/SkyWalker_General_Embedded_Code/docs/architecture-browser/)
 
@@ -18,6 +18,15 @@ bash docs/architecture-browser/run.sh
 
 页面无需 npm、CDN 或额外服务；扫描器仅使用 Python 标准库。使用服务器打开，才能通过 `fetch` 读取 Markdown 和源码；直接双击 `index.html` 不适合文件阅读。旧服务器若仍在以 `docs/` 为根目录运行，先停止，再用新脚本启动。
 
+## 离线阅读 Mermaid 图示
+
+通过本地服务器打开[双主控 main() 与控制循环](../applications/main-loop-flow.md)，可直接阅读初始化和控制周期流程图。阅读器用仓库内的 `vendor/mermaid.min.js`（Mermaid 11.4.1）在浏览器中把 `mermaid` 围栏代码块渲染为 SVG。断开外网后，本地文档、图示和源码仍可用。静态部署时也要保留该脚本。
+
+- 每张图独立缩放。**−** 和 **＋** 每次调整 20 个百分点，范围为 60% 到 240%。**重置** 恢复 100%。放大后可在图内横向滚动，手机上可左右滑动。
+- 展开 **查看 Mermaid 源码** 阅读定义。**复制源码** 直接复制围栏内文本，折叠时也可使用。
+- 在 **显示 → 界面主题** 切换浅色、深色或跟随系统。主题变化时重新绘制图示并保留各图的缩放比例。打印时隐藏操作按钮和源码，图示适配版心。
+- 脚本缺失或某张图解析失败时，阅读器显示提示并自动展开该图源码。其他图仍可独立阅读。
+
 ## 怎么阅读
 
 | 入口                     | 解决的问题                                                                            |
@@ -26,7 +35,7 @@ bash docs/architecture-browser/run.sh
 | 整车架构 → 最终上车蓝图 | 视觉、IMU、双轴、底盘、发射和观测最终应如何装配？哪些部分仍待实现？                   |
 | 模块关系                 | 谁依赖谁？点击节点高亮直接上游和消费者，并进入详细接口。                              |
 | 接口与示例               | 21 个逻辑模块的职责、主要 API、参数、返回、错误、线程边界、调用顺序、配置和真实用法。 |
-| 端到端调用链             | 遥控、视觉、板间底盘、IMU 和异常恢复，每一步由谁推进？                                |
+| 端到端调用链             | 从双板主循环、板间消息、车型标定到声光诊断，每一步由谁推进？                                |
 | Markdown 文档            | 保留已有目录结构，内嵌阅读模块正文、指南、开发记录及样例 README。                     |
 | 文档更新记录             | 最近哪些提交改动了文档、浏览器及部署流程？可展开查看涉及文件。                        |
 
@@ -65,47 +74,49 @@ bash docs/architecture-browser/run.sh
 - **接入 / 配置未完成**：基础模块已实现，但正式应用尚未装配，或板级、协议、参考、功率等配置仍有缺口。
 - **目标 / 待实现**：最终蓝图中的建议扩展，当前没有对应的完整应用链路。
 
-总览的箭头表示运行时数据方向；模块关系图的箭头表示“被依赖模块 → 使用者”，两种关系有各自说明。总览中未连通的感知支路保持独立，蓝图中的未完成连接以虚线标注。
+总览的箭头表示运行时数据方向；模块关系图的箭头表示“被依赖模块 → 使用者”，两种关系有各自说明。蓝图中的待接入测量路径以虚线标注。
 
-## 当前源码与发布基线
+## 当前源码基线
 
-浏览器模块摘要、当前装配说明与主图已按 `dd3f673`（2026-11-15）复核；目标蓝图仍是设计目标，不代表已装配。正式状态请先查[双主控应用](../applications/dual-controller.md)及各应用源码。本次未核验 GitHub Pages 或历史私有站点部署；线上内容以部署提交为准。
+架构数据对应 `main@08513dc`（2026-12-20），采用 Zephyr、C++20 和默认 sentry 标定。顶栏版本取自 `architecture-data.js` 的 `baseline`。模块页先列当前装配和源码入口，再展示 `docs/api/` 原文。原文可能沿用旧基线，实际通信参数和应用行为以所链接的设备树、配置与源码为准。
 
-当前两个 sentry 入口分别拥有 `main.cpp` 装配：云台包含遥控、外置头部 IMU、板载 BMI088、视觉/导航与发射执行器；底盘是四舵轮与独立大 Yaw。它们共享 [installed 配置](../../config/vehicle/installed/README.md) 和 `include/robotics/vehicle/` 纯参数，不再共用 `vehicle_bench.hpp::run()`。21 个固定上车工程见[入口表](../../samples/bringup/README.md)，历史宏组合 sample 仍保留用于理解演进。
+两个 `main()` 都用 `activeCalibration()` 构造静态应用对象，调用 `init()` 后进入 `run()`。两板使用 [core::PeriodicLoop](../../include/core/periodic_loop.hpp) 等待绝对节拍。下表列出配置目标，实际间隔见 `tick.dt_us`。
 
-电机继续采用持续目标、逐轴反馈与独立恢复；状态生产 stamp 不因通信重发续期，板间固定 v4，完整线协议见[统一契约](../protocols/interboard-v4.md)。当前诊断候选为 UART7 经 DAPLink 单口选择 Log/Vofa；云台板间 USART10、底盘板间 USART1。
+| 应用 | 控制循环 | 电机与传感器 | 外部通信 |
+| --- | --- | --- | --- |
+| [GimbalApp](../../applications/sentry_gimbal/src/gimbal_app.cpp) | 九阶段，1 ms（1 kHz） | CAN1 小 Yaw GM6020、摩擦轮与拨盘，CAN2 Pitch J4310，CAN3 外置达妙头部 IMU，板载 BMI088 测载体航向 | UART5 100000 8E1 遥控，USB CDC ACM 视觉，USART1 921600 导航，USART10 板间 |
+| [ChassisApp](../../applications/sentry_chassis/src/chassis_app.cpp) | 六阶段，2 ms（500 Hz） | CAN1 四舵向，CAN2 四轮驱，CAN3 大 Yaw J4310，板载 BMI088 测车体运动 | USART1 板间，USART10 115200 裁判 |
 
-中央连接、IMU 安装和发射约束标志沿用 true，功率模型为 false；确认 bool 不能代替现场记录。旧基线（2026-10-25）共 27 个工程曾编译、链接通过；本轮未重新构建、测试、烧录或实板验证。正式云台装配视觉和发射执行器；实测功率闭环、真实热量/发射许可与拨盘参考仍需现场核实。协议车体实测速度/功率摘要尚未填充。
+云台用 `RcControlAdapter` 处理解锁和导航保持。[HeadImuTracker、ManualHeadTarget 与 SpinController](../../applications/sentry_gimbal/src/head_imu_tracker.hpp) 分别负责头部测量评估、手动世界目标和旋转请求。板间控制提交与视觉反馈均配置为 2 ms。
 
-详情见[双主控正文](../applications/dual-controller.md)、[公开执行器](../modules/robotics/executors.md)、[诊断 API](../api/telemetry.md)和[上车说明](../../samples/bringup/README.md)。在线私有站点原地址保留为 [历史部署入口](https://skywalker-architecture-browser.docile-raven-1977.chatgpt.site/)，本轮未向它发布。
+- **板间通信**使用 [v4 协议](../protocols/interboard-v4.md)，链路速率为 1 Mbps（1000000 8N1）。[10 类消息](../../include/communication/interboard/interboard_protocol.hpp)涵盖心跳、底盘控制与约束、底盘反馈、裁判原帧分片、旧版可选操作消息、大 Yaw 请求与反馈、载体航向和双向电机在线位。
+- **车型标定**由 [Kconfig](../../lib/Kconfig) 的 `choice SKYWALKER_VEHICLE_PROFILE` 选择。[active_vehicle.hpp](../../include/robotics/vehicle/active_vehicle.hpp) 提供默认 [sentry](../../include/robotics/vehicle/profiles/sentry.hpp) 或[模板车型](../../include/robotics/vehicle/profiles/template_vehicle.hpp)的 `VehicleCalibration`，七个 `*_profile.hpp` 配置工厂头文件共用这套参数。详见[多车型标定指南](../guides/vehicle-calibration.md)。
+- **串口诊断**使用 UART7 921600 8N1。[Diagnostics](../../include/robotics/vehicle/diagnostics.hpp) 支持 Log、VOFA、Off 和 SirinLink V2，可通过串口在运行时调整模式与周期。[默认值](../../include/robotics/vehicle/diagnostics_config.hpp)为 VOFA、20 ms。[GimbalTelemetry](../../applications/sentry_gimbal/src/gimbal_telemetry.cpp) 使用 schema 113，[ChassisTelemetry](../../applications/sentry_chassis/src/chassis_telemetry.cpp) 使用 schema 109，并由 `BigYawStopTracker` 记录短暂停机。
+- **板载声光诊断**由两板各自的 [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp) 驱动。按 [MC02 设备树](../../boards/damiao/dm_mc02/dm_mc02.dts)，WS2812 使用 SPI6，`StatusBuzzer` 通过 TIM12_CH2/PB15 的 PWM 驱动无源蜂鸣器。灯色与提示音见[调试与观测](../guides/debugging.md)。
 
-## 为什么重建
-
-`32f07b9`（2026-09-30 03:30:05，北京时间）新增 `architecture-refresh.js`，`d860163`（03:30:47）在 HTML 中启用它，`a5054de`（03:31:07）说明目的是补视觉与独立 IMU。之后 `cedab2a` 继续追加命令服务覆盖，旧基础节点和后续描述同时保留，页面靠运行时替换维持当前说明。Git 记录没有说明要替代 Markdown 目录。
-
-新版移除旧刷新层与独立电机渲染脚本，用一个渲染入口、关系图摘要和独立 Markdown 接口正文提供完整页面。电机链路的接口、生命周期、调用示例仍在 DJI、DM、电机控制器、恢复场景及[电机工作流正文](../guides/motor-workflow.md)中。
+**验收边界**　当前应用已装配双轴、四舵轮、大 Yaw 和发射执行器。实测功率闭环、真实热量与许可来源、拨盘参考、有载发射及整车实板验收仍待完成。车型确认值仅记录配置选择。
 
 ## 维护文件
 
 | 文件                            | 维护内容                                                      |
 | ------------------------------- | ------------------------------------------------------------- |
 | `index.html` / `styles.css` / `reader.css` / `reader-ui.css` | 页面骨架、主题选择、关系图与响应式阅读排版 |
-| `app.js`                      | 路由、页面渲染、关系高亮、搜索、示例复制、Markdown / 源码读取 |
+| `app.js`                      | 路由、搜索、Markdown 与源码读取、离线 Mermaid 渲染与交互 |
 | `data.js`                     | 模块摘要、分类、状态、依赖图布局和 Markdown 参考路径          |
-| `architecture-data.js`        | Git 历史、当前调用路径、缺口、上车蓝图、场景与启动顺序        |
+| `architecture-data.js`        | 代码基线、当前调用路径、缺口、上车蓝图、场景与启动顺序        |
 | `vehicle-diagram.js`          | 当前与目标主图的节点、物理分区、显式数据连线及标签            |
 | `workspace_docs.py`          | 自动扫描 Markdown、提取标题与分组，并生成文档 Git 提交索引 |
 | `run.sh`                      | 以仓库根目录启动文件服务器和动态扫描端点                       |
 
 修改公开接口时更新 `docs/api/*.md` 和模块主题正文；签名、参数、返回、时序、错误、示例、生命周期和配置只在 Markdown 中维护。`data.js` 保留导航摘要、依赖和实际接入状态，不再保存接口 / 示例数组。全部模块详情复用 Markdown 阅读器，编辑器和 GitHub 可直接阅读；浏览器的代码块仍支持复制。每轮更新按[文档同步清单](../maintenance.md)执行。`depends` 使用已有模块 ID，供依赖图和上下游文字导航共用。
 
-修改实际应用装配时同步当前链路、缺口和主图；蓝图仍待实现的连接不得标成已接入。主图中的节点使用仓库相对源码路径关联模块，不固定到历史提交。
+修改实际应用装配时同步当前链路、缺口和主图；蓝图仍待实现的连接不得标成已接入。主图节点通过稳定的 `moduleId` 关联模块，模块与场景的 `sources` 使用仓库相对路径。
 
 ## 自动发现 Markdown
 
 无需维护文档列表。`run.sh` 以仓库根目录作为工作区，每次进入 Markdown 文档页、搜索或点击“刷新目录”时，页面请求 `docs-index.json`，服务器重新递归扫描 `.md` 文件（扩展名不区分大小写）。尚未提交的新增文件也会出现，删除、改名和标题修改在下次扫描后生效；读取正文仍直接请求原文件。
 
-标题来自第一个 Markdown 标题（支持 ATX 和 Setext，跳过围栏代码块），无标题时使用文件名。已知文档目录按入门、模块、应用、指南、开发记录分组，样例和其他目录按路径分组；根 README、旧迁移说明和自建目录也自动加入。隐藏文件/目录、`AGENTS.md`、符号链接、`build`/`build-*`、`dist`、`_site`、`node_modules`、`target`、`vendor`、`__pycache__`、`venv`、`env`、`coverage`、`htmlcov` 被排除，避免把依赖、内部指令或生成产物加入目录。
+标题来自第一个 Markdown 标题（支持 ATX 和 Setext，跳过围栏代码块），无标题时使用文件名。已知文档目录按入门、模块、应用、指南、协议规范、接口参考和开发记录等分组，样例和其他目录按路径分组；根 README、旧迁移说明和自建目录也自动加入。隐藏文件/目录、`AGENTS.md`、符号链接、`build`/`build-*`、`dist`、`_site`、`node_modules`、`target`、`vendor`、`__pycache__`、`venv`、`env`、`coverage`、`htmlcov` 被排除，避免把依赖、内部指令或生成产物加入目录。
 
 GitHub Pages 的发布流程在仓库归档后自动生成索引。在线静态站点展示的是该次部署的 Markdown 快照，无法直接扫描访问者的本地磁盘；新增或删除文档在下一次部署后生效。其他静态部署在打包前运行（`_site` 是准备好的部署根目录）：
 
@@ -116,4 +127,4 @@ python3 docs/architecture-browser/workspace_docs.py \
 
 普通 `python3 -m http.server` 不提供动态扫描，需要先生成同路径 JSON；使用 `run.sh` 不需要生成或提交它。生成文件已被 Git 忽略。目录加载失败时页面提供重试提示，并保留上次成功加载的结果；全局搜索和总览数量使用同一份目录。
 
-阅读器处理标题、段落、链接、代码块、表格、列表、引用和任务项，不执行 Markdown 内的 HTML 或脚本；原始文件入口始终保留。正文中的 Mermaid 显示源定义，交互架构图由本浏览器直接绘制。
+阅读器处理标题、段落、链接、代码块、表格、列表、引用和任务项，不执行 Markdown 内的 HTML 或脚本；原始文件入口始终保留。整车架构图和模块关系图由浏览器根据本目录的架构数据绘制。

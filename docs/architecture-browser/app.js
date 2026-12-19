@@ -15,6 +15,9 @@
   const input = document.getElementById('global-search');
   const statusText = {ready: '已有代码', partial: '接入 / 配置未完成', planned: '目标 / 待实现'};
   let renderVersion = 0;
+  let mermaidRenderId = 0;
+  let mermaidBatch = 0;
+  let mermaidQueue = Promise.resolve();
   let toastTimer;
 function loadPreference(key, values, fallback) {
   try {
@@ -29,9 +32,13 @@ function persistPreference(key, value) {
 
 function applyThemePreference(mode) {
   const root = document.documentElement;
+  const previous = root.dataset.theme;
   root.dataset.theme = mode === 'system'
     ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : mode;
   document.getElementById('theme-choice').value = mode;
+  if (previous !== root.dataset.theme && content.querySelector('.mermaid-diagram')) {
+    void renderMermaidDiagrams(content, renderVersion);
+  }
 }
 
 function applyCodePreference(mode) {
@@ -64,7 +71,7 @@ function setThemePreference(mode) {
   const pill = (status, label) => `<span class="pill ${esc(status || 'neutral')}">${esc(label || statusText[status] || status)}</span>`;
   const routeFile = (path, source = false) => `#${source ? 'source' : 'read'}/${path.split('/').map(encodeURIComponent).join('/')}`;
   const moduleLink = (id, label) => byId.has(id) ? `<a class="relation-chip" href="#module/${esc(id)}">${esc(label || byId.get(id).title)}</a>` : '';
-  const sourceLinks = (links, source = true) => `<div class="source-list">${list(links).map(link => `<a href="${routeFile(link.path, source)}">${esc(link.label || link.path)}<small>${esc(link.path)} ↗</small></a>`).join('')}</div>`;
+  const sourceLinks = links => `<div class="source-list">${list(links).map(link => `<a href="${routeFile(link.path, !link.path.endsWith('.md'))}">${esc(link.label || link.path)}<small>${esc(link.path)} ↗</small></a>`).join('')}</div>`;
   const plainList = values => `<ul class="plain-list">${list(values).map(value => `<li>${esc(text(value))}</li>`).join('')}</ul>`;
   const empty = message => `<div class="empty-state">${esc(message)}</div>`;
   const heading = (number, title, description, aside = '') => `<div class="page-heading"><div><p class="eyebrow">${esc(number)}</p><h1>${esc(title)}</h1><p class="lead">${esc(description)}</p></div><div class="heading-aside">${aside}</div></div>`;
@@ -161,7 +168,7 @@ function vehicleSummary(graph) {
     const graph = window.SKYWALKER_VEHICLE_MAP?.[mode];
     if (!graph) return '';
     const nodes = new Map(graph.nodes.map(node => [node.id, node]));
-    const zoneNames = {gimbal: '云台实时主控', chassis: '底盘实时主控'};
+    const zoneNames = {gimbal: '云台主控 · GimbalApp · 1 kHz', chassis: '底盘主控 · ChassisApp · 500 Hz'};
     const zones = ['gimbal', 'chassis'].map(zone => {
       const group = graph.nodes.filter(node => node.zone === zone);
       if (!group.length) return '';
@@ -212,15 +219,24 @@ function vehicleSummary(graph) {
   function overview(params) {
     const mode = params.get('mode') === 'target' ? 'target' : 'current';
     const data = architecture[mode];
-    const stats = [{number: '02', title: '实时主控分工', note: '云台决策 / 底盘执行'}, {number: String(modules.length).padStart(2, '0'), title: '模块接口手册', note: '源码、契约与调用顺序'}, {number: String(modules.length), title: '独立接口手册', note: 'Markdown 契约与调用示例'}, {number: documentMode ? String(documents.length) : '—', title: 'Markdown 阅读入口', note: '自动发现正文与样例'}];
-    content.innerHTML = heading('01 / System architecture', '从模块到整车，一张图读懂。', `对齐 ${architecture.baseline.branch}@${architecture.baseline.commit.slice(0, 7)} · ${architecture.baseline.date}。先看主控分工，再查公开接口与来源/测量缺口。`, `${pill('partial', '整车装配仍在进行')}<a class="quiet-link" href="#history">查看文档更新记录 ↗</a>`) +
+    const stats = [
+      {number: '1 kHz', title: 'GimbalApp · 云台', note: '1 ms · 九阶段控制循环'},
+      {number: '500 Hz', title: 'ChassisApp · 底盘', note: '2 ms · 六阶段控制循环'},
+      {number: String(modules.length), title: '模块接口手册', note: '依赖、源码与调用示例'},
+      {number: documentMode ? String(documents.length) : '—', title: 'Markdown 文档', note: '支持离线 Mermaid 图示'}
+    ];
+    content.innerHTML = heading('01 / System architecture', '双主控整车架构', `${architecture.baseline.branch}@${architecture.baseline.commit.slice(0, 7)} · ${architecture.baseline.date} · Zephyr / C++20 · 默认 sentry 标定`, `${pill('partial', '实车验收待完成')}<a class="quiet-link" href="#read/docs/applications/main-loop-flow.md">查看双板主循环图示 ↗</a>`) +
       documentWarning() + `<div class="intro-stats">${stats.map(stat => `<div class="stat"><div class="stat-number">${stat.number}</div><div class="stat-title">${stat.title}</div><small>${stat.note}</small></div>`).join('')}</div>
       <div class="overview-mode"><div class="tabs" aria-label="架构视图"><a class="${mode === 'current' ? 'active' : ''}" ${mode === 'current' ? 'aria-current="page"' : ''} href="#overview?mode=current">当前实际接入</a><a class="${mode === 'target' ? 'active' : ''}" ${mode === 'target' ? 'aria-current="page"' : ''} href="#overview?mode=target">最终上车蓝图</a></div><div class="legend"><span><i class="ready"></i>已有代码</span><span><i class="partial"></i>接入 / 配置未完成</span><span><i class="planned"></i>目标 / 待实现</span></div></div>
-      <div class="panel"><div class="panel-header"><div><h2>${mode === 'current' ? '目前代码真正连通的路线' : '两块实时主控 + 视觉计算机'}</h2><p>点击图中模块进入接口手册 · 箭头表示数据方向</p></div><a class="quiet-link" href="#relations">展开所有模块关系 ↗</a></div>${vehicleDiagram(mode)}<div class="map-footer"><strong>${mode === 'current' ? '当前状态' : '目标约定'}：</strong>${esc(data.summary)}<div class="feedback-lines"><span>→ 命令：带单位的目标与原始时间</span><span>← 反馈：状态 / 参考 / 有效测量</span><span>许可：裁判 + 本地执行条件</span></div></div></div>
-      <div class="notice ${mode === 'current' ? 'warn' : ''}">${mode === 'current' ? '<strong>已有代码不等于实车验收。</strong> 两应用各自装配 main，共享实车参数；头部 IMU、视觉/导航与发射已接入。配置确认值不代表实板通过；功率闭环、真实热量/许可与有载发射仍待完成。' : '<strong>此图是工程目标。</strong> 惯性双轴、大 Yaw 与发射框架已有；视觉/导航与巡航已接入，实物标定、车体里程计及功率/发射真实来源仍待补齐；绿色仅表示软件存在。'}</div>
+      <div class="panel"><div class="panel-header"><div><h2>${mode === 'current' ? '目前代码真正连通的路线' : '两块实时主控 + 视觉计算机'}</h2><p>点击图中模块进入接口手册 · 箭头表示数据方向</p></div><a class="quiet-link" href="#relations">展开所有模块关系 ↗</a></div>${vehicleDiagram(mode)}<div class="map-footer"><strong>${mode === 'current' ? '当前状态' : '目标约定'}：</strong>${esc(data.summary)}<div class="feedback-lines"><span>→ 命令：带单位的目标与原始时间</span><span>← 反馈：状态 / 参考 / 有效测量</span><span>许可：按配置和本地状态判定</span></div></div></div>
+      <div class="notice ${mode === 'current' ? 'warn' : ''}"><strong>验收边界</strong> · 周期为配置目标，图中状态表示软件接入情况。实测功率闭环、有载发射与整车实板验收仍待完成。</div>
       ${sectionHeading('按职责展开调用链', '主图负责分工，下面说明每步的责任')}
-      <div class="panel architecture-map"><div class="architecture-lanes" style="--lanes:${data.lanes.length}">${data.lanes.map((lane, index) => `<section class="architecture-lane"><h3 class="lane-heading"><span class="lane-number">${String(index + 1).padStart(2, '0')}</span>${esc(lane.title)}</h3>${lane.steps.map((step, stepIndex) => `${stepIndex ? `<div class="lane-arrow">${mode === 'current' && index === 2 || mode === 'target' && (index === 0 || index === 4) ? '＋' : '↓'}</div>` : ''}<a href="#module/${esc(step.moduleId)}" class="architecture-node ${esc(step.status)}"><strong>${esc(step.title)}</strong><small>${esc(step.note)}</small>${pill(step.status)}</a>`).join('')}</section>`).join('')}</div></div>
-      ${mode === 'current' ? `${sectionHeading('距离完整上车，还缺哪些连接？', '从真实应用配置与调用点得出')}<div class="gap-grid">${data.gaps.map(gap => `<article class="gap-card"><h3>${esc(gap.title)}</h3><p>${esc(gap.detail)}</p>${gap.source ? `<a class="quiet-link" href="${routeFile(gap.source, !gap.source.endsWith('.md'))}">查看依据 ↗</a>` : ''}</article>`).join('')}</div>` : `${sectionHeading('完整架构必须固定的契约', '每项都对应一条真实工程边界')}<div class="requirements-grid">${data.requirements.map((requirement, index) => `<article class="requirement"><span class="requirement-index">${String(index + 1).padStart(2, '0')} / INTEGRATION</span><h3>${esc(requirement.title)}</h3><p>${esc(requirement.detail)}</p></article>`).join('')}</div>`}
+      <div class="panel architecture-map"><div class="architecture-lanes" style="--lanes:${data.lanes.length}">${data.lanes.map((lane, index) => `<section class="architecture-lane"><h3 class="lane-heading"><span class="lane-number">${String(index + 1).padStart(2, '0')}</span>${esc(lane.title)}</h3>${lane.steps.map((step, stepIndex) => `${stepIndex ? `<div class="lane-arrow">${lane.parallel ? '＋' : '↓'}</div>` : ''}<a href="#module/${esc(step.moduleId)}" class="architecture-node ${esc(step.status)}"><strong>${esc(step.title)}</strong><small>${esc(step.note)}</small>${pill(step.status)}</a>`).join('')}</section>`).join('')}</div></div>
+      ${mode === 'current' ? `${sectionHeading('待接入与待验证项', '按源码定位对应配置与执行路径')}<div class="gap-grid">${data.gaps.map(gap => `<article class="gap-card"><h3>${esc(gap.title)}</h3><p>${esc(gap.detail)}</p>${gap.source ? `<a class="quiet-link" href="${routeFile(gap.source, !gap.source.endsWith('.md'))}">查看依据 ↗</a>` : ''}</article>`).join('')}</div>` : `${sectionHeading('完整架构必须固定的契约', '每项都对应一条真实工程边界')}<div class="requirements-grid">${data.requirements.map((requirement, index) => `<article class="requirement"><span class="requirement-index">${String(index + 1).padStart(2, '0')} / INTEGRATION</span><h3>${esc(requirement.title)}</h3><p>${esc(requirement.detail)}</p></article>`).join('')}</div>`}
+      <details class="panel architecture-sources">
+        <summary>查看当前架构的源码与文档依据</summary>
+        ${sourceLinks(architecture.sources)}
+      </details>
       ${sectionHeading('建议的阅读顺序')}<div class="reading-path"><a href="#relations"><small>01 / 看关系</small><strong>谁调用谁</strong><p>选择模块，高亮上下游依赖。</p></a><a href="#modules"><small>02 / 查接口</small><strong>如何正确调用</strong><p>参数、返回、时序、线程和示例。</p></a><a href="#workflows"><small>03 / 串主线</small><strong>从输入走到电机</strong><p>逐步阅读遥控、自瞄与恢复链路。</p></a><a href="#docs"><small>04 / 看正文</small><strong>现有 Markdown</strong><p>配置、长篇说明和完整样例。</p></a></div>`;
   }
 
@@ -302,11 +318,11 @@ function vehicleSummary(graph) {
         ${byId.has(item.moduleId) ? `<a href="#module/${esc(item.moduleId)}">打开 ${esc(byId.get(item.moduleId).title)} 接口 →</a>` : ''}</div>
       </details></li>`).join('')}</ol>
       <div class="workflow-source">本场景依据</div>
-      ${sourceLinks(scenario.sources.map(source => ({...source})), true).replaceAll('#source/docs/', '#read/docs/')}
+      ${sourceLinks(scenario.sources)}
       </section>`;
     content.innerHTML = heading('04 / End-to-end walkthrough', '把接口连起来，才是完整控制链。', '每一步说明谁持有数据、谁负责判定、谁推进硬件。选择场景后可以逐步阅读，并直接进入对应模块。') +
       `<nav class="workflow-picker" aria-label="调用链场景">${scenarios.map(item => `<a class="${item.id === scenario.id ? 'active' : ''}" href="#workflows/${esc(item.id)}" ${item.id === scenario.id ? 'aria-current="page"' : ''}>${esc(item.title)}</a>`).join('')}</nav><div class="notice">${esc(scenario.summary)}</div>
-      ${mobileSteps}<div class="workflow-layout"><ol class="workflow-timeline">${scenario.steps.map((item, number) => `<li><a class="${number === index ? 'active' : ''}" href="#workflows/${esc(scenario.id)}?step=${number}" ${number === index ? 'aria-current="step"' : ''}><span class="step-index">${number + 1}</span><span>${esc(item.title)}</span></a></li>`).join('')}</ol><section class="panel workflow-step" aria-live="polite"><p class="eyebrow">Step ${String(index + 1).padStart(2, '0')} / ${scenario.steps.length}</p><h2>${esc(step.title)}</h2><p>${esc(step.detail)}</p>${module ? `<div class="workflow-module">${pill(module.status)}<h3 style="margin-top:12px">${esc(module.title)}</h3><p>${esc(module.summary)}</p><a href="#module/${esc(module.id)}">接口契约与调用示例 →</a></div>` : ''}<div class="workflow-controls"><button class="secondary-button" data-workflow="${esc(scenario.id)}" data-step="${index - 1}" ${index === 0 ? 'disabled' : ''}>← 上一步</button><button class="primary-button" data-workflow="${esc(scenario.id)}" data-step="${index + 1}" ${index === scenario.steps.length - 1 ? 'disabled' : ''}>下一步 →</button><span>${index + 1} / ${scenario.steps.length}</span></div><div class="workflow-source">本场景依据</div>${sourceLinks(scenario.sources.map(source => ({...source})), true).replaceAll('#source/docs/', '#read/docs/')}</section></div>
+      ${mobileSteps}<div class="workflow-layout"><ol class="workflow-timeline">${scenario.steps.map((item, number) => `<li><a class="${number === index ? 'active' : ''}" href="#workflows/${esc(scenario.id)}?step=${number}" ${number === index ? 'aria-current="step"' : ''}><span class="step-index">${number + 1}</span><span>${esc(item.title)}</span></a></li>`).join('')}</ol><section class="panel workflow-step" aria-live="polite"><p class="eyebrow">Step ${String(index + 1).padStart(2, '0')} / ${scenario.steps.length}</p><h2>${esc(step.title)}</h2><p>${esc(step.detail)}</p>${module ? `<div class="workflow-module">${pill(module.status)}<h3 style="margin-top:12px">${esc(module.title)}</h3><p>${esc(module.summary)}</p><a href="#module/${esc(module.id)}">接口契约与调用示例 →</a></div>` : ''}<div class="workflow-controls"><button class="secondary-button" data-workflow="${esc(scenario.id)}" data-step="${index - 1}" ${index === 0 ? 'disabled' : ''}>← 上一步</button><button class="primary-button" data-workflow="${esc(scenario.id)}" data-step="${index + 1}" ${index === scenario.steps.length - 1 ? 'disabled' : ''}>下一步 →</button><span>${index + 1} / ${scenario.steps.length}</span></div><div class="workflow-source">本场景依据</div>${sourceLinks(scenario.sources)}</section></div>
       ${sectionHeading('从构造到上车：推荐的装配顺序', '这里描述工程顺序，具体命令见正文')}<div class="startup-list">${architecture.startup.map((item, number) => `<article><p class="eyebrow">${String(number + 1).padStart(2, '0')} / SETUP</p><h3>${esc(item.title)}</h3><p>${esc(item.detail)}</p></article>`).join('')}</div>`;
   }
 
@@ -314,7 +330,7 @@ function vehicleSummary(graph) {
     const groups = [...new Set(documents.map(doc => doc.group))];
     content.innerHTML = heading('05 / Markdown library', '工作区文档，自动汇入目录。', '自动提取 Markdown 标题、路径和目录分组，点击即可在这里阅读。新增、删除或改名文档无需维护索引。', `<span class="pill neutral">${documentMode ? documents.length : '—'} 篇文档 / 样例</span><button class="secondary-button" data-refresh-docs>刷新目录</button>`) +
       documentWarning() + (documentMode ? `<div class="notice">${documentMode === 'workspace' ? '当前目录来自工作区实时扫描，包含尚未提交的 Markdown。进入本页或点击“刷新目录”会重新扫描。' : '当前目录由部署时自动扫描生成，新增文档将在下一次部署后出现；刷新可加载最新部署目录。'}</div>` : '') +
-      `<div class="notice"><strong>阅读边界：</strong>模块正文说明现行接口；docs/dev 是设计记录与待实施方案。开发记录中的拟议 API 需要结合当前源码判断。</div>${!documents.length && documentMode ? empty('当前工作区没有可索引的 Markdown 文档。') : ''}<div class="docs-layout">${groups.map(group => `<section class="panel doc-group"><h2>${esc(group)}</h2>${documents.filter(doc => doc.group === group).map(doc => `<a class="doc-entry" href="${routeFile(doc.path)}"><span>${esc(doc.title)}<small>${esc(doc.path)}</small></span><span class="doc-arrow">↗</span></a>`).join('')}</section>`).join('')}</div>`;
+      `<div class="notice"><strong>阅读边界：</strong>正文保留各自的编写基线。当前装配以应用源码、车型标定和 installed 配置为准，docs/dev 包含设计记录与待实施方案。</div>${!documents.length && documentMode ? empty('当前工作区没有可索引的 Markdown 文档。') : ''}<div class="docs-layout">${groups.map(group => `<section class="panel doc-group"><h2>${esc(group)}</h2>${documents.filter(doc => doc.group === group).map(doc => `<a class="doc-entry" href="${routeFile(doc.path)}"><span>${esc(doc.title)}<small>${esc(doc.path)}</small></span><span class="doc-arrow">↗</span></a>`).join('')}</section>`).join('')}</div>`;
   }
 
 async function historyPage(version) {
@@ -438,9 +454,27 @@ async function historyPage(version) {
         index++;
         while (index < lines.length && !new RegExp(`^\\s*${fence[1][0]}{${fence[1].length},}\\s*$`).test(lines[index])) block.push(lines[index++]);
         if (index < lines.length) index++;
+        if (/^mermaid(?:\s|$)/i.test(language)) {
+          chunks.push(`<div class="mermaid-diagram">
+            <div class="mermaid-toolbar">
+              <span class="mermaid-title">Mermaid 图示</span>
+              <div class="mermaid-actions">
+                <button type="button" data-mermaid-zoom="-1" aria-label="缩小图示">−</button>
+                <button type="button" data-mermaid-zoom="0">重置</button>
+                <button type="button" data-mermaid-zoom="1" aria-label="放大图示">＋</button>
+                <button type="button" data-copy-mermaid>复制源码</button>
+              </div>
+            </div>
+            <div class="mermaid-canvas"><div class="mermaid-loading">正在渲染图示…</div></div>
+            <details class="mermaid-source">
+              <summary>查看 Mermaid 源码</summary>
+              <pre><code class="language-mermaid">${esc(block.join('\n'))}</code></pre>
+            </details>
+          </div>`);
+          continue;
+        }
         const softWrap = document.documentElement.dataset.codeLayout === 'wrap';
-        chunks.push((language === 'mermaid' ? '<div class="unrendered-diagram">此正文中的 Mermaid 原始定义如下；交互架构图见“整车架构”和“模块关系”。</div>' : '') +
-          '<div class="code-example"><div class="code-heading"><strong>' + esc(language || 'text') +
+        chunks.push('<div class="code-example"><div class="code-heading"><strong>' + esc(language || 'text') +
           '</strong><div class="code-actions"><button type="button" data-wrap-code aria-pressed="' + String(softWrap) + '">' +
           (softWrap ? '全部横向滚动' : '全部自动换行') + '</button><button type="button" data-copy-code>复制代码</button></div></div><pre><code class="language-' +
           esc(language) + '">' + highlightCode(block.join('\n'), language) + '</code></pre></div>');
@@ -477,7 +511,8 @@ async function historyPage(version) {
           const item = lines[index].match(listPattern);
           if (!item || /^\d/.test(item[1]) !== ordered) break;
           let value = item[2]; index++;
-          while (index < lines.length && /^\s{2,}\S/.test(lines[index]) && !listPattern.test(lines[index])) value += ' ' + lines[index++].trim();
+          while (index < lines.length && /^\s{2,}\S/.test(lines[index]) && !listPattern.test(lines[index]) &&
+                 !/^\s*(`{3,}|~{3,})/.test(lines[index])) value += ' ' + lines[index++].trim();
           const task = value.match(/^\[([ xX])\]\s+(.*)$/);
           items.push(`<li>${task ? `<input type="checkbox" disabled ${task[1] !== ' ' ? 'checked' : ''}> ${inlineMarkdown(task[2], path)}` : inlineMarkdown(value, path)}</li>`);
         }
@@ -489,6 +524,81 @@ async function historyPage(version) {
       chunks.push(`<p>${inlineMarkdown(paragraph.join(' '), path)}</p>`);
     }
     return {html: chunks.join('\n'), headings};
+  }
+
+  const mermaidPalettes = {
+    light: {
+      primaryColor: '#e8f4f1', primaryTextColor: '#172f40', primaryBorderColor: '#177e76',
+      lineColor: '#496577', secondaryColor: '#eff4f8', tertiaryColor: '#f7fafc',
+      mainBkg: '#f4f9fb', nodeBorder: '#7094a8', clusterBkg: '#f2f7fa', clusterBorder: '#b5cad7',
+      actorBkg: '#e8f4f1', actorBorder: '#177e76', actorTextColor: '#172f40',
+      noteBkgColor: '#fdf6e7', noteBorderColor: '#d3a75a', noteTextColor: '#3a2d13', background: '#ffffff'
+    },
+    dark: {
+      primaryColor: '#1e3a42', primaryTextColor: '#e5eef5', primaryBorderColor: '#6fc9b8',
+      lineColor: '#92b4c7', secondaryColor: '#213441', tertiaryColor: '#182733',
+      mainBkg: '#1c303e', nodeBorder: '#5a7e94', clusterBkg: '#152531', clusterBorder: '#3d596b',
+      actorBkg: '#1e3a42', actorBorder: '#6fc9b8', actorTextColor: '#e5eef5',
+      noteBkgColor: '#362c20', noteBorderColor: '#8a6f45', noteTextColor: '#f2d3a6', background: '#192835'
+    }
+  };
+
+  function mermaidFallback(diagram, message) {
+    diagram.querySelector('.mermaid-canvas').innerHTML = `<div class="mermaid-fallback">${esc(message)}</div>`;
+    diagram.querySelector('.mermaid-source').open = true;
+    delete diagram.dataset.rendered;
+  }
+
+  async function renderMermaidDiagrams(container, version) {
+    const diagrams = container.querySelectorAll('.mermaid-diagram');
+    if (!diagrams.length || version !== renderVersion) return;
+    const batch = ++mermaidBatch;
+    if (!window.mermaid?.render) {
+      for (const diagram of diagrams) mermaidFallback(diagram, 'Mermaid 渲染脚本未加载，已展开原始定义');
+      return;
+    }
+
+    // Mermaid shares configuration across renders. Finish the current SVG before changing themes.
+    mermaidQueue = mermaidQueue.then(async () => {
+      if (version !== renderVersion || batch !== mermaidBatch) return;
+      const theme = document.documentElement.dataset.theme;
+      try {
+        window.mermaid.initialize({
+          startOnLoad: false, securityLevel: 'strict', theme: 'base',
+          flowchart: {htmlLabels: true, curve: 'basis'}, sequence: {useMaxWidth: true},
+          themeVariables: {...mermaidPalettes[theme], darkMode: theme === 'dark'}
+        });
+      } catch (error) {
+        for (const diagram of diagrams) mermaidFallback(diagram, `Mermaid 初始化失败，${error.message || error}`);
+        return;
+      }
+      for (const diagram of diagrams) {
+        if (version !== renderVersion) return;
+        if (batch !== mermaidBatch) return;
+        const source = diagram.querySelector('.mermaid-source code')?.textContent || '';
+        const canvas = diagram.querySelector('.mermaid-canvas');
+        const id = `skywalker-mmd-${++mermaidRenderId}`;
+        try {
+          const {svg} = await window.mermaid.render(id, source);
+          if (version !== renderVersion || batch !== mermaidBatch) return;
+          const zoom = canvas.querySelector('svg')?.style.getPropertyValue('--diagram-zoom') || '1';
+          canvas.innerHTML = svg;
+          canvas.querySelector('svg')?.style.setProperty('--diagram-zoom', zoom);
+          diagram.dataset.rendered = 'true';
+        } catch (error) {
+          if (version !== renderVersion || batch !== mermaidBatch) return;
+          mermaidFallback(diagram, `图示渲染失败，已展开原始定义。\n${error?.message || error}`);
+        } finally {
+          document.getElementById(`d${id}`)?.remove();
+        }
+      }
+    });
+    // Anchor positions depend on the final batch, including theme changes during loading.
+    let pending;
+    do {
+      pending = mermaidQueue;
+      await pending;
+    } while (version === renderVersion && pending !== mermaidQueue);
   }
 
   async function readFile(path, isSource, params, version, module = null) {
@@ -514,8 +624,13 @@ async function historyPage(version) {
         ).join('');
         const mobileToc = toc.length ? '<details class="reader-mobile-toc"><summary>本页目录 · ' +
           toc.length + ' 节</summary><nav aria-label="本页章节">' + tocLinks + '</nav></details>' : '';
-        content.innerHTML = (module ? heading('03 / Module reference', module.title, module.summary, `${pill(module.status)}<a class="quiet-link" href="#relations?selected=${esc(module.id)}">在关系图中定位 ↗</a>`) : '') + toolbar + mobileToc + `${path.startsWith('docs/dev/') ? '<div class="notice warn">这是开发记录或待实施方案。本文中的设计建议不代表当前接口已经实现。</div>' : ''}<div class="reader-layout"><article class="markdown-body">${rendered.html}</article><nav class="section-toc" aria-label="文档目录"><div class="toc-title">文档目录</div>${tocLinks}</nav></div>`;
+        const references = module ? `<div class="notice"><strong>当前装配 · ${esc(architecture.baseline.commit)}</strong>
+          <p>${esc(module.statusNote)}</p>下方接口正文保留原文基线，当前实现见
+          ${sourceLinks(list(module.sources).map(path => ({path, label: path.split('/').at(-1)})))}</div>` : '';
+        content.innerHTML = (module ? heading('03 / Module reference', module.title, module.summary, `${pill(module.status)}<a class="quiet-link" href="#relations?selected=${esc(module.id)}">在关系图中定位 ↗</a>`) : '') + references + toolbar + mobileToc + `${path.startsWith('docs/dev/') ? '<div class="notice warn">这是开发记录或待实施方案。本文中的设计建议不代表当前接口已经实现。</div>' : ''}<div class="reader-layout"><article class="markdown-body">${rendered.html}</article><nav class="section-toc" aria-label="文档目录"><div class="toc-title">文档目录</div>${tocLinks}</nav></div>`;
         document.title = `${rendered.headings[0]?.title || path.split('/').at(-1)} · SkyWalker`;
+        await renderMermaidDiagrams(content, version);
+        if (version !== renderVersion) return;
       }
       scrollToAnchor(params.get('anchor') || (isSource && params.get('line') ? `line-${params.get('line')}` : ''));
     } catch (error) {
@@ -614,6 +729,21 @@ async function historyPage(version) {
   });
   content.addEventListener('click', event => {
     if (event.target.closest('[data-refresh-docs]')) { render(); return; }
+    const mermaidButton = event.target.closest('[data-mermaid-zoom], [data-copy-mermaid]');
+    if (mermaidButton) {
+      const diagram = mermaidButton.closest('.mermaid-diagram');
+      if (mermaidButton.hasAttribute('data-copy-mermaid')) {
+        copy(diagram.querySelector('.mermaid-source code').textContent);
+        return;
+      }
+      const svg = diagram.querySelector('.mermaid-canvas svg');
+      if (!svg) return;
+      const zoom = Number(svg.style.getPropertyValue('--diagram-zoom')) || 1;
+      const delta = Number(mermaidButton.dataset.mermaidZoom);
+      const next = delta === 0 ? 1 : Math.max(0.6, Math.min(2.4, zoom + delta * 0.2));
+      svg.style.setProperty('--diagram-zoom', next.toFixed(1));
+      return;
+    }
     const category = event.target.closest('[data-category]');
     if (category) window.location.hash = `modules?category=${encodeURIComponent(category.dataset.category)}`;
     const wrapButton = event.target.closest('[data-wrap-code]');
@@ -650,6 +780,10 @@ async function historyPage(version) {
   window.matchMedia('(max-width: 760px)').addEventListener('change', () => {
     if (codeMode === 'auto') applyCodePreference(codeMode);
   });
+  if (architecture?.baseline) {
+    document.getElementById('version-label').textContent =
+      `代码@${architecture.baseline.commit.slice(0, 7)} · ${architecture.baseline.date.slice(5).replace('-', '.')}`;
+  }
   applyThemePreference(themeMode);
   applyCodePreference(codeMode);
   nav();

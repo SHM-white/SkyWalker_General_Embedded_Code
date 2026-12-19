@@ -26,9 +26,9 @@ html[data-theme="dark"] { color-scheme: dark; }
   background: var(--ui-surface-soft); color: var(--ink); font-size: 14px;
 }
 .display-settings-panel small { color: var(--muted); font-size: 11px; line-height: 1.6; }
-html[data-code-layout="wrap"] .markdown-body .code-example pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+html[data-code-layout="wrap"] .markdown-body :is(.code-example, .mermaid-source) pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 html[data-code-layout="scroll"] .markdown-body .code-example pre { white-space: pre; overflow-wrap: normal; }
-html[data-code-layout="wrap"] .markdown-body .code-example pre code { overflow-wrap: anywhere; }
+html[data-code-layout="wrap"] .markdown-body :is(.code-example, .mermaid-source) pre code { overflow-wrap: anywhere; }
 html[data-code-layout="scroll"] .markdown-body .code-example pre code { overflow-wrap: normal; }
 .relation-compact, .relation-mobile-select, .vehicle-mobile, .vehicle-full-toggle, .workflow-mobile-steps { display: none; }
 .relation-map-details > summary { display: none; }
@@ -170,7 +170,10 @@ html[data-theme="dark"] .markdown-body th, html[data-theme="dark"] th { backgrou
 html[data-theme="dark"] .markdown-body td, html[data-theme="dark"] td { border-color: #3a5060; color: #d3e3ed; }
 html[data-theme="dark"] .markdown-body blockquote { background: #213b3b; border-color: #6cb5a6; color: #c4d9d4; }
 html[data-theme="dark"] .markdown-body h1, html[data-theme="dark"] .markdown-body h2 { border-color: #3b4f5d; }
-html[data-theme="dark"] .markdown-body .unrendered-diagram { background: #1b2d39; color: var(--muted); }
+html[data-theme="dark"] .mermaid-diagram { --reader-border: #3d596b; }
+html[data-theme="dark"] .mermaid-fallback { background: #362c20; color: #f2d3a6; border-color: #8a6f45; }
+html[data-theme="dark"] .mermaid-source summary { color: #bdd0dd; }
+html[data-theme="dark"] .mermaid-source summary:hover { color: var(--ui-accent); }
 html[data-theme="dark"] .notice { background: #1b3441; border-color: #3d6373; color: #c5e1e9; }
 html[data-theme="dark"] .notice.warn { background: #362c20; border-color: #6b5739; color: #f2d3a6; }
 html[data-theme="dark"] .pill { background: #203440; border-color: #486070; color: #c4dbe7; }
@@ -280,3 +283,14 @@ html[data-theme="dark"] .toast { background: #25485a; color: #e6f5fb; }
   .vehicle-mobile, .workflow-mobile-steps { display: none !important; }
   .vehicle-diagram-panel .vehicle-map-wrap, .workflow-layout { display: block !important; }
 }
+
+.architecture-sources { margin-top: 22px; padding: 0 18px; }
+.architecture-sources summary {
+  padding: 14px 0;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ui-accent);
+}
+.architecture-sources .source-list { margin: 0 0 18px; }
+.architecture-sources .source-list a, .notice .source-list a { min-width: 0; overflow-wrap: anywhere; }

@@ -1,685 +1,812 @@
 'use strict';
-// Current application snapshot: dd3f673 (2026-11-15); historical entries retain their context.
+// The documentation history is loaded separately from history.json.
 window.SKYWALKER_ARCHITECTURE = {
-  "history": [
-    {
-      "hash": "fc75055",
-      "date": "2026-09-22 19:15:29 +08:00",
-      "title": "首次加入双主控交互式架构浏览器",
-      "detail": "提交题为 docs: add interactive dual-controller architecture browser。index.html、styles.css、data.js、app.js 直接维护；原 README 说明浏览器是人工维护的架构快照，展示双板、模块关系与场景。Markdown 文档原本继续作为详细说明，没有被浏览器替代。"
-    },
-    {
-      "hash": "4937c12",
-      "date": "2026-09-27 01:30:17 +08:00",
-      "title": "随多品牌电机重构增加电机详细链路",
-      "detail": "该提交更新基础 data.js/app.js/index.html，并新增 motor-flow.js、motor-flow.css 和 run.sh。文档逐渐变成双板总览加独立电机交互视图；底层 Markdown 模块目录仍存在。"
-    },
-    {
-      "hash": "32f07b9",
-      "date": "2026-09-30 03:30:05 +08:00",
-      "title": "新增 architecture-refresh.js 增量覆盖层",
-      "detail": "提交题为 docs: add architecture browser v4 refresh，只新增 111 行刷新脚本。它继续使用基础 data.js/app.js 的全局对象，追加 IMU、视觉节点，并替换模块描述、场景和页面文字。"
-    },
-    {
-      "hash": "d860163",
-      "date": "2026-09-30 03:30:47 +08:00",
-      "title": "HTML 启用覆盖层：改成当前叠加维护方式的时间点",
-      "detail": "提交题为 docs: load architecture browser refresh。index.html 唯一变化是在 app.js 后、motor-flow.js 前加入 architecture-refresh.js，因此这是覆盖层实际进入浏览器执行的提交。"
-    },
-    {
-      "hash": "a5054de",
-      "date": "2026-09-30 03:31:07 +08:00",
-      "title": "README 记录改动目的：同步视觉与独立 IMU",
-      "detail": "提交说明刷新用于补入视觉 AB 通信与独立 IMU 架构，明确 data.js/app.js 仍为 v3 基线、刷新脚本为 v4 增量；并写明改动扩大时应将增量折回基础文件。Git 记录能够证明这个同步目的，无法证明某个作者另有取代 Markdown 的意图。"
-    },
-    {
-      "hash": "cedab2a",
-      "date": "2026-10-02 00:38:53 +08:00",
-      "title": "在覆盖层继续追加新命令服务说明",
-      "detail": "提交题为 docs: add command service documentation for registered command sources and arbitration service。新增注册来源、CommandManager worker、CommandArbiter 与本地执行器描述，并覆盖旧 GlobalSafetyManager/CommandRouter 的名称。旧基线和多次覆盖并存，需要读者区分多代接口；本次重建将当前事实与目标蓝图放入明确的数据结构。"
-    },
-    {
-      "hash": "65a3de9",
-      "date": "2026-10-02 01:13:51 +08:00",
-      "title": "板间通信已扩展为 UART、RS485、CAN 三后端",
-      "detail": "当前应用通过 ConfiguredInterBoardTransport 选择后端，默认 UART。这个新接入能力在新版架构中明确展示，并保留 Endpoint 的业务协议、boot ID、恢复代次与原始消息有效期语义。"
-    },
-    {
-      "hash": "9dacbea",
-      "date": "2026-10-05（提交顺序）",
-      "title": "持续目标与每轴独立自动恢复",
-      "detail": "移除 MotorSession、公共 ready/clearFault、Group 恢复授权和 resume_generation。控制器接受最新合法目标，各 Motor/CAN 独立恢复；板间只接受 v4。"
-    },
-    {
-      "hash": "99a97c9",
-      "date": "2026-10-05 21:17:49 +08:00",
-      "title": "M2006 诊断与单舵轮基本功能调试",
-      "detail": "本次代码提交更新 M2006 速度样例，增加前后快照、时间/周期/输出、原始反馈、CAN TX/恢复/TEC/REC 诊断。提交说明记录单舵轮基本功能调试完成，不扩展为四轮整车验收。"
-    }
-  ],
+  "baseline": {
+    "branch": "main",
+    "commit": "08513dc",
+    "date": "2026-12-20"
+  },
   "current": {
-    "summary": "两个 sentry 最终工程各自独立装配并运行 main：云台为双 Yaw 分配、遥控/视觉/导航仲裁、CAN3 头部 IMU、板载 BMI088 与发射执行；底盘为八电机轮控/大 Yaw 执行，并经 v4 转发裁判原始帧。27 个相关工程的编译记录属于 2026-10-25 旧基线，本轮未重建或实板验证；视觉自动射击、实测功率与有载发射仍未验收，配置值不等于现场通过。",
+    "summary": "GimbalApp 负责输入仲裁、头部控制与发射，ChassisApp 执行四舵轮和大 Yaw。两板通过 1 Mbps UART 交换 v4 消息，各自用 core::PeriodicLoop 调度控制循环。",
     "lanes": [
       {
-        "title": "云台板：双 Yaw 分配、双 IMU、视觉/导航与发射",
+        "title": "云台 · GimbalApp · 1 ms",
         "steps": [
           {
-            "title": "DR16 与真实 RC 解锁",
-            "moduleId": "command-sources",
-            "note": "UART5 RemoteSource；摇杆/拨轮回中后左 Down→Middle 解锁，输入失效/peer 重启撤权，CommandManager 外部门控保留原年龄。",
+            "moduleId": "remote",
+            "title": "采样与操作授权",
+            "note": "UART5 100000 8E1 接收 DR16。RcControlAdapter 管理解锁和导航保持，CommandManager 按会话与行为版本提供决策。",
             "status": "ready"
           },
           {
-            "title": "后台仲裁快照",
             "moduleId": "command",
-            "note": "注册 Remote/Aim/Navigation 来源并绑定板间裁判许可；CommandManager worker → CommandSnapshot，执行循环非消费式读取。",
+            "title": "手动、导航与巡航",
+            "note": "USB CDC 接入视觉，USART1 921600 接入导航。SpinController 处理手动与巡航的旋转请求。",
             "status": "ready"
           },
           {
-            "title": "板载 BMI088 载体航向",
+            "moduleId": "imu",
+            "title": "区分头部与载体",
+            "note": "CAN3 外置达妙 IMU 由 HeadImuTracker 评估。板载 BMI088 提供载体航向和角速度。",
+            "status": "ready"
+          },
+          {
             "moduleId": "inertial",
-            "note": "CAN3 外置头部 IMU 提供视觉姿态参考与回传；板载 BMI088 提供载体航向/角速度，编码器提供关节反馈。",
-            "status": "partial"
+            "title": "头部目标与双 Yaw 分配",
+            "note": "ManualHeadTarget 保存手动世界目标。HeadImuVisionController 结合关节反馈与分配结果生成双轴输入。",
+            "status": "ready"
           },
           {
-            "title": "独立双轴执行器",
             "moduleId": "gimbal",
-            "note": "main 每 5ms 更新双轴与 ShooterExecutor；CAN1 小 Yaw/摩擦轮/拨盘、CAN2 Pitch，全部 stage 后每物理 CAN 一次 commit。",
-            "status": "ready"
-          },
-          {
-            "title": "DAPLink 单口诊断",
-            "moduleId": "telemetry",
-            "note": "UART7，diagnostic_output 选择 Log/Vofa 后重编译；启动失败继续报告状态，队列满丢观测并计数。",
+            "title": "双轴与发射共用总线",
+            "note": "CAN1 连接 GM6020 小 Yaw、两台摩擦轮和拨盘，CAN2 连接 J4310 Pitch。每轮对已启动的电机总线各提交一次。",
             "status": "ready"
           }
-        ]
+        ],
+        "parallel": false
       },
       {
-        "title": "底盘板：轮控、大 Yaw 与独立恢复",
+        "title": "底盘 · ChassisApp · 2 ms",
         "steps": [
           {
-            "title": "板间 v4 输入",
             "moduleId": "interboard",
-            "note": "云台 USART10 / 底盘 USART1，460800；main 推进 endpoint，新鲜 0x0101 / 0x0402 驱动执行，不要求独立 0x0301 授权；boot 与原年龄仍检查。",
+            "title": "板间快照与会话",
+            "note": "云台 USART10 ↔ 底盘 USART1，1000000 8N1。Endpoint 线程收发 v4 消息，控制循环读取快照并同步对端 boot ID。",
             "status": "ready"
           },
           {
-            "title": "四舵轮执行器",
             "moduleId": "chassis",
-            "note": "main 装配 SwerveHardware/ChassisExecutor；以大 Yaw 新鲜原生角将云台系平移转换到车体系，CAN1 舵向/CAN2 轮驱，2ms 绝对节拍；无实测功率闭环。",
-            "status": "partial"
+            "title": "平移坐标转换",
+            "note": "用大 Yaw 连续编码器角和标定参数将云台系平移转换到车体系，结合车体角速度处理旋转补偿。",
+            "status": "ready"
           },
           {
-            "title": "大 Yaw 速度内环",
+            "moduleId": "chassis",
+            "title": "四舵轮执行",
+            "note": "ChassisExecutor 调用 SwerveHardware。CAN1 接四台舵向电机，CAN2 接四台轮驱电机。",
+            "status": "ready"
+          },
+          {
             "moduleId": "big-yaw",
-            "note": "双 Yaw 分配器 → v4 0x0402 世界角速度 → 底盘载体角速度补偿 → BigYawExecutor / DM CAN3 关节速度环；原始年龄、boot 与本轴反馈独立检查。",
-            "status": "partial"
-          },
-          {
-            "title": "电机独立自动恢复",
-            "moduleId": "motor-control",
-            "note": "运行意图有效时持续更新；掉线/协议恢复不形成全组就绪屏障，反馈计算携带本轴 enable generation。",
+            "title": "大 Yaw 世界航向跟随",
+            "note": "0x0402 提供世界角速度请求，0x0404 提供载体航向。跟随器结合车体陀螺，BigYawExecutor 经 CAN3 驱动 J4310。",
             "status": "ready"
           },
           {
-            "title": "状态与真实测量回传",
             "moduleId": "interboard",
-            "note": "RunStatus.stamp 与 BigYawFeedback 生产年龄保留；车体速度/实测功率仍未填入 ChassisFeedbackSummary。",
-            "status": "partial"
+            "title": "总线提交与状态回传",
+            "note": "提交三条已启动的电机总线，发布执行状态、0x0403 大 Yaw 反馈和 0x0501 电机在线位。",
+            "status": "ready"
           }
-        ]
+        ],
+        "parallel": false
       },
       {
-        "title": "后续能力与仍需验收",
+        "title": "两板配置与观测",
         "steps": [
           {
-            "title": "摩擦轮与拨盘",
-            "moduleId": "shooter",
-            "note": "摩擦轮/拨盘电机与 ShooterExecutor 已装配；真实热量/许可/归位未接，require_heat=false，有载未完成。",
-            "status": "partial"
+            "moduleId": "boards",
+            "title": "多车型标定",
+            "note": "Kconfig choice SKYWALKER_VEHICLE_PROFILE 选择标定。activeCalibration() 将 VehicleCalibration 交给两个 App 和七个配置工厂头文件。",
+            "status": "ready"
           },
           {
-            "title": "视觉观察/执行阶段",
-            "moduleId": "vision",
-            "note": "USB CDC VisionSource 已创建并 10 ms 回传；应用覆盖 allow_auto=true，视觉跟踪可用。完整参考会话和弹速/弹数待补。",
-            "status": "partial"
+            "moduleId": "referee",
+            "title": "裁判原始帧转发",
+            "note": "底盘 USART10 115200 接收裁判帧。0x0201 分片传至云台，重组后交给许可来源和导航串口。",
+            "status": "ready"
           },
           {
-            "title": "功率测量与标定",
-            "moduleId": "chassis",
-            "note": "当前低电流机械策略不启用功率闭环；真实测量、预算与模型标定需独立接入，预算不能冒充实测。",
-            "status": "planned"
+            "moduleId": "telemetry",
+            "title": "分板遥测",
+            "note": "GimbalTelemetry 使用 schema 113。ChassisTelemetry 使用 schema 109，BigYawStopTracker 记录短暂停机。两板均发布 SirinLink V2 变量。",
+            "status": "ready"
           },
           {
-            "title": "搜索与导航",
-            "moduleId": "application",
-            "note": "USART1 NavigationSource 与巡航扫描已接入；导航档支持掉线保持，车体里程计与实车组合验收仍待完成。",
-            "status": "partial"
+            "moduleId": "telemetry",
+            "title": "运行时诊断",
+            "note": "Diagnostics 使用 UART7 921600 8N1，可切换 Log / VOFA / Off / SirinLink V2 和采样周期。",
+            "status": "ready"
+          },
+          {
+            "moduleId": "telemetry",
+            "title": "板载声光提示",
+            "note": "BoardIndicator 将板级原因、活动状态和错误映射到 WS2812（SPI6）和 StatusBuzzer（无源 PWM，TIM12_CH2/PB15）。",
+            "status": "ready"
           }
-        ]
+        ],
+        "parallel": true
       }
     ],
     "gaps": [
       {
-        "title": "实物接线、确认值与标定记录",
-        "detail": "calibration.hpp 连接/IMU 安装/发射约束现值 true，功率模型 false；不代表本次已完成实板核对。ID/方向/零点/限位、IMU 安装与机械几何仍需逐项记录。",
-        "source": "include/robotics/vehicle/calibration.hpp"
+        "title": "实车接线与机械标定",
+        "detail": "sentry 配置中的接线、IMU 安装、视觉执行与发射约束标志为 true。电机方向、机械零位、安装变换及有效轮径仍需现场记录。",
+        "source": "include/robotics/vehicle/profiles/sentry.hpp"
       },
       {
-        "title": "实测功率与模型尚未接入最终应用",
-        "detail": "当前最终底盘为低电流手动机械链，不启用实测功率闭环或估计回退。历史 PendingPowerSource 仍不是有效测量。",
+        "title": "实测功率闭环",
+        "detail": "当前 power_model 为 false。底盘未强制功率预算，也未允许估算功率回退，仍缺实测功率与模型标定。",
         "source": "include/robotics/vehicle/chassis_profile.hpp"
       },
       {
-        "title": "有载供弹已装配，真实来源待补",
-        "detail": "摩擦轮/拨盘与 ShooterExecutor 已装配；真实热量/许可与拨盘可信原点仍需独立接入和机构标定，require_heat=false 不代表可安全有载发射。",
-        "source": "include/robotics/shooter/shooter_executor.hpp"
+        "title": "发射约束与有载验收",
+        "detail": "云台已装配 ShooterExecutor，当前 require_permission 和 require_heat 关闭。真实许可、热量来源和拨盘参考待核实。",
+        "source": "applications/sentry_gimbal/src/gimbal_app.cpp"
       },
       {
-        "title": "视觉自动射击与参考会话未补齐",
-        "detail": "视觉接收与回传已用 USB CDC 接入且应用覆盖 allow_auto=true；显式参考会话、真实弹速/弹数与执行验收需补齐。",
-        "source": "config/vehicle/installed/README.md"
+        "title": "视觉反馈完整性",
+        "detail": "AB 上行采用头部 IMU 的姿态与角速度，允许未知弹道数据。实际弹速、弹数与参考会话仍需核实。",
+        "source": "applications/sentry_gimbal/src/gimbal_app.cpp"
       },
       {
-        "title": "状态年龄已保留，车体测量尚缺",
-        "detail": "RunStatus.stamp 由执行循环生产，Endpoint 识别执行停更；车体速度/功率有效位仍未由真实测量填入。",
-        "source": "include/robotics/execution/run_status.hpp"
+        "title": "车体速度与里程计",
+        "detail": "ChassisApp 发布执行状态、大 Yaw 反馈和电机在线位。车体实测速度及功率摘要仍待接入。",
+        "source": "applications/sentry_chassis/src/chassis_app.cpp"
       },
       {
-        "title": "DAPLink 接线与物理资源待现场核对",
-        "detail": "云台 USART10 板间、SPI BMI088 与 CAN3 头部 IMU，底盘 USART1 板间/CAN1舵向/CAN2轮驱/CAN3大Yaw；两板候选 UART7 诊断，DAPLink 实际接线未实查。",
-        "source": "config/vehicle/installed/README.md"
-      },
-      {
-        "title": "编译记录与实板结论分开",
-        "detail": "旧基线 27 个相关工程曾编译通过；本轮未重建或实板运行；方向、停止时限和组合性能仍按独立上车阶段记录。巡航扫描与导航来源已接入，车体里程计及组合验收仍待完成。",
-        "source": "samples/bringup/README.md"
+        "title": "周期与实板验收",
+        "detail": "1 ms 和 2 ms 是默认调度目标。实际周期、失联响应、机械带载表现和双板联合运行需要实板记录。",
+        "source": "docs/applications/main-loop-flow.md"
       }
     ]
   },
   "target": {
-    "summary": "后续在独立工程和共享实车配置上逐级完成接线、安装、方向与机构记录，并补齐真实功率与有载发射来源。库实现、最终应用装配、工程编译和硬件通过分别登记；巡航扫描与导航来源已接入，车体里程计与组合验收仍为目标。",
+    "summary": "在现有双主控和 v4 链路上补齐实测反馈、现场标定与验收记录。虚线标出仍需独立测量的反馈路径。",
     "lanes": [
       {
-        "title": "可信输入与机械标定",
+        "title": "车型与实物",
         "steps": [
           {
-            "title": "头部 IMU 安装与参考",
-            "moduleId": "imu",
-            "note": "真实安装变换、姿态质量和 frame_id/epoch；视觉目标使用同参考。",
-            "status": "partial"
-          },
-          {
-            "title": "真实裁判/功率/热量",
-            "moduleId": "referee",
-            "note": "选协议 profile、绑定电气接口和独立测量原时间；不能伪造许可或预算。",
-            "status": "partial"
-          },
-          {
-            "title": "拨盘 home/index 来源",
-            "moduleId": "shooter",
-            "note": "真实原点来源后开放有载供弹；摩擦稳速、热量、头部稳定持续检查。",
-            "status": "partial"
-          }
-        ]
-      },
-      {
-        "title": "现有双板执行框架",
-        "steps": [
-          {
-            "title": "后台仲裁快照",
-            "moduleId": "command",
-            "note": "CommandManager worker → CommandArbiter → CommandSnapshot，多个消费者非消费式读取。",
-            "status": "ready"
-          },
-          {
-            "title": "头部 IMU 惯性适配",
-            "moduleId": "inertial",
-            "note": "CAN3 主动头部 IMU 与两轴机械反馈转换成 Rate；安装确认现值 true，实车安装/质量/参考仍待验证。",
-            "status": "partial"
-          },
-          {
-            "title": "公开双轴执行器",
-            "moduleId": "gimbal",
-            "note": "GimbalExecutor 持续更新小 Yaw/Pitch；输入/许可/急停检查保留，电机恢复不重采目标。",
-            "status": "ready"
-          },
-          {
-            "title": "四舵轮执行器",
-            "moduleId": "chassis",
-            "note": "ChassisExecutor 注入应用持有的 SwerveHardware；CAN1 舵向、CAN2 轮驱，底盘 2ms 绝对节拍，当前为低电流机械策略。",
-            "status": "partial"
-          },
-          {
-            "title": "大 Yaw 速度内环",
-            "moduleId": "big-yaw",
-            "note": "双 Yaw 分配器 → v4 世界速度意图 → 底盘载体补偿 → BigYawExecutor / DM CAN3 关节速度内环；boot/来源年龄/反馈独立检查。",
-            "status": "partial"
-          }
-        ]
-      },
-      {
-        "title": "反馈闭环与扩展",
-        "steps": [
-          {
-            "title": "AB 真实反馈闭环",
-            "moduleId": "vision",
-            "note": "10 ms 姿态上行已启用；后续补真实弹速/弹数与明确参考会话。",
-            "status": "partial"
-          },
-          {
-            "title": "车体速度与里程计",
-            "moduleId": "chassis",
-            "note": "由轮测量/姿态估计可信机体速度，有效测量再置位。",
-            "status": "planned"
-          },
-          {
-            "title": "搜索行为与导航",
-            "moduleId": "application",
-            "note": "行为层生产有单位/有时效目标，经过命令权限，不绕过本地执行。",
-            "status": "planned"
-          },
-          {
-            "title": "急停与实机逐级验收",
             "moduleId": "boards",
-            "note": "接真实 GPIO/动力切断，记录停输出延迟、资源/栈余量和电气恢复。",
+            "title": "统一两板标定",
+            "note": "按车型核对硬件版本、各轴方向、零位和行程。",
+            "status": "partial"
+          },
+          {
+            "moduleId": "imu",
+            "title": "核实惯性参考",
+            "note": "记录头部、载体与车体的安装变换、质量和参考变化。",
+            "status": "partial"
+          },
+          {
+            "moduleId": "referee",
+            "title": "确认约束来源",
+            "note": "核实裁判输出许可、功率预算、热量及各项时间戳。",
             "status": "partial"
           }
-        ]
+        ],
+        "parallel": true
+      },
+      {
+        "title": "控制与执行",
+        "steps": [
+          {
+            "moduleId": "command",
+            "title": "授权与仲裁",
+            "note": "由操作会话和模式约束手动、导航、巡航与视觉目标。",
+            "status": "ready"
+          },
+          {
+            "moduleId": "gimbal",
+            "title": "双轴与头部控制",
+            "note": "验证惯性控制、编码器回退和姿态参考切换。",
+            "status": "partial"
+          },
+          {
+            "moduleId": "big-yaw",
+            "title": "双 Yaw 联动",
+            "note": "核实世界航向跟随、关节速度与停止响应。",
+            "status": "partial"
+          },
+          {
+            "moduleId": "chassis",
+            "title": "四轮组合",
+            "note": "核实车体系方向、轮速反馈和旋转补偿。",
+            "status": "partial"
+          },
+          {
+            "moduleId": "shooter",
+            "title": "供弹约束",
+            "note": "补齐实际许可、热量与拨盘参考后记录有载验证结果。",
+            "status": "partial"
+          }
+        ],
+        "parallel": false
+      },
+      {
+        "title": "实测反馈与验收",
+        "steps": [
+          {
+            "moduleId": "vision",
+            "title": "视觉反馈",
+            "note": "补充独立弹速、弹数来源和明确的参考会话。",
+            "status": "planned"
+          },
+          {
+            "moduleId": "chassis",
+            "title": "速度与功率",
+            "note": "接入真实车体速度、里程计与实测功率闭环。",
+            "status": "planned"
+          },
+          {
+            "moduleId": "telemetry",
+            "title": "实板观测",
+            "note": "用双板遥测对齐事件、控制周期与失联恢复记录。",
+            "status": "partial"
+          }
+        ],
+        "parallel": true
       }
     ],
     "requirements": [
       {
-        "title": "目标与原输入年龄",
-        "detail": "CommandManager 读取、板间重发和 CAN commit 不给旧输入续期；ms/us/s 按 API 区分。"
+        "title": "操作会话",
+        "detail": "决策与当前会话、版本和模式匹配。对端重启后重新判定授权。"
       },
       {
-        "title": "机构独立执行与故障范围",
-        "detail": "Group 仅批量启停，电机恢复不撤销其他机构目标；一个物理 CAN 的状态仍影响其成员。"
+        "title": "输入与生产时间",
+        "detail": "保留原始输入年龄和状态生产时间，重发不延长旧数据的有效期。"
       },
       {
-        "title": "数学参考与运行意图",
-        "detail": "IMU 身份与机械参考决定对应计算有效性，反馈 ready 不形成重新授权边界；不能猜连续圈数。"
+        "title": "坐标与单位",
+        "detail": "区分头部姿态、载体航向、车体角速度和关节速度。跨板目标保留约定的参考系与单位。"
       },
       {
-        "title": "物理总线唯一 owner",
-        "detail": "应用先 stage 全部机构后统一 commit；底盘 CAN 已占满，传输后端更换先重分配资源。"
+        "title": "物理总线归属",
+        "detail": "每板在同一轮内暂存机构目标，对已启动的每条电机 CAN 总线各提交一次。"
       },
       {
-        "title": "状态生产与测量时效",
-        "detail": "执行停更时旧 ready/armed 到期，不以通信心跳掩盖；目标值不能当实测速度/功率。"
+        "title": "实测反馈",
+        "detail": "仅在测量有效时置位。命令速度、功率预算与软件计数分别保留其来源。"
       },
       {
-        "title": "真实发射来源与离散事件",
-        "detail": "热量/原点/许可/稳定状态真实且新鲜；旧单发消费丢弃，软件 shots 不是实测弹数。"
-      },
-      {
-        "title": "逐级验收",
-        "detail": "单轴、惯性保持、双 Yaw 回中、四舵轮、真实功率、受约束发射逐级记录，编译/软件入口不能替代实机。"
+        "title": "验收记录",
+        "detail": "分开登记配置选择、软件接入、台架测量和整车实板结果。"
       }
     ]
   },
   "scenarios": [
     {
       "id": "manual-gimbal",
-      "title": "遥控如何驱动编码器双轴与载体补偿",
-      "summary": "固定云台 main 的真实手动调用链；独立工程已编译，未进行实板动作。",
+      "title": "云台九阶段循环",
+      "summary": "GimbalApp::step() 默认每 1 ms（1 kHz）运行一次。板间控制数据按 2 ms 提交，CAN 提交和状态观察随控制循环进行。",
       "steps": [
         {
-          "title": "DR16 与真实 RC 解锁",
-          "moduleId": "command-sources",
-          "detail": "UART5 RemoteSource 与真实 RC 归中解锁外部门控；并注册视觉/导航来源与板间裁判许可，保留原输入年龄。"
+          "moduleId": "application",
+          "title": "采集快照与本轮时间",
+          "detail": "acquireSnapshots() 先读两套 IMU、板间、电机、命令和遥控快照，再用 beginCycle() 取得校验时刻。"
         },
         {
-          "title": "后台仲裁快照",
+          "moduleId": "remote",
+          "title": "更新操作授权",
+          "detail": "updateOperatorAuthority() 结合启动动作评估和 RcControlAdapter 的状态更新门控，按当前会话、版本与模式检查命令快照。"
+        },
+        {
           "moduleId": "command",
-          "detail": "CommandManager worker → CommandArbiter → CommandSnapshot，多个消费者非消费式读取。"
+          "title": "更新旋转请求",
+          "detail": "updateSpin() 让 SpinController 区分手动与巡航来源，计算本轮旋转速度。"
         },
         {
-          "title": "板载 BMI088 载体补偿",
+          "moduleId": "imu",
+          "title": "评估传感器",
+          "detail": "evaluateSensors() 分别检查载体航向、外置头部 IMU、双轴编码器及对端大 Yaw 反馈。"
+        },
+        {
+          "moduleId": "command",
+          "title": "选择云台命令",
+          "detail": "resolveGimbalCommand() 处理来源切换、巡航扫描入口与视觉参考，区分 Hold、Disabled 和有效控制目标。"
+        },
+        {
           "moduleId": "inertial",
-          "detail": "CAN3 外置头部 IMU 提供视觉姿态参考；板载 BMI088 提供载体航向/角速度，分配器协调小 Yaw 关节轨迹与大 Yaw 世界意图。"
+          "title": "分配双 Yaw 并执行双轴",
+          "detail": "stepDualYawAndGimbal() 完成分配，用 ManualHeadTarget 或视觉目标驱动头部控制，也可走编码器路径。执行后重新判断大 Yaw 授权。"
         },
         {
-          "title": "公开双轴执行器",
-          "moduleId": "gimbal",
-          "detail": "GimbalExecutor 持续更新小 Yaw/Pitch；输入/许可/急停检查保留，电机恢复不重采目标。"
+          "moduleId": "shooter",
+          "title": "更新视觉反馈与发射状态",
+          "detail": "stepVisionFeedbackAndFeeder() 提交头部测量，检查命令来源和会话，更新 ShooterExecutor。"
         },
         {
-          "title": "小 Yaw CAN1 与 Pitch CAN2",
-          "moduleId": "motor-dji",
-          "detail": "云台装配小 Yaw CAN1、Pitch DM CAN2 与同总线摩擦轮/拨盘，每周期各提交一次。"
+          "moduleId": "interboard",
+          "title": "发布板间数据并提交 CAN",
+          "detail": "publishInterboardAndCommit() 在发送时刻提交载体航向、大 Yaw 请求和底盘命令。已启动的 CAN1、CAN2 每轮各提交一次，再发布状态和在线位。"
+        },
+        {
+          "moduleId": "telemetry",
+          "title": "更新声光与遥测",
+          "detail": "updateIndicatorsAndTelemetry() 调用 BoardIndicator 和 GimbalTelemetry。run() 随后调用 sleepUntilNext() 等待绝对节拍。"
         }
       ],
       "sources": [
         {
-          "label": "sentry_gimbal/main.cpp",
-          "path": "applications/sentry_gimbal/src/main.cpp"
+          "label": "主循环流程图",
+          "path": "docs/applications/main-loop-flow.md"
         },
         {
-          "label": "inertial_gimbal.cpp",
-          "path": "lib/robotics/inertial_gimbal.cpp"
+          "label": "云台九阶段循环",
+          "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
         },
         {
-          "label": "gimbal_executor.cpp",
-          "path": "lib/robotics/gimbal_executor.cpp"
-        }
-      ]
-    },
-    {
-      "id": "vision-auto",
-      "title": "视觉目标如何进入自动瞄准",
-      "summary": "视觉接收/回传已接入正式云台；自动射击、参考会话与弹道数据仍需补齐。",
-      "steps": [
-        {
-          "title": "AB 目标下行",
-          "moduleId": "vision",
-          "detail": "29B 下行有限值/CRC 校验，AimMeasurement 保留原时间。"
+          "label": "头部姿态、手动目标与小陀螺",
+          "path": "applications/sentry_gimbal/src/head_imu_tracker.cpp"
         },
         {
-          "title": "注册 VisionSource",
-          "moduleId": "command-sources",
-          "detail": "正式云台已注册 VisionSource（USB CDC），接收器和设备启用时设置 allow_auto=true；实际接管仍受导航档授权、目标新鲜度与参考有效性约束。"
-        },
-        {
-          "title": "Auto 仲裁",
-          "moduleId": "command",
-          "detail": "需要操作者 Auto、新目标和有效许可；失效 Hold，人工可接管。"
-        },
-        {
-          "title": "头部参考匹配与惯性适配",
-          "moduleId": "inertial",
-          "detail": "selected_vision.reference 与 head.sample.reference 匹配后生成机械双轴 Rate。"
-        },
-        {
-          "title": "机械执行与真实反馈缺口",
-          "moduleId": "gimbal",
-          "detail": "视觉目标进入头部姿态外环；AB 上行已启用，应用覆盖 allow_auto=true，参考会话与弹道数据仍需补齐。"
-        }
-      ],
-      "sources": [
-        {
-          "label": "历史 vehicle_integration 说明",
-          "path": "samples/robotics/vehicle_integration/README.md"
-        },
-        {
-          "label": "vision.md",
-          "path": "docs/modules/communication/vision.md"
-        },
-        {
-          "label": "command.cpp",
-          "path": "lib/robotics/command.cpp"
+          "label": "周期调度",
+          "path": "include/core/periodic_loop.hpp"
         }
       ]
     },
     {
       "id": "interboard-chassis",
-      "title": "云台命令如何驱动轮控和大 Yaw",
-      "summary": "固定两应用传输 v4 输入身份/原年龄与真实执行状态；云台 USART10、底盘 USART1。",
+      "title": "底盘六阶段循环",
+      "summary": "ChassisApp::step() 默认每 2 ms（500 Hz）运行一次。轮控与大 Yaw 分别检查命令和反馈，统一提交总线。",
       "steps": [
         {
-          "title": "板间 v4 输入",
           "moduleId": "interboard",
-          "detail": "七类消息保留 boot、producer sequence、原年龄；无恢复授权 generation，状态生产时效独立。"
+          "title": "采样并同步对端会话",
+          "detail": "acquireSnapshots() 读取板间、裁判、车体 IMU 和大 Yaw 编码器，beginCycle() 取时间。syncPeerSession() 在有效对端 boot ID 改变时挂起两个执行器。"
         },
         {
-          "title": "四舵轮执行器",
           "moduleId": "chassis",
-          "detail": "ChassisExecutor 注入应用持有的 SwerveHardware；CAN1 舵向、CAN2 轮驱，底盘 2ms 绝对节拍，当前为低电流机械策略。"
+          "title": "转换坐标并执行四舵轮",
+          "detail": "stepChassis() 核对在线状态、全局动作和接收方 boot ID。referenceV4ChassisToBody() 使用连续编码器角转换平移，随后推进运动适配和 ChassisExecutor。"
         },
         {
-          "title": "大 Yaw 速度内环",
           "moduleId": "big-yaw",
-          "detail": "双 Yaw 分配器 → v4 世界速度意图 → 底盘载体补偿 → BigYawExecutor / DM CAN3 关节速度内环；boot/来源年龄/反馈独立检查。"
+          "title": "执行大 Yaw 请求",
+          "detail": "stepBigYaw() 读取 0x0402，并用 0x0404 载体航向与车体陀螺推进世界航向跟随。跟随失败时将关节速度请求置零。"
         },
         {
-          "title": "电机独立自动恢复",
-          "moduleId": "motor-control",
-          "detail": "运行意图有效时持续更新；掉线/协议恢复不形成全组就绪屏障，反馈计算携带本轴 enable generation。"
+          "moduleId": "motor-dji",
+          "title": "提交已启动的 CAN",
+          "detail": "commitBuses() 依次提交 CAN1 四舵向、CAN2 四轮驱和 CAN3 大 Yaw。"
         },
         {
-          "title": "状态与真实测量回传",
           "moduleId": "interboard",
-          "detail": "RunStatus.stamp 与 BigYawFeedback 生产年龄保留；车体速度/实测功率仍未填入 ChassisFeedbackSummary。"
+          "title": "回传执行状态",
+          "detail": "publishPeerState() 更新底盘状态、BigYawFeedback 和九台本地电机的在线位。"
+        },
+        {
+          "moduleId": "telemetry",
+          "title": "记录板级与单轴状态",
+          "detail": "updateIndicatorsAndTelemetry() 更新声光状态和 ChassisTelemetry。BigYawStopTracker 跨诊断窗口保留短暂停机信息。"
         }
       ],
       "sources": [
         {
-          "label": "sentry_chassis/main.cpp",
-          "path": "applications/sentry_chassis/src/main.cpp"
+          "label": "主循环流程图",
+          "path": "docs/applications/main-loop-flow.md"
         },
         {
-          "label": "interboard_endpoint.cpp",
+          "label": "底盘六阶段循环",
+          "path": "applications/sentry_chassis/src/chassis_app.cpp"
+        },
+        {
+          "label": "板间协议 v4",
+          "path": "docs/protocols/interboard-v4.md"
+        },
+        {
+          "label": "底盘遥测",
+          "path": "applications/sentry_chassis/src/chassis_telemetry.cpp"
+        }
+      ]
+    },
+    {
+      "id": "interboard-v4",
+      "title": "v4 板间消息",
+      "summary": "云台 USART10 与底盘 USART1 使用 1 Mbps（1000000 8N1）。协议定义 10 类消息，正式应用按业务需要发送。",
+      "steps": [
+        {
+          "moduleId": "interboard",
+          "title": "建立对端会话",
+          "detail": "0x0001 Heartbeat 双向交换板身份和在线状态。InterBoardEndpoint::start() 启动通信线程，两个 App 通过快照与提交接口交换数据。"
+        },
+        {
+          "moduleId": "chassis",
+          "title": "区分控制、约束和反馈",
+          "detail": "0x0101 ChassisControl 传底盘控制，0x0102 ChassisConstraint 表示可选约束，0x0103 ChassisFeedback 返回执行反馈。旧 0x0301 OperatorControl 不作为当前运行前提。"
+        },
+        {
+          "moduleId": "referee",
+          "title": "转发完整裁判帧",
+          "detail": "底盘 USART10 115200 接收原帧。0x0201 RefereeData 分片传至云台，重组后可由 USART1 921600 转给导航端。"
+        },
+        {
+          "moduleId": "big-yaw",
+          "title": "区分请求与测量",
+          "detail": "0x0402 BigYawRequest 传世界角速度请求。0x0403 BigYawFeedback 返回大 Yaw 状态和速度，0x0404 GimbalImuYaw 传云台载体航向与角速度。"
+        },
+        {
+          "moduleId": "interboard",
+          "title": "双向交换电机在线位",
+          "detail": "0x0501 MotorStatus 传已知位和在线位掩码。底盘使用位 0–8，云台使用位 9–13。"
+        }
+      ],
+      "sources": [
+        {
+          "label": "板间协议 v4",
+          "path": "docs/protocols/interboard-v4.md"
+        },
+        {
+          "label": "消息 ID 与帧结构",
+          "path": "include/communication/interboard/interboard_protocol.hpp"
+        },
+        {
+          "label": "云台九阶段循环",
+          "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
+        },
+        {
+          "label": "底盘六阶段循环",
+          "path": "applications/sentry_chassis/src/chassis_app.cpp"
+        },
+        {
+          "label": "板间端点",
           "path": "lib/communication/interboard_endpoint.cpp"
+        }
+      ]
+    },
+    {
+      "id": "vision-auto",
+      "title": "视觉目标与反馈",
+      "summary": "USB CDC ACM 承载 AB 帧。仲裁器选中视觉后，应用还要检查头部参考与关节反馈。",
+      "steps": [
+        {
+          "moduleId": "vision",
+          "title": "接收目标",
+          "detail": "VisionReceiver 解码 29 字节目标帧，VisionSource 将测量交给 CommandManager。"
         },
         {
-          "label": "chassis_executor.cpp",
-          "path": "lib/robotics/chassis_executor.cpp"
+          "moduleId": "command",
+          "title": "核对授权与来源",
+          "detail": "应用根据接收器配置启用视觉来源。云台循环检查授权、决策版本、命令来源和视觉时间戳。"
         },
         {
-          "label": "big_yaw_executor.cpp",
-          "path": "lib/robotics/big_yaw_executor.cpp"
+          "moduleId": "inertial",
+          "title": "匹配参考",
+          "detail": "头部就绪、双轴反馈有效且视觉参考与头部参考相同，才进入视觉控制。参考不匹配时按权限保持或停用。"
+        },
+        {
+          "moduleId": "vision",
+          "title": "反馈头部测量",
+          "detail": "反馈周期配置为 2 ms，43 字节上行使用头部姿态和角速度的采集时间。实际弹速、弹数仍待接入。"
+        }
+      ],
+      "sources": [
+        {
+          "label": "云台九阶段循环",
+          "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
+        },
+        {
+          "label": "AB 协议",
+          "path": "include/communication/vision/ab_protocol.hpp"
+        },
+        {
+          "label": "头部控制",
+          "path": "lib/robotics/head_imu_vision_controller.cpp"
         }
       ]
     },
     {
       "id": "imu-feedback",
-      "title": "板载 IMU 如何进入当前手动控制",
-      "summary": "当前正式云台同时使用板载 BMI088（载体航向/角速度）与 CAN3 外置头部 IMU（视觉姿态参考与回传）。",
+      "title": "头部、载体与车体参考",
+      "summary": "两板共三处 IMU 测量。视觉反馈、载体航向和车体角速度分别保留各自参考。",
       "steps": [
         {
-          "title": "板载载体采集",
           "moduleId": "imu",
-          "detail": "云台 SPI BMI088 → ImuReceiver → 载体航向/角速度；CAN3 外置头部 IMU 独立采集头部姿态，供视觉外环与 AB 回传。"
+          "title": "外置头部 IMU",
+          "detail": "云台 CAN3 接外置达妙 IMU。HeadImuTracker 校验姿态、角速度、参考及时间戳。"
         },
         {
-          "title": "IMU 与机械快照",
           "moduleId": "inertial",
-          "detail": "编码器手动双轴仍可独立运行；板载航向新鲜时进行小 Yaw 载体速度补偿并准许大 Yaw 回中。"
+          "title": "手动惯性目标",
+          "detail": "ManualHeadTarget 根据当前测量建立世界目标。参考变化、来源切换或进入扫描时，应用可重新建立目标。"
         },
         {
-          "title": "参考变化处理",
-          "moduleId": "inertial",
-          "detail": "板载 EKF 静止参考与 boot/样本年龄受检查；源失效撤销大 Yaw，不以重复采样续期。"
+          "moduleId": "imu",
+          "title": "云台载体航向",
+          "detail": "云台板载 BMI088 产生平面航向与角速度。GimbalApp 用 0x0404 传递载体测量、参考代次和原始年龄。"
         },
         {
-          "title": "视觉反馈完整来源",
-          "moduleId": "vision",
-          "detail": "视觉回传已使用头部 IMU 的真实 orientation/采样时间；仍缺显式会话与弹速/弹数来源。"
+          "moduleId": "big-yaw",
+          "title": "底盘车体角速度",
+          "detail": "底盘 BMI088 提供车体陀螺测量。世界航向跟随器结合载体测量计算大 Yaw 关节速度。"
         }
       ],
       "sources": [
         {
-          "label": "imu_types.hpp",
-          "path": "include/drivers/imu/imu_types.hpp"
+          "label": "头部姿态、手动目标与小陀螺",
+          "path": "applications/sentry_gimbal/src/head_imu_tracker.cpp"
         },
         {
-          "label": "inertial_gimbal.cpp",
-          "path": "lib/robotics/inertial_gimbal.cpp"
+          "label": "云台九阶段循环",
+          "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
         },
         {
-          "label": "gimbal_profile.hpp",
-          "path": "include/robotics/vehicle/gimbal_profile.hpp"
+          "label": "底盘六阶段循环",
+          "path": "applications/sentry_chassis/src/chassis_app.cpp"
+        },
+        {
+          "label": "世界航向跟随",
+          "path": "lib/robotics/big_yaw_heading_follower.cpp"
         }
       ]
     },
     {
       "id": "stop-recovery",
-      "title": "掉线与主动停止的不同恢复路径",
-      "summary": "最新持续控制契约：输入有效时每轴自动恢复，真正停止取消旧命令。",
+      "title": "失联、停止与恢复",
+      "summary": "遥控失联、对端重启和单轴反馈中断分别处理。诊断状态与运行授权分开记录。",
       "steps": [
         {
-          "title": "持续原输入与目标",
-          "moduleId": "command",
-          "detail": "输入有效时持续提交，快照读取不续期。"
+          "moduleId": "remote",
+          "title": "检查当前操作模式",
+          "detail": "手动档遥控失联时撤权。导航档可保留 navigation_hold，普通导航没有有效平移目标时可保持零速度。"
         },
         {
-          "title": "每轴目标接受",
-          "moduleId": "motor-control",
-          "detail": "update=0 表示接受，缺反馈/参考时 output_valid=false；其他轴继续。"
-        },
-        {
-          "title": "Motor/CAN 独立协议恢复",
-          "moduleId": "motor-dm",
-          "detail": "限频探测、清错/使能，最新未过期目标保留；Group 不传播故障。"
-        },
-        {
-          "title": "反馈计算版本",
-          "moduleId": "motor-control",
-          "detail": "恢复首可用周期自动重建本轴 PID，computed effort 携带计算 enable_generation。"
-        },
-        {
-          "title": "主动停止取消",
-          "moduleId": "motor-dji",
-          "detail": "用户停止/急停/输入过期撤销运行意图，旧目标与协议操作失效；停止不被电机上线复活。"
-        },
-        {
-          "title": "状态与真实板身份",
           "moduleId": "interboard",
-          "detail": "执行状态 stamp 过期撤销旧 ready/armed；v4 没有 resume_generation，真实 boot/link 与原年龄仍校验。"
+          "title": "识别会话变化",
+          "detail": "对端由在线转为离线或有效 boot ID 变化时，GimbalApp 撤销旧授权。ChassisApp 在有效对端 boot ID 改变时挂起轮控和大 Yaw。"
+        },
+        {
+          "moduleId": "motor-control",
+          "title": "区分目标与有效输出",
+          "detail": "控制器持有最新目标，依据本轴反馈计算输出。单轴恢复不会延长过期输入的有效期。"
+        },
+        {
+          "moduleId": "motor-dm",
+          "title": "区分恢复与主动停止",
+          "detail": "Motor 与 CanBus 推进设备恢复。主动停止取消原运行意图，设备重新上线后仍需有效目标和授权。"
+        },
+        {
+          "moduleId": "telemetry",
+          "title": "追溯停机原因",
+          "detail": "BigYawStopTracker 记录请求撤销或反馈从 armed 退出时的原因、错误、驱动状态与周期信息。"
         }
       ],
       "sources": [
         {
-          "label": "motor-workflow.md",
+          "label": "云台九阶段循环",
+          "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
+        },
+        {
+          "label": "底盘六阶段循环",
+          "path": "applications/sentry_chassis/src/chassis_app.cpp"
+        },
+        {
+          "label": "遥控适配",
+          "path": "include/robotics/command/rc_control_adapter.hpp"
+        },
+        {
+          "label": "电机工作流",
           "path": "docs/guides/motor-workflow.md"
         },
         {
-          "label": "command-recovery.md",
-          "path": "docs/modules/robotics/command-recovery.md"
-        },
-        {
-          "label": "motor.cpp",
+          "label": "电机状态",
           "path": "drivers/motor/motor.cpp"
         }
       ]
     },
     {
       "id": "shooter",
-      "title": "发射请求如何成为供弹动作",
-      "summary": "正式云台已创建摩擦轮/拨盘与 ShooterExecutor；热量/许可/归位未接，有载发射未验收。",
+      "title": "发射执行与验收边界",
+      "summary": "正式云台已装配摩擦轮、拨盘与 ShooterExecutor。真实热量、许可、拨盘参考及有载验证仍待完成。",
       "steps": [
         {
-          "title": "仲裁请求与离散事件",
           "moduleId": "command",
-          "detail": "请求与事件源时间独立，单发 ID 去重，旧事件不在恢复后重放。"
+          "title": "检查请求来源",
+          "detail": "应用按当前授权、会话和来源筛选命令。视觉已选但暂不可执行时，视觉连续发射请求回到 Ready。"
         },
         {
-          "title": "真实业务条件",
           "moduleId": "shooter",
-          "detail": "当前应用 require_permission=false、require_heat=false；供弹仍受摩擦反馈、云台 Active 与拨盘参考约束，有载验收未完成。"
+          "title": "区分配置与实测",
+          "detail": "执行输入包含云台状态和 shooter_constraints 确认值。当前 require_heat 与 require_permission 均为 false，无法据此确认现场条件。"
         },
         {
-          "title": "摩擦与拨盘独立目标",
-          "moduleId": "shooter",
-          "detail": "两速度轴与一位置轴持续更新，卡滞/热量业务策略沿用。"
-        },
-        {
-          "title": "共享 DJI 提交",
           "moduleId": "motor-dji",
-          "detail": "所有 DJI 机构暂存后由唯一 owner 提交；正式云台在同一 CAN1 提交小 Yaw、摩擦轮与拨盘。"
+          "title": "共用物理总线",
+          "detail": "两台 M3508 摩擦轮、M2006 拨盘与 GM6020 小 Yaw 共用云台 CAN1，由 GimbalApp 统一提交。"
         }
       ],
       "sources": [
         {
-          "label": "shooter_executor.cpp",
+          "label": "云台九阶段循环",
+          "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
+        },
+        {
+          "label": "执行器",
           "path": "lib/robotics/shooter_executor.cpp"
         },
         {
-          "label": "历史发射样例",
-          "path": "samples/robotics/shooter_bench/README.md"
+          "label": "发射配置",
+          "path": "include/robotics/vehicle/shooter_profile.hpp"
+        }
+      ]
+    },
+    {
+      "id": "calibration",
+      "title": "选择车型标定",
+      "summary": "两份 main() 都使用 activeCalibration()，车辆参数与 MC02 的外设连接分别维护。",
+      "steps": [
+        {
+          "moduleId": "boards",
+          "title": "选择构建车型",
+          "detail": "lib/Kconfig 的 choice SKYWALKER_VEHICLE_PROFILE 默认选择 profiles/sentry.hpp，另有未确认接线的 profiles/template_vehicle.hpp。"
+        },
+        {
+          "moduleId": "application",
+          "title": "检查并传递标定",
+          "detail": "active_vehicle.hpp 选择 VehicleCalibration 并静态检查 isValid()。main() 将常量引用传入静态 GimbalApp 或 ChassisApp。"
+        },
+        {
+          "moduleId": "boards",
+          "title": "按机构生成配置",
+          "detail": "七个 *_profile.hpp 头文件覆盖 gimbal、manual、shooter、chassis、swerve、motion 和 big_yaw。应用持有运行对象。"
+        },
+        {
+          "moduleId": "application",
+          "title": "区分配置与验收",
+          "detail": "默认 sentry 的 connections 已开启，power_model 关闭。编译期检查覆盖参数合法性，实车安装与电气状态要另行核实。"
+        }
+      ],
+      "sources": [
+        {
+          "label": "车型标定指南",
+          "path": "docs/guides/vehicle-calibration.md"
+        },
+        {
+          "label": "编译期车型选择",
+          "path": "include/robotics/vehicle/active_vehicle.hpp"
+        },
+        {
+          "label": "车型选择",
+          "path": "lib/Kconfig"
+        },
+        {
+          "label": "标定结构",
+          "path": "include/robotics/vehicle/vehicle_calibration.hpp"
+        },
+        {
+          "label": "默认标定",
+          "path": "include/robotics/vehicle/profiles/sentry.hpp"
+        },
+        {
+          "label": "模板标定",
+          "path": "include/robotics/vehicle/profiles/template_vehicle.hpp"
+        }
+      ]
+    },
+    {
+      "id": "diagnostics",
+      "title": "声光与串口诊断",
+      "summary": "两板使用 UART7 921600 8N1。BoardIndicator 在本地提示状态，串口提供详细原因和遥测。",
+      "steps": [
+        {
+          "moduleId": "telemetry",
+          "title": "启动诊断与声光",
+          "detail": "Diagnostics::start() 后启动 BoardIndicator。WS2812 连接 SPI6，StatusBuzzer 使用 TIM12_CH2/PB15 的 PWM 驱动无源蜂鸣器。"
+        },
+        {
+          "moduleId": "telemetry",
+          "title": "按板级原因更新提示",
+          "detail": "每轮末尾调用 updateIndicatorsAndTelemetry()。板级原因、活动状态和执行错误共同决定灯光与提示音。"
+        },
+        {
+          "moduleId": "telemetry",
+          "title": "读取对应布局",
+          "detail": "GimbalTelemetry 汇总 schema 113 的响应与窗口事件。ChassisTelemetry 使用 schema 109，含 BigYawStopTracker 的停机信息。两板均支持 SirinLink V2。"
+        },
+        {
+          "moduleId": "telemetry",
+          "title": "运行时选择输出",
+          "detail": "默认 VOFA、20 ms。诊断 UART 支持 Log、VOFA、Off、SirinLink V2。文本命令可调整模式和周期，SirinLink 模式使用协议配置。"
+        }
+      ],
+      "sources": [
+        {
+          "label": "声光与串口诊断",
+          "path": "docs/guides/debugging.md"
+        },
+        {
+          "label": "板载声光指示",
+          "path": "include/robotics/vehicle/board_indicator.hpp"
+        },
+        {
+          "label": "诊断默认值",
+          "path": "include/robotics/vehicle/diagnostics_config.hpp"
+        },
+        {
+          "label": "串口诊断实现",
+          "path": "lib/robotics/vehicle_diagnostics.cpp"
+        },
+        {
+          "label": "云台遥测",
+          "path": "applications/sentry_gimbal/src/gimbal_telemetry.cpp"
+        },
+        {
+          "label": "底盘遥测",
+          "path": "applications/sentry_chassis/src/chassis_telemetry.cpp"
         }
       ]
     }
   ],
   "startup": [
     {
-      "title": "1 · 选择固定工程与共享配置",
-      "detail": "按 samples/bringup 目录选择阶段；installed overlay/conf 固定资源，calibration/profile 共用标定。确认值 true 仍需实车记录。"
+      "title": "选择车型和板级配置",
+      "detail": "默认 sentry 标定确定两板控制周期和机构参数。installed 的 common 与分板 overlay/conf 确定外设和功能。"
     },
     {
-      "title": "2 · 先诊断，再装配业务对象",
-      "detail": "Diagnostics 先发布身份与资源；每个 main 自行创建长期来源/Endpoint/Motor/CanBus/Group，attach/start 后 begin；初始化失败保留诊断。"
+      "title": "构造静态应用对象",
+      "detail": "两个 main() 分别构造 GimbalApp 和 ChassisApp，将 DMA 缓冲单独放在 __nocache 区域。"
     },
     {
-      "title": "3 · 真实 RC 授权与原始输入",
-      "detail": "云台注册 Remote/Aim/Navigation 并绑定裁判许可；归中后左 Down→Middle 解锁，底盘接收原始授权；start 成功不代表测量有效。"
+      "title": "启动诊断与接收服务",
+      "detail": "init() 先启动 Diagnostics 和 BoardIndicator，然后按分板职责配置回调、消息来源、板间线程和 IMU。"
     },
     {
-      "title": "4 · 唯一执行 owner",
-      "detail": "云台 5ms、底盘 2ms 绝对节拍，main 内推进 endpoint；各机构 stage 后每物理 CAN 一次 commit，诊断 worker 只发送观测。"
+      "title": "初始化执行器",
+      "detail": "按接线确认值挂接和启动电机总线，按总线状态初始化执行器，记录各项启动结果。"
     },
     {
-      "title": "5 · 持续目标与逐轴恢复",
-      "detail": "当前输入和许可有效时持续更新；Motor/CanBus 推进本轴恢复，不能伪造新的 RC 解锁或板间 boot。"
+      "title": "进入绝对周期循环",
+      "detail": "每轮先读取快照，再取校验时刻。执行、提交、发布状态后调用 sleepUntilNext()，跳过错过的节拍。"
     },
     {
-      "title": "6 · 原始年龄与真实停止",
-      "detail": "输入撤销/过期、实际 peer boot/link 改变撤权；v4 保留原始年龄与状态生产年龄，重发不延长旧运动。"
-    },
-    {
-      "title": "7 · 单口诊断与实车记录",
-      "detail": "只改 diagnostic_output 后重编译烧录选择 DAPLink Log/Vofa；27 工程编译记录属于 2026-10-25 旧基线；当前实板逐级确认，视觉/功率/有载发射继续验收。"
+      "title": "对照实际测量",
+      "detail": "用 tick.dt_us、反馈年龄、诊断原因与停机记录核实运行状态。功率、带载及实板验收另行记录。"
     }
   ],
   "sources": [
     {
-      "label": "README.md",
-      "path": "docs/README.md"
+      "label": "主循环流程图",
+      "path": "docs/applications/main-loop-flow.md"
     },
     {
-      "label": "executors.md",
-      "path": "docs/modules/robotics/executors.md"
+      "label": "云台九阶段循环",
+      "path": "applications/sentry_gimbal/src/gimbal_app.cpp"
     },
     {
-      "label": "dual-controller.md",
-      "path": "docs/applications/dual-controller.md"
+      "label": "底盘六阶段循环",
+      "path": "applications/sentry_chassis/src/chassis_app.cpp"
     },
     {
-      "label": "motor-workflow.md",
-      "path": "docs/guides/motor-workflow.md"
+      "label": "车型标定指南",
+      "path": "docs/guides/vehicle-calibration.md"
     },
     {
-      "label": "interboard-transports.md",
-      "path": "docs/modules/communication/interboard-transports.md"
+      "label": "编译期车型选择",
+      "path": "include/robotics/vehicle/active_vehicle.hpp"
     },
     {
-      "label": "calibration.hpp",
-      "path": "include/robotics/vehicle/calibration.hpp"
-    },
-    {
-      "label": "README.md",
-      "path": "samples/robotics/swerve/README.md"
-    },
-    {
-      "label": "README.md",
-      "path": "samples/motor/m2006_speed_control/README.md"
-    },
-    {
-      "label": "独立上车工程",
-      "path": "samples/bringup/README.md"
-    },
-    {
-      "label": "实车共享配置",
-      "path": "config/vehicle/installed/README.md"
-    },
-    {
-      "label": "板间 v4 协议契约",
+      "label": "板间协议 v4",
       "path": "docs/protocols/interboard-v4.md"
     },
     {
-      "label": "sentry_gimbal/main.cpp",
-      "path": "applications/sentry_gimbal/src/main.cpp"
+      "label": "消息 ID 与帧结构",
+      "path": "include/communication/interboard/interboard_protocol.hpp"
     },
     {
-      "label": "sentry_chassis/main.cpp",
-      "path": "applications/sentry_chassis/src/main.cpp"
+      "label": "声光与串口诊断",
+      "path": "docs/guides/debugging.md"
+    },
+    {
+      "label": "板载声光指示",
+      "path": "include/robotics/vehicle/board_indicator.hpp"
+    },
+    {
+      "label": "诊断接口",
+      "path": "include/robotics/vehicle/diagnostics.hpp"
+    },
+    {
+      "label": "MC02 板级资源",
+      "path": "boards/damiao/dm_mc02/dm_mc02.dts"
+    },
+    {
+      "label": "云台外设",
+      "path": "config/vehicle/installed/gimbal.overlay"
+    },
+    {
+      "label": "底盘外设",
+      "path": "config/vehicle/installed/chassis.overlay"
     }
-  ],
-  "baseline": {
-    "branch": "源码基线",
-    "commit": "dd3f6735aa86ef28e37b986d4437ff8fc58feca9",
-    "date": "2026-11-15"
-  }
+  ]
 };

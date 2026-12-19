@@ -1,13 +1,13 @@
 'use strict';
-// Current assembly reviewed at dd3f673 (2026-11-15); target is future design.
+// main@08513dc · 2026-12-20. Both maps use the sentry VehicleCalibration.
 window.SKYWALKER_VEHICLE_MAP = {
   "current": {
-    "height": 770,
+    "height": 920,
     "nodes": [
       {
         "id": "remote",
-        "title": "DR16 / 物理遥控",
-        "detail": "UART5 · 真实归中解锁",
+        "title": "DR16 / 键鼠",
+        "detail": "UART5 · 100000 8E1",
         "moduleId": "remote",
         "x": 20,
         "y": 4,
@@ -18,8 +18,8 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "referee",
-        "title": "裁判原始帧 / 许可",
-        "detail": "底盘 USART10 → v4 → 云台",
+        "title": "裁判原始帧",
+        "detail": "底盘 USART10 · 115200",
         "moduleId": "referee",
         "x": 210,
         "y": 4,
@@ -30,32 +30,32 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "imu",
-        "title": "CAN3 头部 IMU + BMI088",
-        "detail": "头部姿态 / 载体航向",
+        "title": "头部与载体 IMU",
+        "detail": "CAN3 达妙头部 IMU · 板载 BMI088",
         "moduleId": "imu",
         "x": 420,
         "y": 4,
         "w": 200,
         "h": 90,
-        "status": "partial",
+        "status": "ready",
         "zone": "input"
       },
       {
         "id": "host",
-        "title": "视觉 AB（USB CDC）",
-        "detail": "allow_auto=true · 10 ms 姿态回传",
+        "title": "视觉 AB · USB CDC",
+        "detail": "姿态反馈 · 2 ms",
         "moduleId": "vision",
         "x": 640,
         "y": 4,
         "w": 200,
         "h": 90,
-        "status": "partial",
+        "status": "ready",
         "zone": "host"
       },
       {
         "id": "navigation",
-        "title": "导航 / 巡航来源",
-        "detail": "USART1 · 导航档与掉线保持",
+        "title": "导航 / 巡航",
+        "detail": "USART1 · 921600 8N1",
         "moduleId": "command-sources",
         "x": 860,
         "y": 4,
@@ -66,9 +66,9 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "command",
-        "title": "CommandManager",
-        "detail": "Remote/Aim/Navigation + 裁判",
-        "moduleId": "command",
+        "title": "GimbalApp · 九阶段",
+        "detail": "1 ms（1 kHz）· core::PeriodicLoop · RcControlAdapter 解锁与导航保持 · CommandManager",
+        "moduleId": "application",
         "x": 55,
         "y": 175,
         "w": 275,
@@ -79,7 +79,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       {
         "id": "glink",
         "title": "云台 Endpoint v4",
-        "detail": "USART10 · main 5ms poll",
+        "detail": "USART10 · 1 Mbps 8N1 · 10 类消息 · 控制与航向每 2 ms 提交",
         "moduleId": "interboard",
         "x": 380,
         "y": 175,
@@ -91,7 +91,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       {
         "id": "clink",
         "title": "底盘 Endpoint v4",
-        "detail": "USART1 · boot / 原年龄",
+        "detail": "USART1 · 1 Mbps 8N1 · 独立收发线程 · 会话与时效检查",
         "moduleId": "interboard",
         "x": 770,
         "y": 175,
@@ -102,32 +102,32 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "inertial",
-        "title": "双 Yaw 分配 + 头部惯性",
-        "detail": "分配器关节轨迹 · 视觉姿态外环",
+        "title": "头部惯性控制",
+        "detail": "HeadImuTracker · ManualHeadTarget · HeadImuVisionController",
         "moduleId": "inertial",
         "x": 55,
         "y": 320,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "gimbal",
-        "title": "小 Yaw / Pitch 执行",
-        "detail": "两轴计算有效性 · 持续目标",
+        "title": "GimbalExecutor",
+        "detail": "小 Yaw 与 Pitch · 头部直控或编码器路径",
         "moduleId": "gimbal",
         "x": 55,
         "y": 465,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "shooter",
-        "title": "摩擦轮 / 拨盘",
-        "detail": "已装配 · 未要求热量/许可",
+        "title": "ShooterExecutor",
+        "detail": "真实热量、许可与拨盘参考待核实 · 有载未验收",
         "moduleId": "shooter",
         "x": 380,
         "y": 465,
@@ -138,44 +138,44 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "gmotor",
-        "title": "云台电机 / 共享提交",
-        "detail": "CAN1 小 Yaw/发射 · CAN2 Pitch",
+        "title": "云台电机总线",
+        "detail": "CAN1 小 Yaw GM6020、摩擦轮、拨盘 · CAN2 Pitch J4310",
         "moduleId": "motor-dji",
         "x": 55,
         "y": 650,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "centering",
         "title": "双 Yaw 分配器",
-        "detail": "关节轨迹 + 大 Yaw 世界意图",
+        "detail": "小 Yaw 关节运动与大 Yaw 世界角速度",
         "moduleId": "big-yaw",
         "x": 380,
         "y": 320,
         "w": 245,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "chassis",
-        "title": "ChassisExecutor",
-        "detail": "云台系平移转换 · 无功率闭环",
-        "moduleId": "chassis",
+        "title": "ChassisApp · 六阶段",
+        "detail": "2 ms（500 Hz）· core::PeriodicLoop · 车体 BMI088 · ChassisExecutor",
+        "moduleId": "application",
         "x": 770,
         "y": 320,
         "w": 245,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "chassis"
       },
       {
         "id": "wheel",
         "title": "四舵向 + 四轮驱",
-        "detail": "CAN1 / CAN2 · 2ms 绝对节拍",
+        "detail": "CAN1 舵向 · CAN2 轮驱 · 实测功率闭环待接入",
         "moduleId": "motor-dji",
         "x": 770,
         "y": 465,
@@ -186,15 +186,63 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "bigyaw",
-        "title": "大 Yaw 独立速度环",
-        "detail": "BigYawExecutor · DM CAN3",
+        "title": "大 Yaw · CAN3 J4310",
+        "detail": "世界航向跟随 · BigYawExecutor · 原生速度模式",
         "moduleId": "big-yaw",
         "x": 770,
         "y": 650,
         "w": 245,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "chassis"
+      },
+      {
+        "id": "gtelemetry",
+        "title": "GimbalTelemetry · schema 113",
+        "detail": "UART7 921600 · SirinLink V2 · BoardIndicator 声光诊断",
+        "moduleId": "telemetry",
+        "x": 55,
+        "y": 800,
+        "w": 275,
+        "h": 88,
+        "status": "ready",
+        "zone": "gimbal"
+      },
+      {
+        "id": "gstatus",
+        "title": "BoardIndicator",
+        "detail": "WS2812 · SPI6 / StatusBuzzer · TIM12_CH2/PB15 无源 PWM",
+        "moduleId": "telemetry",
+        "x": 380,
+        "y": 800,
+        "w": 245,
+        "h": 88,
+        "status": "ready",
+        "zone": "gimbal"
+      },
+      {
+        "id": "ctelemetry",
+        "title": "ChassisTelemetry · schema 109",
+        "detail": "BigYawStopTracker · UART7 921600 · SirinLink V2 · BoardIndicator",
+        "moduleId": "telemetry",
+        "x": 770,
+        "y": 800,
+        "w": 245,
+        "h": 88,
+        "status": "ready",
+        "zone": "chassis"
+      },
+      {
+        "id": "spin",
+        "title": "SpinController",
+        "detail": "手动 / 巡航旋转请求 · SpinSpeedProfile",
+        "moduleId": "command",
+        "x": 380,
+        "y": 650,
+        "w": 245,
+        "h": 88,
+        "status": "ready",
+        "zone": "gimbal"
       }
     ],
     "edges": [
@@ -206,7 +254,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "command",
-        "label": "裁判许可",
+        "label": "0x0201 分片转发",
         "kind": "permission",
         "from": "referee",
         "points": [
@@ -304,7 +352,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "gimbal",
-        "label": "机械 Rate",
+        "label": "双轴输入",
         "kind": "command",
         "from": "inertial"
       },
@@ -370,13 +418,13 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 650,
-          "y": 406
+          "x": 668,
+          "y": 455
         }
       },
       {
         "to": "glink",
-        "label": "轮控 / 操作",
+        "label": "0x0101",
         "kind": "command",
         "from": "command",
         "points": [
@@ -392,7 +440,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "clink",
-        "label": "v4 / 原年龄",
+        "label": "控制 / 载体航向",
         "kind": "command",
         "from": "glink",
         "points": [
@@ -408,7 +456,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "glink",
-        "label": "心跳 / 状态",
+        "label": "反馈 / 在线位",
         "kind": "feedback",
         "from": "clink",
         "points": [
@@ -436,7 +484,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "centering",
-        "label": "头部世界意图",
+        "label": "头部目标",
         "kind": "command",
         "from": "command",
         "points": [
@@ -458,13 +506,13 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 390,
+          "x": 394,
           "y": 280
         }
       },
       {
         "to": "glink",
-        "label": "0x0402 世界速度",
+        "label": "0x0402 世界角速度",
         "kind": "command",
         "from": "centering",
         "points": [
@@ -476,11 +524,15 @@ window.SKYWALKER_VEHICLE_MAP = {
             "x": 502,
             "y": 263
           }
-        ]
+        ],
+        "labelPosition": {
+          "x": 542,
+          "y": 303
+        }
       },
       {
         "to": "bigyaw",
-        "label": "大 Yaw 请求",
+        "label": "0x0402",
         "kind": "command",
         "from": "clink",
         "points": [
@@ -503,12 +555,12 @@ window.SKYWALKER_VEHICLE_MAP = {
         ],
         "labelPosition": {
           "x": 1045,
-          "y": 575
+          "y": 578
         }
       },
       {
         "to": "chassis",
-        "label": "八轴反馈",
+        "label": "反馈",
         "kind": "feedback",
         "from": "wheel",
         "points": [
@@ -528,11 +580,15 @@ window.SKYWALKER_VEHICLE_MAP = {
             "x": 1015,
             "y": 365
           }
-        ]
+        ],
+        "labelPosition": {
+          "x": 1037,
+          "y": 451
+        }
       },
       {
         "to": "gimbal",
-        "label": "机械反馈",
+        "label": "反馈",
         "kind": "feedback",
         "from": "gmotor",
         "points": [
@@ -552,11 +608,15 @@ window.SKYWALKER_VEHICLE_MAP = {
             "x": 55,
             "y": 510
           }
-        ]
+        ],
+        "labelPosition": {
+          "x": 25,
+          "y": 565
+        }
       },
       {
         "to": "clink",
-        "label": "原生角 / 速度 / 状态年龄",
+        "label": "0x0403",
         "kind": "feedback",
         "from": "bigyaw",
         "points": [
@@ -578,8 +638,8 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 1070,
-          "y": 410
+          "x": 1066,
+          "y": 435
         }
       },
       {
@@ -610,14 +670,14 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 705,
-          "y": 150
+          "x": 689,
+          "y": 151
         }
       },
       {
         "from": "centering",
         "to": "inertial",
-        "label": "可行参考 / 关节轨迹",
+        "label": "分配结果",
         "kind": "command",
         "points": [
           {
@@ -630,19 +690,111 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 355,
-          "y": 420
+          "x": 356,
+          "y": 425
         }
+      },
+      {
+        "from": "spin",
+        "to": "glink",
+        "label": "旋转速度",
+        "kind": "command",
+        "points": [
+          {
+            "x": 625,
+            "y": 694
+          },
+          {
+            "x": 704,
+            "y": 694
+          },
+          {
+            "x": 704,
+            "y": 273
+          },
+          {
+            "x": 602,
+            "y": 273
+          },
+          {
+            "x": 602,
+            "y": 263
+          }
+        ],
+        "labelPosition": {
+          "x": 705,
+          "y": 615
+        }
+      },
+      {
+        "from": "gmotor",
+        "to": "gtelemetry",
+        "label": "本板反馈",
+        "kind": "feedback"
+      },
+      {
+        "from": "bigyaw",
+        "to": "ctelemetry",
+        "label": "停止事件",
+        "kind": "feedback"
+      },
+      {
+        "from": "glink",
+        "to": "clink",
+        "label": "0x0501 双向",
+        "kind": "feedback",
+        "points": [
+          {
+            "x": 624,
+            "y": 261
+          },
+          {
+            "x": 645,
+            "y": 261
+          },
+          {
+            "x": 645,
+            "y": 280
+          },
+          {
+            "x": 747,
+            "y": 280
+          },
+          {
+            "x": 747,
+            "y": 261
+          },
+          {
+            "x": 770,
+            "y": 261
+          }
+        ],
+        "labelPosition": {
+          "x": 697,
+          "y": 296
+        }
+      },
+      {
+        "from": "gtelemetry",
+        "to": "gstatus",
+        "label": "板态",
+        "kind": "feedback"
+      },
+      {
+        "from": "ctelemetry",
+        "to": "gstatus",
+        "label": "板态",
+        "kind": "feedback"
       }
     ]
   },
   "target": {
-    "height": 770,
+    "height": 920,
     "nodes": [
       {
         "id": "remote",
         "title": "DR16 / 键鼠",
-        "detail": "Remote · 原始输入",
+        "detail": "UART5 · 100000 8E1",
         "moduleId": "remote",
         "x": 35,
         "y": 24,
@@ -653,32 +805,32 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "referee",
-        "title": "裁判 / 真实测量",
-        "detail": "可选权限 · 功率 / 热量",
+        "title": "裁判原始帧",
+        "detail": "底盘 USART10 · 115200",
         "moduleId": "referee",
         "x": 230,
         "y": 24,
         "w": 175,
         "h": 70,
-        "status": "partial",
+        "status": "ready",
         "zone": "input"
       },
       {
         "id": "imu",
-        "title": "头部 IMU",
-        "detail": "确认安装 / 质量 / 参考会话",
+        "title": "头部与载体 IMU",
+        "detail": "CAN3 达妙头部 IMU · 板载 BMI088",
         "moduleId": "imu",
         "x": 470,
         "y": 24,
         "w": 185,
         "h": 70,
-        "status": "partial",
+        "status": "ready",
         "zone": "input"
       },
       {
         "id": "host",
-        "title": "视觉 AB 主机",
-        "detail": "真实姿态 / 弹速 / 弹数闭环",
+        "title": "视觉 AB · USB CDC",
+        "detail": "待补实测弹速与弹数",
         "moduleId": "vision",
         "x": 765,
         "y": 24,
@@ -689,20 +841,20 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "command",
-        "title": "CommandManager",
-        "detail": "遥控 / 视觉 / 导航 / 巡航仲裁",
-        "moduleId": "command",
+        "title": "GimbalApp · 九阶段",
+        "detail": "1 ms（1 kHz）· core::PeriodicLoop · RcControlAdapter 解锁与导航保持 · CommandManager",
+        "moduleId": "application",
         "x": 55,
         "y": 175,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "glink",
         "title": "云台 Endpoint v4",
-        "detail": "USART10 · main 5ms poll",
+        "detail": "USART10 · 1 Mbps 8N1 · 10 类消息 · 控制与航向每 2 ms 提交",
         "moduleId": "interboard",
         "x": 380,
         "y": 175,
@@ -714,7 +866,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       {
         "id": "clink",
         "title": "底盘 Endpoint v4",
-        "detail": "USART1 · boot / 原年龄",
+        "detail": "USART1 · 1 Mbps 8N1 · 独立收发线程 · 会话与时效检查",
         "moduleId": "interboard",
         "x": 770,
         "y": 175,
@@ -725,32 +877,32 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "inertial",
-        "title": "头部惯性适配",
-        "detail": "测量 / 参考 → 双轴 Rate",
+        "title": "头部惯性控制",
+        "detail": "HeadImuTracker · ManualHeadTarget · HeadImuVisionController",
         "moduleId": "inertial",
         "x": 55,
         "y": 320,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "gimbal",
-        "title": "小 Yaw / Pitch 执行",
-        "detail": "两轴计算有效性 · 持续目标",
+        "title": "GimbalExecutor",
+        "detail": "小 Yaw 与 Pitch · 头部直控或编码器路径",
         "moduleId": "gimbal",
         "x": 55,
         "y": 465,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "shooter",
-        "title": "摩擦轮 / 拨盘执行",
-        "detail": "接真实热量 / 原点 · 受约束供弹",
+        "title": "ShooterExecutor",
+        "detail": "接入真实热量、许可与拨盘参考",
         "moduleId": "shooter",
         "x": 380,
         "y": 465,
@@ -761,44 +913,44 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "gmotor",
-        "title": "小云台与发射 / CAN",
-        "detail": "DJI CAN1 · Pitch DM CAN2",
+        "title": "云台电机总线",
+        "detail": "CAN1 小 Yaw GM6020、摩擦轮、拨盘 · CAN2 Pitch J4310",
         "moduleId": "motor-dji",
         "x": 55,
         "y": 650,
         "w": 275,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "centering",
-        "title": "小 Yaw 中心外环",
-        "detail": "双轴输出有效 · 关节 rad/s",
+        "title": "双 Yaw 分配器",
+        "detail": "小 Yaw 关节运动与大 Yaw 世界角速度",
         "moduleId": "big-yaw",
         "x": 380,
         "y": 320,
         "w": 245,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "gimbal"
       },
       {
         "id": "chassis",
-        "title": "ChassisExecutor",
-        "detail": "标定功率 · 补车体速度 / 里程计",
-        "moduleId": "chassis",
+        "title": "ChassisApp · 六阶段",
+        "detail": "2 ms（500 Hz）· core::PeriodicLoop · 车体 BMI088 · ChassisExecutor",
+        "moduleId": "application",
         "x": 770,
         "y": 320,
         "w": 245,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "chassis"
       },
       {
         "id": "wheel",
         "title": "四舵向 + 四轮驱",
-        "detail": "CAN1 / CAN2 · 2ms 绝对节拍",
+        "detail": "CAN1 舵向 · CAN2 轮驱 · 补齐功率闭环与里程计",
         "moduleId": "motor-dji",
         "x": 770,
         "y": 465,
@@ -809,15 +961,63 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "id": "bigyaw",
-        "title": "大 Yaw 独立速度环",
-        "detail": "BigYawExecutor · DM CAN3",
+        "title": "大 Yaw · CAN3 J4310",
+        "detail": "世界航向跟随 · BigYawExecutor · 原生速度模式",
         "moduleId": "big-yaw",
         "x": 770,
         "y": 650,
         "w": 245,
         "h": 88,
-        "status": "partial",
+        "status": "ready",
         "zone": "chassis"
+      },
+      {
+        "id": "gtelemetry",
+        "title": "GimbalTelemetry · schema 113",
+        "detail": "UART7 921600 · SirinLink V2 · BoardIndicator 声光诊断",
+        "moduleId": "telemetry",
+        "x": 55,
+        "y": 800,
+        "w": 275,
+        "h": 88,
+        "status": "ready",
+        "zone": "gimbal"
+      },
+      {
+        "id": "gstatus",
+        "title": "BoardIndicator",
+        "detail": "WS2812 · SPI6 / StatusBuzzer · TIM12_CH2/PB15 无源 PWM",
+        "moduleId": "telemetry",
+        "x": 380,
+        "y": 800,
+        "w": 245,
+        "h": 88,
+        "status": "ready",
+        "zone": "gimbal"
+      },
+      {
+        "id": "ctelemetry",
+        "title": "ChassisTelemetry · schema 109",
+        "detail": "BigYawStopTracker · UART7 921600 · SirinLink V2 · BoardIndicator",
+        "moduleId": "telemetry",
+        "x": 770,
+        "y": 800,
+        "w": 245,
+        "h": 88,
+        "status": "ready",
+        "zone": "chassis"
+      },
+      {
+        "id": "ballistics",
+        "title": "弹道测量来源",
+        "detail": "实测弹速与弹数待接入",
+        "moduleId": "vision",
+        "x": 380,
+        "y": 650,
+        "w": 245,
+        "h": 88,
+        "status": "planned",
+        "zone": "gimbal"
       }
     ],
     "edges": [
@@ -829,7 +1029,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "command",
-        "label": "可选许可",
+        "label": "0x0201 分片转发",
         "kind": "permission",
         "from": "referee",
         "points": [
@@ -927,7 +1127,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "gimbal",
-        "label": "机械 Rate",
+        "label": "双轴输入",
         "kind": "command",
         "from": "inertial"
       },
@@ -993,13 +1193,13 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 650,
-          "y": 406
+          "x": 668,
+          "y": 455
         }
       },
       {
         "to": "glink",
-        "label": "轮控 / 操作",
+        "label": "0x0101",
         "kind": "command",
         "from": "command",
         "points": [
@@ -1015,7 +1215,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "clink",
-        "label": "v4 / 原年龄",
+        "label": "控制 / 载体航向",
         "kind": "command",
         "from": "glink",
         "points": [
@@ -1031,7 +1231,7 @@ window.SKYWALKER_VEHICLE_MAP = {
       },
       {
         "to": "glink",
-        "label": "心跳 / 状态",
+        "label": "反馈 / 在线位",
         "kind": "feedback",
         "from": "clink",
         "points": [
@@ -1058,14 +1258,8 @@ window.SKYWALKER_VEHICLE_MAP = {
         "from": "chassis"
       },
       {
-        "to": "centering",
-        "label": "输出有效 / Active",
-        "kind": "feedback",
-        "from": "inertial"
-      },
-      {
         "to": "glink",
-        "label": "0x0402 世界速度",
+        "label": "0x0402 世界角速度",
         "kind": "command",
         "from": "centering",
         "points": [
@@ -1077,11 +1271,15 @@ window.SKYWALKER_VEHICLE_MAP = {
             "x": 502,
             "y": 263
           }
-        ]
+        ],
+        "labelPosition": {
+          "x": 542,
+          "y": 303
+        }
       },
       {
         "to": "bigyaw",
-        "label": "大 Yaw 请求",
+        "label": "0x0402",
         "kind": "command",
         "from": "clink",
         "points": [
@@ -1104,12 +1302,12 @@ window.SKYWALKER_VEHICLE_MAP = {
         ],
         "labelPosition": {
           "x": 1045,
-          "y": 575
+          "y": 578
         }
       },
       {
         "to": "chassis",
-        "label": "八轴反馈",
+        "label": "反馈",
         "kind": "feedback",
         "from": "wheel",
         "points": [
@@ -1129,11 +1327,15 @@ window.SKYWALKER_VEHICLE_MAP = {
             "x": 1015,
             "y": 365
           }
-        ]
+        ],
+        "labelPosition": {
+          "x": 1037,
+          "y": 451
+        }
       },
       {
         "to": "gimbal",
-        "label": "机械反馈",
+        "label": "反馈",
         "kind": "feedback",
         "from": "gmotor",
         "points": [
@@ -1153,11 +1355,15 @@ window.SKYWALKER_VEHICLE_MAP = {
             "x": 55,
             "y": 510
           }
-        ]
+        ],
+        "labelPosition": {
+          "x": 25,
+          "y": 565
+        }
       },
       {
         "to": "clink",
-        "label": "真实速度 / 状态年龄",
+        "label": "0x0403",
         "kind": "feedback",
         "from": "bigyaw",
         "points": [
@@ -1179,26 +1385,74 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 1070,
-          "y": 410
+          "x": 1066,
+          "y": 435
         }
       },
       {
-        "to": "host",
-        "label": "实测弹速 / 弹数",
-        "kind": "planned",
-        "from": "gmotor",
+        "to": "centering",
+        "label": "头部目标",
+        "kind": "command",
+        "from": "command",
         "points": [
           {
+            "x": 300,
+            "y": 263
+          },
+          {
+            "x": 300,
+            "y": 288
+          },
+          {
+            "x": 450,
+            "y": 288
+          },
+          {
+            "x": 450,
+            "y": 320
+          }
+        ],
+        "labelPosition": {
+          "x": 394,
+          "y": 280
+        }
+      },
+      {
+        "from": "centering",
+        "to": "inertial",
+        "label": "分配结果",
+        "kind": "command",
+        "points": [
+          {
+            "x": 380,
+            "y": 380
+          },
+          {
             "x": 330,
+            "y": 380
+          }
+        ],
+        "labelPosition": {
+          "x": 356,
+          "y": 425
+        }
+      },
+      {
+        "from": "ballistics",
+        "to": "host",
+        "label": "实测反馈",
+        "kind": "planned",
+        "points": [
+          {
+            "x": 625,
             "y": 694
           },
           {
-            "x": 690,
+            "x": 703,
             "y": 694
           },
           {
-            "x": 690,
+            "x": 703,
             "y": 125
           },
           {
@@ -1211,9 +1465,69 @@ window.SKYWALKER_VEHICLE_MAP = {
           }
         ],
         "labelPosition": {
-          "x": 690,
-          "y": 618
+          "x": 703,
+          "y": 620
         }
+      },
+      {
+        "from": "gmotor",
+        "to": "gtelemetry",
+        "label": "本板反馈",
+        "kind": "feedback"
+      },
+      {
+        "from": "bigyaw",
+        "to": "ctelemetry",
+        "label": "停止事件",
+        "kind": "feedback"
+      },
+      {
+        "from": "glink",
+        "to": "clink",
+        "label": "0x0501 双向",
+        "kind": "feedback",
+        "points": [
+          {
+            "x": 624,
+            "y": 261
+          },
+          {
+            "x": 645,
+            "y": 261
+          },
+          {
+            "x": 645,
+            "y": 280
+          },
+          {
+            "x": 747,
+            "y": 280
+          },
+          {
+            "x": 747,
+            "y": 261
+          },
+          {
+            "x": 770,
+            "y": 261
+          }
+        ],
+        "labelPosition": {
+          "x": 697,
+          "y": 296
+        }
+      },
+      {
+        "from": "gtelemetry",
+        "to": "gstatus",
+        "label": "板态",
+        "kind": "feedback"
+      },
+      {
+        "from": "ctelemetry",
+        "to": "gstatus",
+        "label": "板态",
+        "kind": "feedback"
       }
     ]
   }

@@ -26,7 +26,7 @@ EXCLUDED_DIRS = {
 }
 DOC_GROUPS = {
     "getting-started": "入门与配置", "modules": "模块手册",
-    "applications": "应用说明", "guides": "工程指南",
+    "applications": "应用说明", "guides": "工程指南", "protocols": "协议规范",
     "dev": "开发记录", "api": "接口参考", "architecture-browser": "浏览器维护",
 }
 
