@@ -1,269 +1,277 @@
 # IMU：独立采集、姿态与加热：接口与调用参考
 
-源码核对基线：`dd3f673`（2026-11-15）。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
+> **定位**：统一多后端 IMU 采集抽象（板载 BMI088、达妙 CAN、达妙 RS485）、独立字段新鲜度快照发布、后台采集线程与可选恒温加热保护。  
+> **头文件 / 命名空间**：`include/drivers/imu/{imu,imu_types,imu_state,imu_receiver,bmi088_imu,dm_imu_can,dm_imu_rs485,dm_imu_protocol,imu_heater}.hpp` · `skywalker::imu`  
+> **Kconfig / 线程边界**：`CONFIG_SKYWALKER_IMU` + 按后端选 `BMI088` / `DM_CAN` / `DM_RS485` + `RECEIVER` / `HEATER`；每个 `ImuReceiver` 独占一个采集线程驱动唯一 `ImuSource`（及可选 `ImuHeater`），业务线程仅只读 `snapshot()` / `status()`。  
+> **核心单位与约定**：加速度 `m/s²`、角速度 `rad/s`、温度 `°C`、时间戳 `core::TimeUs`（μs）；每个字段独立判新鲜（`fresh_mask`），不同 `OrientationReference{frame_id, epoch}` 不可直接混算。
 
-BMI088、达妙 RS485 和 CAN 共用带时间戳的快照，不同来源独立采集与独立诊断。
-
-**接入状态：接入 / 配置未完成。** 板载与外置统一采集已实现，整车云台装配头部外置 IMU 与惯性适配；当前 `imu_mounting_confirmed=true`，但这只是代码值，姿态质量、安装方向与参考仍须实测。
+**接入状态：已有代码。** 板载 BMI088、达妙 CAN 与 RS485 采集及独立加热器均已实现；正式云台装配板载 BMI088（载体 `planar_yaw_enabled = true`）与 CAN3 外置头部 IMU（`DmImuCanSource`），正式底盘装配板载 BMI088；实车安装旋转矩阵与姿态质量仍需按实物标定核验。
 
 ## 职责与关联
 
-ImuSource 负责某种真实输入；ImuState 按字段发布测量与新鲜度；ImuReceiver 独占采集循环并可管理 ImuHeater。BMI088 可挂 QuaternionEkf 估计姿态；RS485 通过请求应答读取设备四元数；CAN 支持主动上报和被动轮询。
+`ImuSource` 定义后端最小驱动契约；`ImuState` 按字段（`Accel` / `Gyro` / `Orientation` / `Temperature` / `PlanarYaw`）发布机体坐标测量并按读取时刻计算 `fresh_mask`；`ImuReceiver` 独占采集工作线程并可选托管 `ImuHeater`；`Bmi088Imu` 可选挂载 `QuaternionEkf` 及独立 `PlanarYawIntegrator`，`DmImuCanSource` 独占经典 CAN 控制器支持主动上报与请求应答，`DmImuRs485Source` 通过 `AsyncUart` 执行固件 2.x RS485 请求应答。
 
 输入 / 依赖：[板级：MC02 / RoboMaster Type-C](boards.md)、[姿态 EKF 与通用 Kalman / Matrix](kalman.md)、[PID、前馈、斜坡与角度工具](pid.md)、[异步 UART 与 DMA](uart.md)
 
-消费者：[头部惯性云台适配](inertial.md)
+消费者：[头部惯性云台适配](inertial.md)、[双主控应用与执行器](application.md)
+
+## 采集线程与快照数据流
+
+```mermaid
+flowchart LR
+    subgraph Sources["ImuSource 后端 (每实例独占硬件)"]
+        B["Bmi088Imu<br/>SPI + 可选 QuaternionEkf / PlanarYaw"]
+        C["DmImuCanSource<br/>独占 CAN (主动上报 / 请求应答)"]
+        R["DmImuRs485Source<br/>AsyncUart + DmImuRs485Parser (24B)"]
+    end
+    B --> S["ImuState::publish()<br/>按字段存时间戳与参考代次"]
+    C --> S
+    R --> S
+    W["ImuReceiver 独占线程<br/>init() + 周期 service()"] -->|"驱动"| Sources
+    W -->|"可选驱动"| H["ImuHeater::update()<br/>PWM 温控 + 超温/过期关断"]
+    S -->|"snapshot() 按读取时刻算 fresh_mask"| U["业务控制 / 遥测线程<br/>(多读者短锁拷贝)"]
+    W -->|"status() 独立诊断副本"| U
+```
 
 ## 接口契约
 
-### 1. `init()` / `service()` / `snapshot()`
+### 1. `ImuSource`：`init()` / `service()` / `snapshot()`
 
 ```cpp
-virtual int ImuSource::init();
-virtual int ImuSource::service();
-virtual Snapshot ImuSource::snapshot() const
+virtual int ImuSource::init() = 0;
+virtual int ImuSource::service() = 0;
+virtual Snapshot ImuSource::snapshot() const = 0;
 ```
 
-所有输入源的最小契约：init 初始化；service 驱动一次采集/解析；snapshot 读取副本。构造不执行I/O。
+所有 IMU 后端的统一接口：构造不执行 I/O；`init()` 完成硬件/协议初始化；`service()` 推进一次采集或帧解析；`snapshot()` 返回按读取时刻计算好 `fresh_mask` 的完整值副本（含 `Sample`、`State`、`capabilities`、`fresh_mask`、`Diagnostics`）。
 
-**返回 / 输出：** init：0成功；service：0有进展/-EAGAIN无新数据/其他负errno；snapshot：测量、状态、capabilities、fresh_mask和诊断。
+**返回 / 输出：** `init()` 返回 `0` 或负 errno；`service()` 返回 `0`（有进展）、`-EAGAIN`（无新样本）或其他负 errno。
 
-**线程 / 时序：** 只有一个所有者调用init/service；任何线程可copy snapshot；已注册回调的对象与依赖须一直存活。
+**线程 / 时序：** 仅单一所有者调用 `init()` / `service()`；任意线程可并发 `snapshot()`；已注册硬件回调的对象须永久存活。
 
-**错误 / 边界：** Running 不表示每个字段都新鲜；检查 fresh_mask 和 Measurement.stamp.valid。
+**错误 / 边界：** `State::Running` 不代表全部字段都新鲜；消费前须按字段检查 `fresh_mask`、`Measurement::stamp.valid` 与 `attitude_quality`。
 
-### 2. `Bmi088Imu()` / `init()` / `service()`
+### 2. `Bmi088Imu`
 
 ```cpp
-Bmi088Imu::Bmi088Imu(const device *accel, const device *gyro, const Config &c, control::QuaternionEkf *estimator = nullptr);
-int Bmi088Imu::init();
-int Bmi088Imu::service()
+Bmi088Imu::Bmi088Imu(const device *accel,
+                     const device *gyro,
+                     const Bmi088Imu::Config &c,
+                     control::QuaternionEkf *estimator = nullptr);
+int Bmi088Imu::init() override;
+int Bmi088Imu::service() override;
+Snapshot Bmi088Imu::snapshot() const override;
 ```
 
-通过Zephyr传感器API读取加速度/角速度/温度；可选独立EKF生成姿态，sensor_to_body 将传感器轴旋转到机器人机体轴。
+通过 Zephyr Sensor API 读取加速度、角速度与芯片温度，应用 `sensor_to_body` 旋转至机体坐标系，可选消除杆臂向心加速度、运行 `QuaternionEkf` 姿态估计或启用独立高频 `PlanarYawIntegrator` 偏航积分。
 
-| 参数 | 含义与边界 |
+| `Bmi088Imu::Config` 字段 | 默认值与含义 |
 | --- | --- |
-| `accel / gyro` | 加速度和陀螺仪device，通常来自accel0/gyro0 alias。 |
-| `c` | 采样周期默认1250us，温度周期10000us，最大输入时间偏差2000us，参考{id,epoch}、安装旋转与freshness。 |
-| `estimator` | 可选长寿命 QuaternionEkf；交给该source独占，source.init会初始化它。 |
+| `sample_period_us` / `temperature_period_us` | 默认 `1000 μs`（1 kHz）/ `10000 μs`（100 Hz） |
+| `max_input_skew_us` | 默认 `2000 μs`，加速度与陀螺读取最大允许时间差 |
+| `reference` / `sensor_to_body` | 默认 `{1, 1}` 与单位四元数；标识参考系身份及传感器→机体安装旋转 |
+| `freshness` | 默认加速度/角速度/姿态 `20000 μs`，温度 `1000000 μs` |
+| `correct_gyro_bias` | 默认 `false`；置 `true` 时在 EKF 收敛后扣除零偏发布陀螺（与 `planar_yaw_enabled` 互斥） |
+| `planar_yaw_enabled` | 默认 `false`；启用独立高频平面航向积分，结果写入 `Sample::planar_yaw` 与 `Field::PlanarYaw`，不受 EKF `resetOrientation` 影响 |
+| `lever_arm_m` | 传感器相对载体旋转中心的机体偏移（m）；非零时扣除向心加速度 `ω × (ω × r)` 后再发布与送入 EKF |
 
-**返回 / 输出：** init 0成功；service 0已处理/-EAGAIN尚未到采样时间。
+**返回 / 输出：** `init()` 返回 `0` 成功；`service()` 返回 `0`（完成采样）或 `-EAGAIN`（未到采样周期）。
 
-**线程 / 时序：** 所有者线程，会做SPI/sensor I/O；若ImuReceiver接管，其他线程不得直接再init/service或更新estimator。
+**线程 / 时序：** 由所有者线程或 `ImuReceiver` 独占驱动；传入的 `estimator` 由 `Bmi088Imu::init()` 初始化并独占更新。
 
-**错误 / 边界：** -EALREADY：重复init；-EINVAL：周期/安装旋转不合法；-ENODEV：传感器不可用；-ENOTSUP：传入EKF但未编入；-EACCES：未初始化；-ESTALE：加速度/陀螺仪时间差超限；透传sensor错误。
+**错误 / 边界：** 重复 `init()` 返回 `-EALREADY`；周期/旋转/互斥开关非法 `-EINVAL`；设备不可用 `-ENODEV`；传入 EKF 但未启用 `CONFIG_SKYWALKER_ATTITUDE_EKF` 返回 `-ENOTSUP`；时间差超限 `-ESTALE`。
 
-### 3. `DmImuRs485Source()` / `init()` / `service()` 等接口
+### 3. `DmImuCanSource`
 
 ```cpp
-DmImuRs485Source::DmImuRs485Source(const device *uart, communication::AsyncUart::DmaBuffers &dma, const Config &c);
-int DmImuRs485Source::init();
-int DmImuRs485Source::service();
-int DmImuRs485Source::resetReference()
+explicit DmImuCanSource::DmImuCanSource(const DmImuCanSource::Config &c);
+int DmImuCanSource::init() override;
+int DmImuCanSource::service() override;
+Snapshot DmImuCanSource::snapshot() const override;
+int DmImuCanSource::resetReference();
 ```
 
-请求并消费 DM-IMU-L1 固件 2.x 的 RS485 应答，应用缩放和安装旋转；遇UART故障可内部重试。resetReference在已知设备复位/清零/标定后递增epoch并撤销旧姿态，不向设备发送配置命令。
+独占一条经典 CAN 控制器读取 DM-IMU-L1 模块数据（不向模块写入配置，参数须事先由上位机工具保存）。支持主动上报（`Mode::ActiveReport`，默认）与轮询请求应答（`Mode::RequestReply`），支持接收欧拉角或四元数（`Attitude::Quaternion` 默认）并具备 64 帧有界 RX 队列与 CAN 总线自动恢复。
 
-| 参数 | 含义与边界 |
+| `DmImuCanSource::Config` 字段 | 默认值与含义 |
 | --- | --- |
-| `uart / dma` | 独占UART与长寿命DMA存储；H7使用__nocache。 |
-| `c.protocol` | 设备id、半帧组装超时。 |
-| `c.reference / sensor_to_body` | 独立参考身份与传感器→机体安装旋转。 |
-| `c.device_quaternion_is_world_to_sensor` | 若固件上报世界→传感器，则先共轭成传感器→世界。 |
-| `c.acceleration_scale / angular_velocity_scale` | 正数缩放系数，转换为m/s²和rad/s；取决于设备已保存输出单位。 |
+| `can` | 独占 Zephyr CAN 设备指针（禁止与 `motor::CanBus` 共用） |
+| `feedback_id` / `slave_id` | 默认 `0x11`（接收 ID）/ `1`（请求 ID） |
+| `mode` / `attitude` | `Mode::ActiveReport`（默认）或 `RequestReply`；`Attitude::Quaternion`（默认）或 `Euler` |
+| `reference` / `sensor_to_body` / `device_quaternion_is_world_to_sensor` | 默认 `{2, 1}`、单位四元数、`false`（若模块输出世界→传感器则置 `true` 自动共轭） |
+| `request_interval_us` / `response_timeout_us` / `recovery_retry_us` / `max_retries` | 默认 `1000 μs` / `50000 μs` / `100000 μs` / `2` |
 
-**返回 / 输出：** init/service：0成功或负errno；resetReference：0完成本地重置。
+**返回 / 输出：** `0` 成功或负 errno；`resetReference()` 在已知远端复位/清零后本地递增 `epoch` 并撤销旧姿态。
 
-**线程 / 时序：** 一个所有者调用；UART ISR只推进AsyncUart事件，不在ISR解析或算姿态。接收线程运行时不得外部直接resetReference。
+**线程 / 时序：** 单一所有者线程调用；CAN RX/TX 回调仅入队，解析与总线恢复均在 `service()` 中执行。
 
-**错误 / 边界：** -EINVAL：配置错误；-EALREADY：重复init；-EACCES：尚未初始化；-EAGAIN：无新帧/等待恢复；传输溢出丢掉半帧并记录transportGap；帧错误在diagnostics报告，当前 RS485 帧没有 CRC。
+**错误 / 边界：** 不可在 `ImuReceiver` 运行期间由外部线程调用 `resetReference()`；RX 溢出记录 `diagnostics.transport_gaps`。
 
-### 4. `ImuReceiver()` / `start()`
+### 4. `DmImuRs485Source` 与协议解析器
 
 ```cpp
-ImuReceiver::ImuReceiver(ImuSource &source, const Config &config, ImuHeater *heater = nullptr);
-int ImuReceiver::start()
+DmImuRs485Source::DmImuRs485Source(const device *uart,
+                                   communication::AsyncUart::DmaBuffers &dma,
+                                   const DmImuRs485Source::Config &c);
+int DmImuRs485Source::init() override;
+int DmImuRs485Source::service() override;
+Snapshot DmImuRs485Source::snapshot() const override;
+int DmImuRs485Source::resetReference();
 ```
 
-启动一个源的专有工作线程，在线程内部异步init并持续service；可选加热器与此线程同所有者。
+驱动 DM-IMU-L1 固件 `2.0.3.0` 的 24 字节无 CRC RS485 请求/应答协议，内置 `AsyncUart` 与 `DmImuRs485Parser`（默认 `reference = {2, 1}`、`response_timeout_us = 50000`、`max_retries = 2`、`acceleration_scale = 1`、`angular_velocity_scale = 1`）。收发器硬件须抑制本地 TX 回声。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `source` | 生命周期覆盖工作线程的输入源。 |
-| `config.poll_interval_us` | 轮询间隔，默认1000us；具体source决定真正采样频率。 |
-| `config.priority` | 合法抢占优先级；默认CONFIG_SKYWALKER_IMU_RX_PRIORITY。 |
-| `heater` | 可选长寿命加热器；由worker init/update管理。 |
-
-**返回 / 输出：** 0=worker已启动，不等于source初始化成功或姿态可用。
-
-**线程 / 时序：** 一次启动；无stop/restart或运行中销毁支持。不能再从别的线程调用source.init/service或heater.init/update/disable。
-
-**错误 / 边界：** -EINVAL：轮询/优先级无效；-ENOTSUP：加热器未编入；-EALREADY：已经start。
-
-### 5. Snapshot ImuReceiver::snapshot() const; ImuReceiver::Status ImuReceiver::status() const
+底层协议头 `dm_imu_protocol.hpp` 同时提供两个无 I/O 流式解析器：
 
 ```cpp
-Snapshot ImuReceiver::snapshot() const;
-ImuReceiver::Status ImuReceiver::status() const
-```
+int DmImuRs485Parser::init();
+int DmImuRs485Parser::encodeRead(std::uint8_t rid, std::uint8_t *out, std::size_t capacity) const;
+int DmImuRs485Parser::consume(const std::uint8_t *bytes, std::size_t size, core::TimeUs now, DmImuRs485Sink &sink);
+void DmImuRs485Parser::discardPartial();
+DmImuRs485Parser::Statistics DmImuRs485Parser::statistics() const;
 
-snapshot直接让source按读取时刻算freshness；status分别报告异步初始化、service以及heater错误/占空比。没有第二份样本缓存。
-
-**返回 / 输出：** 独立副本；init_complete/init_error 判断初始化结果；service_error保留最近非-EAGAIN返回。
-
-**线程 / 时序：** 允许多个读线程；snapshot与status彼此不是原子组合。
-
-**错误 / 边界：** start成功后立即读到Uninitialized属于正常；业务要等姿态字段新鲜且quality达到要求。
-
-### 6. `init()` / `publish()` / `snapshot()`
-
-```cpp
-int ImuState::init(uint32_t capabilities, core::OrientationReference reference);
-int ImuState::publish(const Update &update);
-Snapshot ImuState::snapshot() const
-```
-
-具体source共享的字段发布器，Update.updated_mask指示本次真正更新的字段；其余字段保留独立时间戳。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `capabilities` | Accel/Gyro/Orientation/Temperature能力位。 |
-| `reference` | 参考系身份和重置epoch；身份不同不能直接混用姿态。 |
-| `update` | 已转换为机体轴、SI单位的测量与更新位。 |
-
-**返回 / 输出：** init/publish返回0或负errno；snapshot按Freshness逐字段计算fresh_mask。
-
-**线程 / 时序：** 写者由source所有者串行；自旋锁保护多读者副本。
-
-**错误 / 边界：** 无效/非有限更新不应视作新测量；diagnostics.invalid_updates报告被拒绝内容。
-
-### 7. `init()` / `consume()` / `discardPartial()` 等接口
-
-```cpp
 int DmImuParser::init();
-int DmImuParser::consume(const uint8_t *bytes, size_t size, core::TimeUs now, DmImuSink &sink);
+int DmImuParser::consume(const std::uint8_t *bytes, std::size_t size, core::TimeUs now, DmImuSink &sink);
 void DmImuParser::discardPartial();
-Statistics DmImuParser::statistics() const
+DmImuParser::Statistics DmImuParser::statistics() const;
 ```
 
-主动帧字节组装、CRC与更新投递；consume(nullptr,0,now,sink)也可推进组装超时；传输缺口要discardPartial，避免拼接缺失帧。
+其中 `DmImuRs485Parser` 处理固件 2.x 的 24 字节应答帧，`DmImuParser` 保留用于 USB/旧版 23 字节带 CRC16 主动串口帧。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `bytes / size` | 任意分片，size=0允许空指针。 |
-| `now` | 当前单调时间us。 |
-| `sink` | 同线程接收解码Update的对象。 |
+**返回 / 输出：** `0` 或接受帧数 / 负 errno；UART 断流溢出时须调用 `discardPartial()` 防止拼接残帧。
 
-**返回 / 输出：** consume返回成功接受帧数或负errno；statistics返回计数。
+**线程 / 时序：** 所有者线程串行调用；`dma` 须为静态 `__nocache` 存储。
 
-**线程 / 时序：** 所有方法仅解析器所有者线程，无内部并发保证。
+**错误 / 边界：** 配置非法 `-EINVAL`，重复初始化 `-EALREADY`，未初始化 `-EACCES`，无新帧 `-EAGAIN`。
 
-**错误 / 边界：** CRC错误/无效帧/组装超时计数分别见Statistics；不执行配置写命令，不实现CAN。
-
-### 8. `init()` / `update()` / `disable()` 等接口
+### 5. `ImuReceiver`：`start()` / `snapshot()` / `status()`
 
 ```cpp
+ImuReceiver::ImuReceiver(ImuSource &source,
+                         const ImuReceiver::Config &config,
+                         ImuHeater *heater = nullptr);
+int ImuReceiver::start();
+Snapshot ImuReceiver::snapshot() const;
+ImuReceiver::Status ImuReceiver::status() const;
+```
+
+启动一个专属采集线程（栈 `CONFIG_SKYWALKER_IMU_RX_STACK_SIZE` 默认 `8192 B`，优先级默认 `CONFIG_SKYWALKER_IMU_RX_PRIORITY = 6`，正式双板应用设为 `2`；`poll_interval_us` 默认 `1000 μs`），在线程内异步执行可选 `heater->init()` 与 `source.init()`，并持续调用 `source.service()` 与 `heater->update()`。
+
+**返回 / 输出：** `start()` 返回 `0` 仅表示工作线程已创建，不代表传感器已就绪；异步初始化与运行状态通过 `status()`（`started`、`init_complete`、`init_error`、`service_error`、`heater_*`）观测；`snapshot()` 直接委托 `source_.snapshot()` 按当前时刻算新鲜度，不引入二次缓存。
+
+**线程 / 时序：** 仅可启动一次，不支持停止、重启或销毁；启动后禁止任何其他线程再调用 `source.init()/service()` 或 `heater.init()/update()/disable()`。
+
+**错误 / 边界：** 轮询或优先级非法 `-EINVAL`；传入 `heater` 但未编译 `CONFIG_SKYWALKER_IMU_HEATER` 返回 `-ENOTSUP`；重复启动 `-EALREADY`。
+
+### 6. `ImuState`
+
+```cpp
+explicit ImuState::ImuState(const Freshness &f);
+int ImuState::init(std::uint32_t capabilities, core::OrientationReference reference);
+int ImuState::publish(const Update &update);
+Snapshot ImuState::snapshot() const;
+void ImuState::error(int code, bool io = false);
+void ImuState::estimatorDiagnostics(const EstimatorDiagnostics &diag);
+void ImuState::transportGap();
+void ImuState::setState(State state);
+void ImuState::resetOrientation(core::OrientationReference reference,
+                                AttitudeQuality quality = AttitudeQuality::Initializing);
+```
+
+各后端复用的字段快照发布器：`Update::updated_mask` 按位（`Accel` / `Gyro` / `Orientation` / `Temperature` / `PlanarYaw`）声明本轮更新字段，未更新字段保持原有值与时间戳；`resetOrientation()` 推进参考代次并撤销旧姿态，但不清零独立 `planar_yaw`。
+
+**返回 / 输出：** `0` 或负 errno；被拒绝的非有限/非法更新累计到 `diagnostics.invalid_updates`。
+
+**线程 / 时序：** 写操作由所属 `ImuSource` 单线程串行调用；读操作自旋锁保护支持多读者。
+
+**错误 / 边界：** `snapshot()` 每次调用按读取时刻独立计算五类字段的 `fresh_mask`。
+
+### 7. `ImuHeater`
+
+```cpp
+explicit ImuHeater::ImuHeater(const ImuHeater::Config &c);
 int ImuHeater::init();
 int ImuHeater::update(const core::Measurement<float> &temperature, core::TimeUs now);
 int ImuHeater::disable();
-ImuHeater::Snapshot ImuHeater::snapshot() const
+ImuHeater::Snapshot ImuHeater::snapshot() const;
 ```
 
-独立温控PID与PWM安全管理。init明确写0占空比；温度过期、超上限或无效时尝试关闭；snapshot分别保留原因和关闭操作错误。
+独立 PWM 恒温控制与超温/过期保护：`init()` 显式写出 `0` 占空比；默认目标 `50 °C`、上限 `65 °C`、温度超时 `200 ms`、控制周期 `100 ms`、PID 输出 `[0, 1]`。当温度过期、超限或非有限时立即尝试关闭 PWM，并在 `Snapshot{duty, last_error, disable_error}` 中分别记录触发原因与关断硬件操作错误。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `temperature` | 带有效性与时间戳的摄氏温度。 |
-| `now` | 单调时间us；不允许倒退。 |
-| `Config` | PWM设备/周期，目标默认50°C、最大65°C，温度超时200ms、控制周期100ms，输出PID限幅0–1。 |
+**返回 / 输出：** `0` 成功；未到控制周期返回 `-EAGAIN`；故障时返回负 errno（`-ESTALE` / `-ERANGE` / `-ENODEV` / 底层 PWM 错误）。
 
-**返回 / 输出：** 0成功；update -EAGAIN未到周期；其他负errno为错误。
+**线程 / 时序：** 单所有者调用 `init()` / `update()` / `disable()`（挂载至 `ImuReceiver` 后全权由其工作线程驱动）；`snapshot()` 支持多读者。
 
-**线程 / 时序：** 一个线程拥有init/update/disable；snapshot多读者。已附加ImuReceiver后全部控制由worker处理。
-
-**错误 / 边界：** -EACCES：未init；-EALREADY：重复init；-EINVAL/-ENODEV：配置/设备错；-ESTALE：过期/时间倒退；-ERANGE：≥最大温度、低于-40或非有限；PWM关断失败会返回底层错误并保留disable_error。
+**错误 / 边界：** 停机确认须检查 `disable_error == 0`，仅软件占空比归零不代表 PWM 寄存器写入成功。
 
 ## 调用示例
 
-### 板载BMI088 + EKF：异步采集，业务只读快照
+### 板载 BMI088 + EKF 异步采集与快照消费
 
 ```cpp
+#include <core/attitude.hpp>
 #include <drivers/imu/bmi088_imu.hpp>
 #include <drivers/imu/imu_receiver.hpp>
-#include <core/attitude.hpp>
 #include <zephyr/kernel.h>
-#include <zephyr/sys/printk.h>
-#include <cerrno>
+
 namespace imu = skywalker::imu;
 
-int main() {
-  static skywalker::control::QuaternionEkf ekf{
-      skywalker::control::QuaternionEkf::Config{}};
-  static imu::Bmi088Imu source{
-      DEVICE_DT_GET(DT_ALIAS(accel0)), DEVICE_DT_GET(DT_ALIAS(gyro0)),
-      imu::Bmi088Imu::Config{.reference={1,1}, .sensor_to_body={}}, &ekf};
-  static imu::ImuReceiver receiver{
-      source, imu::ImuReceiver::Config{.poll_interval_us=500, .priority=5}};
-  const int r = receiver.start();
-  if (r < 0) return r;
-  // start只启动线程；init与静止初始化由worker完成。
-  for (;;) {
-    const auto s = receiver.snapshot();
-    const auto diagnostic = receiver.status();
-    if (diagnostic.init_complete && diagnostic.init_error < 0)
-      return diagnostic.init_error;
-    if ((s.fresh_mask & imu::Orientation) &&
-        s.sample.attitude_quality == imu::AttitudeQuality::Tracking) {
-      const auto e = skywalker::core::euler(s.sample.orientation.value);
-      printk("roll=%d pitch=%d mrad\n", int(e.roll*1000), int(e.pitch*1000));
+static skywalker::control::QuaternionEkf ekf{
+    skywalker::control::QuaternionEkf::Config{.adapt_gyro_bias = false, .fading_factor = 1.0002f}};
+static imu::Bmi088Imu source{
+    DEVICE_DT_GET(DT_ALIAS(accel0)),
+    DEVICE_DT_GET(DT_ALIAS(gyro0)),
+    imu::Bmi088Imu::Config{.sample_period_us = 1000,
+                           .reference = {1, 1},
+                           .sensor_to_body = {},
+                           .planar_yaw_enabled = true},
+    &ekf};
+static imu::ImuReceiver receiver{source, imu::ImuReceiver::Config{.poll_interval_us = 500, .priority = 2}};
+
+void pollImu() {
+    if (receiver.start() < 0)
+        return;
+    for (;;) {
+        const auto s = receiver.snapshot();
+        const auto st = receiver.status();
+        if (st.init_complete && st.init_error < 0)
+            return;
+        if ((s.fresh_mask & imu::Orientation) &&
+            s.sample.attitude_quality == imu::AttitudeQuality::Tracking) {
+            const auto e = skywalker::core::euler(s.sample.orientation.value);
+            (void)e;
+        }
+        k_msleep(20);
     }
-    k_msleep(20);
-  }
 }
 ```
 
-安装旋转的单位四元数仅适用于传感器轴与机体轴一致；reference={1,1}是示例身份。启用IMU/BMI088/RECEIVER、ATTITUDE_EKF、SENSOR/BMI08X、FPU/FPU_SHARING以及CPP。初始化需稳定静止；加速度仅能校正倾斜，yaw会漂移。完整RS485+加热例见dual_imu样例。
-
 ## 调用顺序
 
-1. 构造输入源、可选EKF和heater；UART DMA、所有对象长期存活。
-2. 调用receiver.start；worker负责heater.init和source.init，应用通过status等异步结果。
-3. 单一worker周期service，source将各字段独立发布；姿态初始化阶段不可直接控制云台。
-4. 控制/遥测线程只snapshot并检查fresh_mask、参考身份/epoch和姿态质量。
-5. 温度过期或错误由同一worker关闭heater；源失败与加热关闭失败分别诊断。
-6. 设备复位或参考变化必须撤销旧姿态并更新epoch；没有通用自动双IMU融合/切换逻辑。
+1. 静态构造 `ImuSource`（以及可选 `QuaternionEkf`、`ImuHeater`、RS485 `__nocache` DMA 缓冲）与 `ImuReceiver`。
+2. 调用 `receiver.start()` 启动后台线程，通过 `status().init_complete` 与 `init_error` 观测异步初始化结果。
+3. 业务与控制线程仅调用 `receiver.snapshot()`，按字段检查 `fresh_mask`、`reference`（`frame_id` / `epoch`）与 `attitude_quality`。
+4. 外置 IMU 已知复位或重新标定后，由所有者在受控时机调用 `resetReference()` 递增 `epoch` 通知下游重置姿态目标。
 
 ## 配置与使用边界
 
 | 配置项 | 作用与前提 |
 | --- | --- |
-| `CONFIG_SKYWALKER_IMU / BMI088 / RECEIVER` | 基础、板载传感器源、独立采集线程分别按需开启。 |
-| `CONFIG_SKYWALKER_ATTITUDE_EKF` | 为BMI088生成姿态；不依赖线性Kalman或Matrix库。 |
-| `CONFIG_SKYWALKER_IMU_DM_RS485` | 依赖 UART_TRANSPORT，使用固件 2.x 请求应答协议；设备地址与速率需工具配置。 |
-| `CONFIG_SKYWALKER_IMU_HEATER` | 需PWM，选择控制算法库；控制与source独立，但可由同一receiver持有。 |
-| `Freshness` | 默认加速度/角速度/姿态20ms、温度1s；heater自己另外要求温度200ms内新鲜。 |
-| `RX_STACK_SIZE / RX_PRIORITY` | 默认8192字节/优先级6；每个receiver独立线程，涉及浮点时按FPU配置分配寄存器上下文。 |
+| `CONFIG_SKYWALKER_IMU` / `IMU_BMI088` / `IMU_RECEIVER` | 基础快照、BMI088 后端、独立接收线程（默认栈 8192 B、优先级 6） |
+| `CONFIG_SKYWALKER_IMU_DM_CAN` / `DM_CAN_PASSIVE` | 外置 DM-IMU-L1 CAN 后端（默认主动上报、`slave_id=0x1`、`feedback_id=0x11`），须独占 CAN |
+| `CONFIG_SKYWALKER_IMU_DM_RS485` | 外置 DM-IMU-L1 RS485 后端，依赖 `SKYWALKER_UART_TRANSPORT` 与 `__nocache` DMA |
+| `CONFIG_SKYWALKER_IMU_HEATER` | 独立 PWM 温控保护，依赖 `CONFIG_PWM` 并自动选择 `SKYWALKER_LIB_CONTROL` |
 
-- `DmImuCanSource(const Config &)` 已实现 `init/service/snapshot/resetReference`；开启 `CONFIG_SKYWALKER_IMU_DM_CAN`，默认主动接收，可选请求应答，需独占 CAN 控制器。完整协议与配置见 [CAN 驱动说明](../modules/drivers/imu.md#dm-imu-l1-can)。
-- 两颗IMU不代表已融合。reference身份与epoch必须匹配消费者约定，不能随意相减不同零点的yaw。
-- fresh_mask按字段变化；Running但Orientation不新鲜时不能使用上次四元数继续控制。
-- ImuReceiver没有stop或析构协议，main栈上的短寿命对象不可交给它。
-- H7的RS485 DMA缓冲需要__nocache和CONFIG_NOCACHE_MEMORY；避免CPU缓存看到旧字节。
-- 加热停机要看disable_error；软件目标占空比0并不自动证明PWM外设写入成功。
+- 双 IMU 并存不代表自动融合；不同 `reference.frame_id` 或不同 `epoch` 的姿态四元数禁止直接相减。
+- `State::Running` 时若 `fresh_mask & Orientation` 为 0，禁止复用过期四元数驱动云台。
+- `ImuReceiver` 无 `stop()` 或析构支持，严禁把栈上局部对象传给接收器。
 
 ## 正文与源码
 
-- [IMU Markdown](../modules/drivers/imu.md)
-- [双IMU台架](../../samples/imu/dual_imu/README.md)
-
-- [统一测量类型](../../include/drivers/imu/imu_types.hpp)
-- [输入源接口](../../include/drivers/imu/imu.hpp)
-- [接收线程API](../../include/drivers/imu/imu_receiver.hpp)
-- [BMI088输入](../../drivers/imu/bmi088_imu.cpp)
-- [RS485输入](../../drivers/imu/dm_imu_rs485.cpp)
-- [CAN输入](../../drivers/imu/dm_imu_can.cpp)
-- [加热保护](../../drivers/imu/imu_heater.cpp)
-- [双IMU样例](../../samples/imu/dual_imu/src/main.cpp)
+- [IMU 驱动模块说明](../modules/drivers/imu.md) · [DM-IMU-L1 CAN 配置](../modules/drivers/imu.md#dm-imu-l1-can) · [双 IMU 台架说明](../../samples/imu/dual_imu/README.md)
+- [imu.hpp](../../include/drivers/imu/imu.hpp) · [imu_types.hpp](../../include/drivers/imu/imu_types.hpp) · [imu_state.hpp](../../include/drivers/imu/imu_state.hpp) · [imu_receiver.hpp](../../include/drivers/imu/imu_receiver.hpp)
+- [bmi088_imu.hpp](../../include/drivers/imu/bmi088_imu.hpp) · [dm_imu_can.hpp](../../include/drivers/imu/dm_imu_can.hpp) · [dm_imu_rs485.hpp](../../include/drivers/imu/dm_imu_rs485.hpp) · [dm_imu_protocol.hpp](../../include/drivers/imu/dm_imu_protocol.hpp) · [imu_heater.hpp](../../include/drivers/imu/imu_heater.hpp)
+- [bmi088_imu.cpp](../../drivers/imu/bmi088_imu.cpp) · [dm_imu_can.cpp](../../drivers/imu/dm_imu_can.cpp) · [dm_imu_rs485.cpp](../../drivers/imu/dm_imu_rs485.cpp) · [imu_heater.cpp](../../drivers/imu/imu_heater.cpp)
+- [双 IMU 样例](../../samples/imu/dual_imu/src/main.cpp)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)

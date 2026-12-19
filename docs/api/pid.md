@@ -1,304 +1,285 @@
 # PID、前馈、斜坡与角度工具：接口与调用参考
 
-源码核对基线：`dd3f673`（2026-11-15）。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
+> **定位**：无堆分配、无硬件 I/O 的纯 C 控制算法库，覆盖 PID、多模型前馈、斜坡限速、角度展开与串级速度/位置环算子。  
+> **头文件 / 命名空间**：`include/control/{pid,feedforward,feedforward_pid,slew_rate_limiter,angle,motor_velocity,motor_position}.h` · C API（`extern "C"`）  
+> **Kconfig / 线程边界**：`CONFIG_SKYWALKER_LIB_CONTROL`；无全局可变状态，无内部锁，调用方为每个控制环持有独立 `state` 并单线程串行推进。  
+> **核心单位与约定**：角度 `rad`、角速度 `rad/s`、角加速度 `rad/s²`、采样周期 `dt_s` 为秒；PID `integral_min/max` 限制的是 **乘过 `ki` 后的 I 项输出**，D 项作用于测量变化率（无设定值微分冲击）。
 
-无I/O的纯控制计算，明确单位、采样间隔、积分限制与失败语义。
-
-**接入状态：已有代码。** 纯算法已由MotorControl、IMU加热与台架样例复用；可接入上车控制。增益和限幅仍是设备/机构相关参数，现有样例数值不代表整车调参完成。
+**接入状态：已有代码。** 纯 C 控制算子已被 `VelocityMotor` / `PositionMotor`、`ImuHeater`、舵轮控制及台架样例复用；实际增益与限幅随车型机构标定。
 
 ## 职责与关联
 
-PID算反馈校正，前馈按参考运动估算需要的输出；斜坡限制目标变化率，角度工具解决±π跳变；C速度/位置环把这些算子串起来。硬件权限、反馈时效和CAN由上层封装处理。
+`pid` 计算抗饱和反馈校正，`feedforward` 按参考运动估算偏置/摩擦/速度/加速度/重力前馈（含查表重力模型与静摩擦斜坡过渡），`feedforward_pid` 在统一总输出限幅下联合抗饱和，`slew_rate_limiter` 约束目标变化率，`angle` 处理 `±π` 跳变，`motor_velocity` / `motor_position` 将上述算子组合为单轴纯数学速度环与串级位置环。
 
-输入 / 依赖：直接对接底层设备或算法。
+输入 / 依赖：直接对接调用方数值与物理模型，不依赖 Zephyr 设备树或外设驱动。
 
-消费者：[IMU：独立采集、姿态与加热](imu.md)、[VelocityMotor / PositionMotor 硬件闭环](motor-control.md)、[舵轮底盘与功率缩放](chassis.md)
+消费者：[VelocityMotor / PositionMotor 硬件闭环](motor-control.md)、[IMU：独立采集、姿态与加热](imu.md)、[舵轮底盘与功率缩放](chassis.md)
 
 ## 接口契约
 
-### 1. int control_pid_validate(const control_pid_config *config)
+### 1. `control_pid_validate()` / `control_pid_reset()` / `control_pid_step()`
 
-```cpp
-int control_pid_validate(const control_pid_config *config)
+```c
+int control_pid_validate(const control_pid_config *config);
+int control_pid_reset(control_pid_state *state, float current_measurement);
+int control_pid_step(control_pid_state *state,
+                     const control_pid_config *config,
+                     const control_pid_input *input,
+                     control_pid_result *result);
 ```
 
-验证有限参数、非负增益/死区/微分时间常数、积分/输出上下限与dt范围。积分上下限限制的是Ki乘过之后的I项输出。
+执行一次带测量微分（可选一阶低通 `derivative_tau_s`）与条件积分抗饱和的 PID 计算。当输出饱和且误差继续推向饱和侧，或 `input->freeze_integrator == true` 时冻结积分。
 
-| 参数 | 含义与边界 |
+| 参数 / 字段 | 含义与边界 |
 | --- | --- |
-| `config` | kp/ki/kd；derivative_tau_s；integral_min/max；output_min/max；deadband；dt_min_s/max_s。 |
+| `config` | `kp` / `ki` / `kd`、`derivative_tau_s`、`integral_min/max`、`output_min/max`、`deadband`、`dt_min_s/max_s`（`dt_min_s > 0`） |
+| `state` | 每环独立状态；`reset()` 清零积分与滤波导数并记录 `current_measurement` |
+| `input` | `setpoint`、`measurement`（同单位）、真实间隔 `dt_s`、`freeze_integrator` |
+| `result` | `error`、`effective_error`、`p` / `i` / `d`、`feedback_unsaturated`、`total_unsaturated`、`output`、`saturated` |
 
-**返回 / 输出：** 0合法，-EINVAL不合法。
+**返回 / 输出：** `0` 成功；失败时保持原 `state` 与 `result` 不变。
 
-**线程 / 时序：** 无I/O、无共享状态，任意线程。
+**线程 / 时序：** 纯计算，单实例单所有者串行调用。
 
-**错误 / 边界：** -EINVAL：空指针、非有限数、负增益或范围不合法；dt_min必须>0。
+**错误 / 边界：** `-EINVAL` 表示空指针、非有限值、负增益或上下限逆序；`-ERANGE` 表示 `dt_s` 超出 `[dt_min_s, dt_max_s]`、积分越界或运算溢出。
 
-### 2. int control_pid_reset(control_pid_state *state, float current_measurement)
+### 2. `control_feedforward_validate()` / `control_feedforward_calculate()`
 
-```cpp
-int control_pid_reset(control_pid_state *state, float current_measurement)
-```
-
-把I项清0、测量历史设为当前值、微分速率清0；避免重新开始时旧积分和导数冲击。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `state` | 每个控制环独有的状态。 |
-| `current_measurement` | 当前测量，与后续measurement同单位。 |
-
-**返回 / 输出：** 0成功，-EINVAL失败。
-
-**线程 / 时序：** 由同一算法所有者串行调用；不带锁。
-
-**错误 / 边界：** 失败不写state；正积分下限的配置须自行保证初始I=0也落在范围内。
-
-### 3. `control_pid_step()`
-
-```cpp
-int control_pid_step(control_pid_state *state, const control_pid_config *config, const control_pid_input *input, control_pid_result *result)
-```
-
-一次PID。P使用误差，D使用负的测量变化率并可低通；输出饱和且误差继续推向饱和时冻结I，支持显式freeze_integrator。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `state` | 上次状态；首次未initialized会就地初始化测量历史。 |
-| `input.setpoint / measurement` | 参考/测量，单位相同。 |
-| `input.dt_s` | 真实采样间隔秒，必须落在配置范围。 |
-| `input.freeze_integrator` | true保留I项，仍计算P/D。 |
-| `result` | error/effective_error、p/i/d、未限幅输出、最终output与saturated。 |
-
-**返回 / 输出：** 0成功；仅成功时更新state/result，失败保持调用者原值。
-
-**线程 / 时序：** 单实例单所有者纯计算，无CAN/驱动操作。
-
-**错误 / 边界：** -EINVAL：空指针/非有限输入或配置；-ERANGE：dt越界、积分状态越界或计算溢出。调用方必须处理失败并停止使用本周期旧result。
-
-### 4. `control_feedforward_validate()` / `control_feedforward_calculate()`
-
-```cpp
+```c
 int control_feedforward_validate(const control_feedforward_config *config);
-int control_feedforward_calculate(const control_feedforward_config *config, const control_feedforward_reference *reference, float *output)
+int control_feedforward_calculate(const control_feedforward_config *config,
+                                  const control_feedforward_reference *reference,
+                                  float *output);
 ```
 
-计算偏置、静摩擦方向项、速度项、加速度项与可选sin/cos重力项的总和。优先由速度参考确定静摩擦方向，速度近零时再看加速度。
+计算偏置、静摩擦、速度、加速度及重力前馈总和。重力模型支持 `CONTROL_GRAVITY_NONE`、`CONTROL_GRAVITY_SIN`、`CONTROL_GRAVITY_COS` 与分段线性查表 `CONTROL_GRAVITY_TABLE`；静摩擦支持以 `static_friction_ramp_rad_s` 线性斜坡平滑过渡（为 `0` 时沿用 `velocity_epsilon` / `acceleration_epsilon` 方向阈值判定）。
 
-| 参数 | 含义与边界 |
+| 参数 / 字段 | 含义与边界 |
 | --- | --- |
-| `config` | k_bias/static/velocity/acceleration/gravity，方向判定阈值velocity_epsilon/acceleration_epsilon，gravity_model。 |
-| `reference` | position_ref_rad、velocity_ref、acceleration_ref。 |
-| `output` | 输出物理单位由全部系数共同决定，需与PID输出一致。 |
+| `config` | `k_bias` / `k_static` / `k_velocity` / `k_acceleration` / `k_gravity`、`velocity_epsilon` / `acceleration_epsilon`、`gravity_model`、`gravity_angle_offset_rad`、`gravity_table` / `gravity_table_count`（`control_gravity_point{angle_rad, torque}`）、`static_friction_ramp_rad_s` |
+| `reference` | `position_ref_rad`、`velocity_ref`、`acceleration_ref` |
+| `output` | 前馈输出（未限幅），物理单位须与配套 PID 输出一致 |
 
-**返回 / 输出：** 0成功，输出不自动限幅；失败不写output。
+**返回 / 输出：** `0` 成功；失败不修改 `*output`。
 
-**线程 / 时序：** 无状态纯函数。
+**线程 / 时序：** 无状态纯函数，可任意线程调用。
 
-**错误 / 边界：** -EINVAL：指针/非有限值/负阈值/无效gravity_model；-ERANGE：计算溢出。
+**错误 / 边界：** `-EINVAL` 表示空指针、非有限值、负阈值、无效 `gravity_model` 或不合法查表；`-ERANGE` 表示浮点溢出。
 
-### 5. `control_feedforward_pid_validate()` / `control_feedforward_pid_reset()` / `control_feedforward_pid_step()`
+### 3. `control_feedforward_pid_validate()` / `reset()` / `step()`
 
-```cpp
+```c
 int control_feedforward_pid_validate(const control_feedforward_pid_config *config);
 int control_feedforward_pid_reset(control_feedforward_pid_state *state, float current_measurement);
-int control_feedforward_pid_step(control_feedforward_pid_state *state, const control_feedforward_pid_config *config, const control_feedforward_pid_input *input, control_feedforward_pid_result *result)
+int control_feedforward_pid_step(control_feedforward_pid_state *state,
+                                 const control_feedforward_pid_config *config,
+                                 const control_feedforward_pid_input *input,
+                                 control_feedforward_pid_result *result);
 ```
 
-先算前馈，再在PID内部合成和限幅；抗积分饱和考虑PID+前馈总量，而不是先限PID再另加前馈。
+先计算前馈，再在 PID 内部合成 `feedback + feedforward` 并做统一总输出限幅，抗积分饱和按总输出饱和状态判断，避免前馈与积分叠加导致额外超调。
 
 | 参数 | 含义与边界 |
 | --- | --- |
-| `config` | feedback PID配置与feedforward配置。 |
-| `state` | PID历史。 |
-| `input` | feedback测量/目标/dt + reference位置/速度/加速度。 |
-| `result` | 反馈项细节、feedforward和总output。 |
+| `config` | `feedback`（`control_pid_config`）+ `feedforward`（`control_feedforward_config`） |
+| `input` | `feedback`（`control_pid_input`）+ `reference`（`control_feedforward_reference`） |
+| `result` | `feedback` 细节、`feedforward` 分量与最终限幅后 `output` |
 
-**返回 / 输出：** 0成功；step失败不修改state/result。
+**返回 / 输出：** `0` 成功；失败时原子保持原 `state` 与 `result`。
 
 **线程 / 时序：** 单所有者纯计算。
 
-**错误 / 边界：** 透传PID/前馈的-EINVAL/-ERANGE；每种量纲的系数须按输出单位配套。
+**错误 / 边界：** 透传 PID 与前馈的 `-EINVAL` / `-ERANGE`。
 
-### 6. `control_slew_rate_validate()` / `control_slew_rate_reset()` / `control_slew_rate_step()`
+### 4. `control_slew_rate_validate()` / `reset()` / `step()`
 
-```cpp
+```c
 int control_slew_rate_validate(const control_slew_rate_config *config);
 int control_slew_rate_reset(control_slew_rate_state *state, float current_value);
-int control_slew_rate_step(control_slew_rate_state *state, const control_slew_rate_config *config, float requested_value, float dt_s, float *limited_value, float *limited_rate)
+int control_slew_rate_step(control_slew_rate_state *state,
+                           const control_slew_rate_config *config,
+                           float requested_value,
+                           float dt_s,
+                           float *limited_value,
+                           float *limited_rate);
 ```
 
-斜坡限制每周期目标变化，输出限制后的值和真实变化率。上升/下降按数值方向选择，不是按速度绝对值变大/变小选择。
+限制目标值的单步变化率，并输出限幅后的目标值及实际变化率（每秒）。上升/下降按**数值增减方向**判定（例如 `-2 → -5` 为数值下降，使用 `falling_rate_per_s`）。
 
 | 参数 | 含义与边界 |
 | --- | --- |
-| `config` | rising_rate_per_s / falling_rate_per_s为非负变化率。 |
-| `state / current_value` | 上次限制目标；step之前须reset。 |
-| `requested_value / dt_s` | 本周期目标和正的秒间隔。 |
-| `limited_value / limited_rate` | 限制值和每秒实际变化。 |
+| `config` | 非负的 `rising_rate_per_s` 与 `falling_rate_per_s`（为 `0` 表示该方向不允许变化） |
+| `state` | 独立斜坡状态；首次 `step()` 前必须 `reset()` |
+| `requested_value` / `dt_s` | 请求目标与正周期秒 |
+| `limited_value` / `limited_rate` | 输出限幅值与实际斜率 |
 
-**返回 / 输出：** 0成功；失败不修改状态/输出。
+**返回 / 输出：** `0` 成功；失败不写状态与输出。
 
-**线程 / 时序：** 每个目标一份独立state。
+**线程 / 时序：** 每个目标轴持有独立 `state`。
 
-**错误 / 边界：** -EACCES：未reset；-EINVAL：空指针/非有限值/负配置；-ERANGE：dt≤0或计算溢出。率=0表示该方向不变化。
+**错误 / 边界：** 未 `reset()` 返回 `-EACCES`；空指针/非有限/负斜率 `-EINVAL`；`dt_s ≤ 0` 或溢出 `-ERANGE`。
 
-### 7. `control_angle_unwrap_reset()` / `control_angle_unwrap_step()`
+### 5. `control_angle_unwrap_*()` / `control_shortest_angle_error()` / `control_angle_nearest_continuous_target()`
 
-```cpp
+```c
 int control_angle_unwrap_reset(control_angle_unwrapper *state, float wrapped_rad);
-int control_angle_unwrap_step(control_angle_unwrapper *state, float wrapped_rad, float *continuous_rad)
-```
-
-把每次单圈角度展开成连续角度；增量选[-π,π)的最短方向，要求相邻真实运动少于半圈。
-
-| 参数 | 含义与边界 |
-| --- | --- |
-| `state` | 独立展开历史，先reset。 |
-| `wrapped_rad` | 单圈角度rad，函数规范化到[-π,π)。 |
-| `continuous_rad` | 累计连续角度输出。 |
-
-**返回 / 输出：** 0成功，失败不更新。
-
-**线程 / 时序：** 单所有者，适用于按时间有序的角度样本。
-
-**错误 / 边界：** -EACCES：未初始化；-EINVAL：指针/非有限数；-ERANGE：运算溢出。不能恢复丢帧期间未知圈数。
-
-### 8. `control_shortest_angle_error()` / `control_angle_nearest_continuous_target()`
-
-```cpp
+int control_angle_unwrap_step(control_angle_unwrapper *state, float wrapped_rad, float *continuous_rad);
 int control_shortest_angle_error(float target_rad, float measurement_rad, float *error_rad);
-int control_angle_nearest_continuous_target(float requested_absolute_rad, float measured_absolute_rad, float measured_continuous_rad, float *continuous_target_rad)
+int control_angle_nearest_continuous_target(float requested_absolute_rad,
+                                            float measured_absolute_rad,
+                                            float measured_continuous_rad,
+                                            float *continuous_target_rad);
 ```
 
-前者算最短角度误差，后者把单圈绝对目标映射到当前连续坐标中最近的一圈。恰好+π会规范化成-π。
+- `unwrap_reset/step` 将单圈角度按 `[-π, π)` 最短增量展开为连续角，要求相邻两样本间真实位移 `< π`。
+- `shortest_angle_error` 返回规范化到 `[-π, π)` 的最短角差（`+π` 映射为 `-π`）。
+- `nearest_continuous_target` 将绝对单圈目标映射到距离当前连续角最近的等效多圈目标。
 
-| 参数 | 含义与边界 |
-| --- | --- |
-| `target_rad / requested_absolute_rad` | 绝对单圈目标，rad。 |
-| `measurement_rad / measured_absolute_rad` | 同一固定零点的单圈测量。 |
-| `measured_continuous_rad` | 当前连续位置。 |
-| `error_rad / continuous_target_rad` | 误差或最近的连续目标。 |
+**返回 / 输出：** `0` 成功；失败不改输出。
 
-**返回 / 输出：** 0成功。
+**线程 / 时序：** `unwrapper` 单所有者有序消费；其余两函数无状态纯调用。
 
-**线程 / 时序：** 无历史纯调用。
+**错误 / 边界：** 未初始化 `-EACCES`；空指针/非有限 `-EINVAL`；溢出 `-ERANGE`。展开器无法恢复丢帧期间超过半圈的未知圈数。
 
-**错误 / 边界：** -EINVAL：非有限/空输出；-ERANGE：差值或加法溢出。绝对测量与连续测量必须来自同一电机参考。
+### 6. `control_motor_velocity_*()` 与 `control_motor_velocity_step_scaled()`
 
-### 9. `control_motor_velocity_validate()` / `control_motor_velocity_reset()` / `control_motor_velocity_step()`
-
-```cpp
+```c
 int control_motor_velocity_validate(const control_motor_velocity_config *config);
-int control_motor_velocity_reset(control_motor_velocity_state *state, float measured_velocity_rad_s, float initial_reference_rad_s);
-int control_motor_velocity_step(control_motor_velocity_state *state, const control_motor_velocity_config *config, const control_motor_velocity_input *input, control_motor_velocity_output *output)
+int control_motor_velocity_reset(control_motor_velocity_state *state,
+                                 float measured_velocity_rad_s,
+                                 float initial_reference_rad_s);
+int control_motor_velocity_step(control_motor_velocity_state *state,
+                                const control_motor_velocity_config *config,
+                                const control_motor_velocity_input *input,
+                                control_motor_velocity_output *output);
+int control_motor_velocity_step_scaled(control_motor_velocity_state *state,
+                                       const control_motor_velocity_config *config,
+                                       const control_motor_velocity_input *input,
+                                       float reference_scale,
+                                       control_motor_velocity_output *output);
 ```
 
-纯速度环串联测量低通、目标斜坡、软死区、前馈PID和执行量限幅。它不检查电机在线或发送CAN。
+纯数学速度环：依次串联测量一阶低通（`measurement_filter_tau_s`）、目标斜坡（`reference_slew`）、软死区（`soft_deadband_rad_s`）、前馈 PID（`regulator`）与执行量限幅（`effort_abs_max`）。
+
+`control_motor_velocity_step_scaled()` 专用于舵轮余弦补偿（`cos³` 缩速）：先对名义速度做斜坡，再将 PID 参考乘以 `reference_scale`；`reference_scale == 0` 表示零速闭环保持，而非电机失能。
 
 | 参数 | 含义与边界 |
 | --- | --- |
-| `config` | regulator、reference_slew、measurement_filter_tau_s、soft_deadband_rad_s、目标速度与执行量上限。 |
-| `state` | 每个电机独立状态，先reset。 |
-| `input` | 目标/测量rad/s、前馈位置rad、dt秒、积分冻结标志。 |
-| `output` | 限制目标、加速度、滤波速度、误差、调节器分量与effort_command。 |
+| `config` | `regulator`、`reference_slew`、`measurement_filter_tau_s`、`soft_deadband_rad_s`、`requested_velocity_abs_max_rad_s`、`effort_abs_max` |
+| `input` | `requested_velocity_rad_s`、`measured_velocity_rad_s`、`position_reference_rad`、`dt_s`、`freeze_integrator` |
+| `output` | `velocity_reference_rad_s`、`acceleration_reference_rad_s2`、`filtered_velocity_rad_s`、`velocity_error_rad_s`、`regulator`、`effort_command` |
 
-**返回 / 输出：** 0成功；失败保持state/output。
+**返回 / 输出：** `0` 成功；失败时原子保持原 `state` 与 `output`。
 
-**线程 / 时序：** 控制所有者纯计算。
+**线程 / 时序：** 单所有者纯计算；不涉及电机在线或 CAN I/O。
 
-**错误 / 边界：** -EACCES：没reset；-EINVAL：配置/非有限值；-ERANGE：目标/dt超限或数值异常。effort单位由调用者决定。
+**错误 / 边界：** 未 `reset()` 返回 `-EACCES`；配置/参数非法 `-EINVAL`；目标或 `dt_s` 越界 `-ERANGE`。
 
-### 10. `control_motor_position_validate()` / `control_motor_position_reset()` / `control_motor_position_step()`
+### 7. `control_motor_position_*()`
 
-```cpp
+```c
 int control_motor_position_validate(const control_motor_position_config *config);
-int control_motor_position_reset(control_motor_position_state *state, const control_motor_position_config *config, float measured_position_rad, float measured_velocity_rad_s);
-int control_motor_position_step(control_motor_position_state *state, const control_motor_position_config *config, const control_motor_position_input *input, control_motor_position_output *output)
+int control_motor_position_reset(control_motor_position_state *state,
+                                 const control_motor_position_config *config,
+                                 float measured_position_rad,
+                                 float measured_velocity_rad_s);
+int control_motor_position_step(control_motor_position_state *state,
+                                const control_motor_position_config *config,
+                                const control_motor_position_input *input,
+                                control_motor_position_output *output);
 ```
 
-串级位置环：外环位置PID给速度参考，内环速度控制给执行量。当前位置环I项冻结；不会因配置ki而持续积累位置积分。
+串级位置环：外环位置 PID 输出速度请求，叠加可选轨迹参考速度前馈后经统一限幅送入内环速度控制，并可选叠加轨迹加速度 effort 前馈。位置外环内部冻结 I 项，不随位置误差持续累积位置积分。
 
-| 参数 | 含义与边界 |
+| 参数 / 字段 | 含义与边界 |
 | --- | --- |
-| `config` | position外环PID + velocity内环；外环输出范围不能超过内环最大目标速度。可选 `velocity_feedforward_gain` 把参考速度加进速度请求，`acceleration_effort_gain` 提供加速度力矩/电流前馈，零值保持旧行为。 |
-| `state` | 先reset的外环/内环历史。 |
-| `input` | 连续目标/位置rad、测量rad/s、dt；`has_position_reference` 可指定重力前馈使用的物理角度；`has_reference_velocity`/`has_reference_acceleration` 启用可选前馈。 |
-| `output` | 外环结果、内环结果、raw/前馈/限幅后的速度请求、`velocity_request_limited` 与 effort_command。 |
+| `config` | `position`（外环 PID，其输出上下限不得超过内环 `requested_velocity_abs_max_rad_s`）、`velocity`（内环配置）、`velocity_feedforward_gain`、`acceleration_effort_gain`（零值与旧路径逐位一致） |
+| `input` | `continuous_target_rad`、`continuous_position_rad`、`measured_velocity_rad_s`、`dt_s`；可选 `has_position_reference` / `position_reference_rad`、`has_reference_velocity` / `reference_velocity_rad_s`、`has_reference_acceleration` / `reference_acceleration_rad_s2` |
+| `output` | `position` / `velocity` 结果、`effort_command`、`velocity_request_raw_rad_s`、`velocity_feedforward_rad_s`、`velocity_request_rad_s`、`velocity_request_limited` |
 
-舵轮 cos³ 缩速使用 `control_motor_velocity_step_scaled(state, config, input, reference_scale, output)`：先对名义速度做斜率，再按比例缩放 PID 参考；`reference_scale=0` 表示零速闭环，不是 disable。
+**返回 / 输出：** `0` 成功；失败不修改外环、内环或 `output`。
 
-**返回 / 输出：** 0成功；失败不改外环、内环或output。
+**线程 / 时序：** 单所有者纯计算；硬件集成优先使用 [PositionMotor](motor-control.md)。
 
-**线程 / 时序：** 单所有者纯计算；参考系与电机权限由PositionMotor负责。
-
-**错误 / 边界：** 透传速度/PID错误；-ERANGE：外环输出范围与内环目标范围不一致。
+**错误 / 边界：** 透传 PID/速度环错误；外环输出上限超过内环速度上限时 `validate()` 返回 `-ERANGE`。
 
 ## 调用示例
 
-### 前馈 + PID 一次更新：检查错误，再使用总输出
+### 前馈 + PID 单周期计算
 
-```cpp
+```c
 #include <control/feedforward_pid.h>
 
-int calculateEffort(float measured_rad_s, float dt_s, float &ampere) {
-  static control_feedforward_pid_state state{};
-  static const control_feedforward_pid_config cfg{
-    .feedback={.kp=0.02f,.ki=0.05f,.kd=0,.derivative_tau_s=0,
-      .integral_min=-0.1f,.integral_max=0.1f,
-      .output_min=-0.8f,.output_max=0.8f,.deadband=0,
-      .dt_min_s=0.001f,.dt_max_s=0.020f},
-    .feedforward={.k_bias=0,.k_static=0.005f,.k_velocity=0,
-      .k_acceleration=0,.k_gravity=0,.velocity_epsilon=0,
-      .acceleration_epsilon=0,.gravity_model=CONTROL_GRAVITY_NONE}};
-  if (!state.feedback.initialized) {
-    const int r=control_feedforward_pid_reset(&state,measured_rad_s);
-    if (r<0) return r;
-  }
-  const control_feedforward_pid_input in{
-    .feedback={.setpoint=2.0f,.measurement=measured_rad_s,
-      .dt_s=dt_s,.freeze_integrator=false},
-    .reference={.position_ref_rad=0,.velocity_ref=2.0f,.acceleration_ref=0}};
-  control_feedforward_pid_result out{};
-  const int r=control_feedforward_pid_step(&state,&cfg,&in,&out);
-  if (!r) ampere=out.output;
-  return r; // 调用者遇负值应撤销输出，不使用旧ampere
+int calculateEffort(float measured_rad_s, float dt_s, float *ampere) {
+    static control_feedforward_pid_state state = {0};
+    static const control_feedforward_pid_config cfg = {
+        .feedback = {.kp = 0.02f,
+                     .ki = 0.05f,
+                     .kd = 0.0f,
+                     .derivative_tau_s = 0.0f,
+                     .integral_min = -0.1f,
+                     .integral_max = 0.1f,
+                     .output_min = -0.8f,
+                     .output_max = 0.8f,
+                     .deadband = 0.0f,
+                     .dt_min_s = 0.001f,
+                     .dt_max_s = 0.020f},
+        .feedforward = {.k_bias = 0.0f,
+                        .k_static = 0.005f,
+                        .k_velocity = 0.0f,
+                        .k_acceleration = 0.0f,
+                        .k_gravity = 0.0f,
+                        .velocity_epsilon = 0.0f,
+                        .acceleration_epsilon = 0.0f,
+                        .gravity_model = CONTROL_GRAVITY_NONE,
+                        .gravity_angle_offset_rad = 0.0f,
+                        .gravity_table = NULL,
+                        .gravity_table_count = 0,
+                        .static_friction_ramp_rad_s = 0.0f},
+    };
+    if (!state.feedback.initialized) {
+        const int r = control_feedforward_pid_reset(&state, measured_rad_s);
+        if (r < 0)
+            return r;
+    }
+    const control_feedforward_pid_input in = {
+        .feedback = {.setpoint = 2.0f, .measurement = measured_rad_s, .dt_s = dt_s, .freeze_integrator = false},
+        .reference = {.position_ref_rad = 0.0f, .velocity_ref = 2.0f, .acceleration_ref = 0.0f},
+    };
+    control_feedforward_pid_result out = {0};
+    const int r = control_feedforward_pid_step(&state, &cfg, &in, &out);
+    if (r == 0)
+        *ampere = out.output;
+    return r;
 }
 ```
 
-增益取自台架结构作为占位，输出按A配置；它只算数值，尚无电机反馈时效、权限和安全检查。多电机必须每电机一份state；需要硬件集成时优先用VelocityMotor/PositionMotor。开启SKYWALKER_LIB_CONTROL。
+返回负值时调用方必须放弃旧 `*ampere` 并按安全策略置零或失效输出。
 
 ## 调用顺序
 
-1. 为每个控制环设置物理单位、限幅、允许dt和独立state。
-2. 启动/恢复时reset，避免复用旧积分与测量导数。
-3. 按真实周期dt进行step；仅返回0时使用本周期结果。
-4. 暂停、重使能或位置参考变更时，由硬件封装重置算法历史。
+1. 为每个独立控制轴配置物理单位一致的增益、限幅与 `[dt_min_s, dt_max_s]`，并调用 `*_validate()` 核验。
+2. 启动、恢复或模式切换时调用 `*_reset()` 清除旧积分与导数历史。
+3. 每控制周期传入真实 `dt_s` 调用 `*_step()`，仅在返回 `0` 时使用输出。
 
 ## 配置与使用边界
 
 | 配置项 | 作用与前提 |
 | --- | --- |
-| `CONFIG_SKYWALKER_LIB_CONTROL` | 编入纯C算法，无Zephyrdevice绑定；状态均由调用者持有。 |
-| `dt_min_s / dt_max_s` | 每周期用真实经过时间；dt超限返回错误，不会静默裁剪。 |
-| `integral_min/max / output_min/max` | 按执行量单位设置，可为不对称范围；前馈PID共享总输出限幅。 |
-| `requested_velocity_abs_max_rad_s / effort_abs_max` | 纯环速度/执行量限制；还需与Motor硬件限幅与安全最大测量速度配套。 |
+| `CONFIG_SKYWALKER_LIB_CONTROL` | 编译纯 C 控制库，无硬件设备依赖 |
+| `integral_min/max` | 按 I 项最终输出单位限幅，而非原始误差积分和 |
+| `dt_min_s / dt_max_s` | 严格校验真实间隔，越界返回 `-ERANGE`，不静默截断 |
+| `gravity_table` | `CONTROL_GRAVITY_TABLE` 要求表按 `angle_rad` 严格递增且点数 ≥ 2 |
 
-- 积分限幅是I项输出单位，不是误差积分原始量；不能把其他PID库参数直接复制。
-- D作用于测量变化率，目标突变不会直接产生微分踢；这与误差微分算法不同。
-- 纯算法不会检查传感器时间戳，返回0不等于电机允许输出。
-- 位置外环I冻结，改大ki不会得到想象中的位置积分效果。
-- 速度斜坡上升/下降按数值方向；负速度增大绝对值属于数值下降。
+- 微分项作用于测量值变化率，目标阶跃不会直接引起微分踢。
+- 位置外环 I 项冻结，调整外环 `ki` 不会产生位置积分累积。
+- 纯算法返回 `0` 仅代表数值计算合法，不代表传感器新鲜或电机允许输出。
 
 ## 正文与源码
 
-- [控制算法Markdown](../modules/control/algorithms.md)
-
-- [PID API](../../include/control/pid.h)
-- [前馈API](../../include/control/feedforward_pid.h)
-- [角度API](../../include/control/angle.h)
-- [斜坡API](../../include/control/slew_rate_limiter.h)
-- [PID实现](../../lib/control/pid.c)
-- [串级位置环](../../lib/control/motor_position.c)
+- [控制算法设计说明](../modules/control/algorithms.md)
+- [pid.h](../../include/control/pid.h) · [feedforward.h](../../include/control/feedforward.h) · [feedforward_pid.h](../../include/control/feedforward_pid.h) · [slew_rate_limiter.h](../../include/control/slew_rate_limiter.h) · [angle.h](../../include/control/angle.h) · [motor_velocity.h](../../include/control/motor_velocity.h) · [motor_position.h](../../include/control/motor_position.h)
+- [pid.c](../../lib/control/pid.c) · [feedforward.c](../../lib/control/feedforward.c) · [motor_velocity.c](../../lib/control/motor_velocity.c) · [motor_position.c](../../lib/control/motor_position.c)
 - [纯算法样例](../../samples/control/src/main.c)
 
 [全部接口参考](README.md) · [文档同步清单](../maintenance.md)
