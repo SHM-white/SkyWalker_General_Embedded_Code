@@ -1,123 +1,144 @@
 # 公共电机模型：Motor、CanBus 与 Group
 
-源码核对基线：`dd3f673`（2026-11-15）。DJI 和 DM 共用同一套持续目标、异步发布和逐轴恢复模型。运行意图、实际设备状态、命令生产时间与位置参考分别管理。
+> **定位**：`Motor` 管一根轴的意图、反馈和命令，`CanBus` 管一条物理 CAN，`Group` 对固定成员批量启停。  
+> **权威源码**：[Motor](../../../include/drivers/motor/motor.hpp) · [状态与命令实现](../../../drivers/motor/motor.cpp) · [CanBus](../../../include/drivers/motor/can_bus.hpp) · [收发实现](../../../drivers/motor/can_bus.cpp) · [Group](../../../drivers/motor/group.cpp)  
+> **线程 / 周期 / 单位**：每总线一个 I/O 线程，应用线程更新全部轴后每周期发布一次。时戳与超时用 ms，输出轴用 rad、rad/s，DJI 用 A，DM 用 N·m。  
+> **核心不变量**：运行请求、实际激活、命令有效性和位置参考相互独立。单轴故障不会通过 `Group` 传播。
 
-本文负责公共语义；[DJI](motor-dji.md) / [DM](motor-dm.md) 负责型号和协议，[控制封装](../control/motor-control.md) 负责反馈到输出的计算，[周期工作流](../../guides/motor-workflow.md) 负责应用装配，[迁移指引](../../guides/motor-migration.md) 说明旧代码如何适配。常用签名及参数见 [DJI 接口参考](../../api/motor-dji.md)、[DM 接口参考](../../api/motor-dm.md)、[控制器接口参考](../../api/motor-control.md)。
+## 从装配到发布
 
-## 对象职责
+启用 `CONFIG_CAN`、`CONFIG_SKYWALKER_DRIVER_MOTOR` 和所需的 `CONFIG_SKYWALKER_MOTOR_DJI` / `CONFIG_SKYWALKER_MOTOR_DM`。让总线、电机和绑定的控制器在工作线程与回调存续期间一直有效。
 
-| 对象 | 负责内容 | 执行位置 |
+| 阶段 | 公开入口 | 调用约定 |
 | --- | --- | --- |
-| 输入入口 | 用户启停、急停、命令来源年龄 | 输入／业务线程 |
-| 机构算法 | 运动学、机械坐标与目标 | 业务控制线程 |
-| PositionMotor／VelocityMotor | 保存目标，按本轴有效反馈计算 A／N·m | 调用 update 的线程 |
-| Motor | 运行意图、最新命令、真实反馈、实际状态 | API 与所属 CAN 工作线程 |
-| Group | 对固定成员批量 enable／disable，统计成员 | 调用线程，无独立生命周期 |
-| CanBus | 完整发布快照、收发、各端点协议恢复 | 每物理 CAN 一个工作线程 |
-| DJI／DM codec | 既有厂商协议编解码 | CAN 工作线程 |
+| 注册 | `bus.attach(a, b, ...)` → `bus.start()` | 仅 `Unstarted` 可注册。批量注册先检查再写入。启动时校验配置、ID 和设备所有权，安装过滤器并启动线程 |
+| 配置 | `axis.info()` · [控制器](../control/motor-control.md)的 `configure()` | 读取能力、限幅和时序。绑定控制器后由它独占目标写入 |
+| 启停 | `axis.enable()` / `axis.disable()` | 总线启动后调用，返回 `int`。保存持续意图，异步执行 |
+| 批量 | [`Group`](../../../include/drivers/motor/group.hpp) 的 `enable()` / `disable()` / `status()` | 可跨总线。启用遍历全部成员并返回首个错误，无回滚。停用返回 `void`。统计成员、请求、激活、反馈不新鲜和故障数 |
+| 写目标 | `setCurrent`、`setTorque`、`setMit`、`setVelocity`、`setPositionVelocity` | 合法写入覆盖上次目标，离线也可接收。失败不会自动撤销旧直接目标 |
+| 作废计算 | `invalidateComputedEffort()` | 使已暂存的计算输出失效，保留运行意图。绑定后由控制器处理 |
+| 读反馈 | `snapshot()` / `active()` | 快照在读取时重算新鲜度。`active()` 要求已请求、`Active`、允许输出且反馈新鲜，无法证明命令仍有效 |
+| 恢复坐标 | `reseedPosition(known_rad)` | 需要新鲜反馈和已知连续坐标。更新参考、作废已暂存的计算输出 |
+| 发布与追踪 | `bus.commit()` / `bus.status()` | 读取 `CommitResult{error, sequence}`，再用 `last_tx` 和 `last_recovery` 排查实际传输 |
+
+## MotorState 逐轴状态机与恢复路径
+
+`enable()` 可在首帧之前调用。图中的实线描述本轴状态变化。`Fault` 专指驱动报告的故障，普通命令过期只改变可发输出。
 
 ```mermaid
-flowchart TD
-    Input[输入意图和来源有效期] --> Target[持续更新目标]
-    Target --> Control[机构算法 / 控制封装]
-    Control --> Motor[各 Motor 独立命令槽]
-    Motor --> Publish[CanBus commit 发布整条总线]
-    Publish --> Worker[每物理 CAN 一个 I/O 线程]
-    Worker --> Device[电机]
-    Device --> Feedback[真实反馈和实际状态]
-    Feedback --> Control
-    Feedback --> Diagnostics[诊断]
-    Group[Group 显式批量操作] --> Motor
+stateDiagram-v2
+    state "Offline（无可用反馈或通信中断）" as Offline
+    state "Disabled（未激活）" as Disabled
+    state "Enabling（DM 等待确认）" as Enabling
+    state "Active（允许输出）" as Active
+    state "Fault（DM 驱动故障）" as Fault
+    [*] --> Offline
+    Offline --> Disabled : 未请求运行且收到正常反馈
+    Offline --> Enabling : DM 已请求运行并到达重试时间
+    Disabled --> Enabling : DM 发起 Enable
+    Offline --> Active : DJI 已请求且反馈新鲜
+    Disabled --> Active : DJI 已请求且反馈新鲜
+    Enabling --> Active : Enable 发送完成后收到 Enabled
+    Active --> Fault : 收到驱动故障
+    Enabling --> Fault : 收到驱动故障
+    Fault --> Fault : 仍请求运行且故障新鲜时重试清错
+    Fault --> Disabled : ClearError 后确认 Disabled
+    Fault --> Enabling : 仍请求运行且故障反馈已过期
+    Enabling --> Offline : 尝试超时且反馈过期
+    Enabling --> Disabled : 尝试超时且反馈正常或用户取消
+    Active --> Offline : 反馈超时或总线恢复
+    Active --> Disabled : 用户 disable() 或意外失能
+    note right of Fault
+        disable() 取消清错和重试
+        保留故障状态直到收到正常反馈
+    end note
 ```
 
-Motor、Group 和控制器不创建线程。一个物理 CAN 只有一个 CanBus owner，DJI 与 DM 可以共享，多个 Group 可以引用端点进行明确批量操作。
+- **自动恢复**。只要 `enabled_requested` 为真，DJI 在新鲜反馈到达后可直接激活，DM 按[协议握手](motor-dm.md)重试。`last_fault` 保留历史，判断当前状态看 `state` 和 `feedback_fresh`。
+- **用户停止**。意图从真变假时，`disable()` 作废旧命令、取消握手、安排停止。反馈过期时可回到 `Offline`。已停时重复调用不会清掉停用后写入的新目标。
+- **总线故障**。TX 错误、控制器异常或 RX 溢出可让整条 CAN 进入 `Recovering`。I/O 线程保存恢复现场，等待在途回调结束，重启并确认控制器可用，再按原写入时间检查最新发布。
 
+## 四个代次与 CanBus::commit() 发布流水线
 
-## 命令、取消版本与计算依据
+```mermaid
+flowchart LR
+    G["Group.enable() / disable()<br/>只逐个调用成员"] --> A["轴 A 的运行意图"]
+    G --> B["轴 B 的运行意图"]
+    S["一次 snapshot()<br/>反馈 + enable_generation"] --> C["按本轴反馈计算 A / N·m"]
+    R["reference_generation 变化<br/>位置控制器重建历史"] --> C
+    C --> W["setter 携带 sampled.enable_generation<br/>写入 revision 和 written_ms"]
+    D["disable() 推进 cancellation<br/>撤销旧目标"] --> W
+    W --> P["CanBus::commit()<br/>复制全总线暂存槽并发布 sequence"]
+    P --> I["I/O 按发送单元捕获候选<br/>同批命令 + 各轴状态"]
+    A --> I
+    B --> I
+    H["protocol_generation<br/>隔离旧握手和回调"] --> I
+    I --> Q{"逐轴检查意图、状态、年龄<br/>取消代次及计算依据"}
+    Q -->|"有效"| M["编码本轴目标"]
+    Q -->|"无效"| N["DJI 本槽为零<br/>DM 中性帧或跳过"]
+    M --> L["提交前锁内复查状态与代次"]
+    N --> L
+    L -->|"条件变化"| I
+    L -->|"通过"| T["锁外 can_send(K_NO_WAIT)<br/>回调记录 last_tx"]
+```
 
-每个端点保存最新值，后写覆盖前写，不积压掉线期间的历史目标。命令 `written_ms` 来源于 setter，commit、恢复和重复发布都不续期。
-
-| 版本 | 变化时机 | 用途 |
+| 代次 | 推进时机 | 谁检查 |
 | --- | --- | --- |
-| cancellation generation | 用户运行→停止 | 拒绝停止之前的旧命令 |
-| protocol generation | 协议尝试取消／重试 | 拒绝旧使能／清错回调 |
-| enable generation | 本轴重新实际激活 | 作废以前反馈计算出的输出 |
-| reference generation | 可信坐标改变／失效 | 重置依赖该坐标的控制历史 |
+| `cancellation_generation` | 用户取消运行请求 | 暂存时记录，构帧时拒绝取消前的命令 |
+| `protocol_generation` | 新协议尝试、取消、超时及通信异常等 | I/O 线程匹配候选与握手完成事件，迟到确认不能恢复旧请求 |
+| `enable_generation` | 本轴每次实际进入 `Active` | 计算输出须匹配采样时的激活代次，且 `revision` 高于已作废版本 |
+| `reference_generation` | 可信连续位置失效或成功重设 | 位置控制器比较快照并重建历史。它没有作为独立参数传给 CAN setter |
 
-直接电流／力矩或原生模式目标只受命令取消版本和年龄约束。由反馈计算的电流／力矩携带计算快照的 enable generation：
+例如，采样时为第 7 次激活，计算结束时电机已经第 8 次激活。传入 7 才能让发送端丢弃旧结果。重新采样后给旧结果填 8 会绕过这一检查。未绑定控制器的反馈计算可按下例写入。
 
 ```cpp
-const auto sampled = motor.snapshot();
-// calculate() 必须以 sampled 中的实际反馈为依据。
-const float current_a = calculate(sampled.feedback);
-recordCallError(motor.setCurrent(current_a, sampled.enable_generation));
+const auto sampled = axis.snapshot();
+if (!sampled.feedback_fresh || !sampled.output_permitted ||
+    !(sampled.feedback.valid & skywalker::motor::FeedbackVelocity))
+    return axis.invalidateComputedEffort();
+const float current_a = calculate(sampled.feedback);  // 应用提供计算函数
+return axis.setCurrent(current_a, sampled.enable_generation);
 ```
 
-不能在计算完后重新取当前版本给旧结果贴标签。PID 封装内部使用同样的带版本 producer 接口；反馈暂不可用时 `invalidateComputedEffort()` 作废计算输出，不撤销运行意图。
+直接电流或力矩目标用单参数重载。它们可跨自动恢复继续生效，仍受运行意图、取消代次、反馈和命令年龄约束。应用应串行安排参考重设与闭环计算。
 
+## 共享总线的发布规则
 
-## 停止与恢复
-
-`disable()` 在运行意图真→假时取消此前目标和协议尝试，并异步请求停止。已停止时重复调用返回成功，不推进取消版本，也不擦掉停止之后新提交的目标。重新 enable 只能使用停止之后的有效目标。
-
-| 事件 | 本轴执行 | 上层及其他轴 |
-| --- | --- | --- |
-| 首次没有设备 | 限频探测／协议尝试 | 持续接收目标 |
-| 反馈过期 | 本轴等待，新反馈后自动恢复 | 意图与目标生产继续 |
-| 命令过期 | 采用停止输出，新目标可继续 | 不锁存硬件故障 |
-| DM 驱动故障 | 自动限频清错与使能 | 其他轴照常运行 |
-| Enable 超时 | 等下一次本轴重试 | 不要求用户复位 |
-| 单 CAN 故障 | 恢复控制器，保留最新发布 | 其他 CAN 正常执行 |
-| 多圈参考丢失 | 依赖该参考的轴等待 | 速度控制及其他轴继续 |
-| 用户停止／急停 | 取消旧输出和恢复操作 | 输入意图具有最终决定权 |
-
-DM 协议确认用 callback 顺序号区分同一毫秒内 RX／TX。协议任务与正常目标交替调度，协议端点轮转；缺失端点按 retry_interval_ms 等待，不忙等。
-
-连续位置丢失后不能凭第一帧重新定义旧零点。可信绝对角可自动恢复；连续／相对参考等待显式提供正确坐标。`reseedPosition()` 仅更新本轴参考，不停其他轴。DM 快照的 `native_unwrapped_position_rad` 按协议 ±PMAX 边界展开，首帧保留原始角以便校准零点仍然有意义；disable/enable 和 `reseedPosition()` 都不会重置该坐标，只有电机或主控重启才重建。
-
-### 停止报告
-
-| StopProgress | 含义 |
+| 场景 | 处理方式 |
 | --- | --- |
-| None | 当前无需要报告的停止请求 |
-| Pending | 等待本次停止帧发送 |
-| TxComplete | 对应停止帧发送完成 |
-| DriveConfirmed | DM 在对应 TX 之后反馈 Disabled |
-| Unreachable | 暂未获得所需设备确认 |
+| 多轴、多线程 | 同一物理 CAN 只建一个 `CanBus`。协调全部 setter / update 和一次 commit，逐轴复制期间避免其他写者插入。不同总线可独立调度 |
+| 混合拓扑 | 禁止 TX 与 RX ID 冲突。相同 TX 只允许 [DJI 不同槽](motor-dji.md)，相同 RX 只允许 [DM 不同帧内 ID](motor-dm.md) |
+| 新批次到达 | `Running`、`Recovering` 都接受发布。未发完的批次可被覆盖，计入 `superseded_batches`。成功仅确认发布 |
+| 命令过期 | `written_ms` 来自写入，重复 commit 无法续期。DJI 清该槽，已激活的 DM 尝试中性输出。收到有效新目标后可继续 |
+| 追踪单帧 | 目标帧携带发布序号。`SafeOutput`、`Enable`、`Probe`、`ClearFault` 的序号为 0，结合 `last_tx.purpose`、`can_id`、`error` 判断 |
 
-已交给硬件的一帧可能存在在途残留。迟到 Enable／Clear 回调必须匹配本轴协议版本才能改变实际状态。停止报告不等于机械刹停测量。
+[`Timing`](../../../include/drivers/motor/motor_types.hpp) 四项都须大于零。年龄等于上限仍有效。应用应让目标更新间隔短于命令超时，另为调度抖动留余量。
 
+| 默认值（ms） | `feedback_timeout_ms` | `command_timeout_ms` | `enable_timeout_ms` | `retry_interval_ms` |
+| --- | ---: | ---: | ---: | ---: |
+| DJI | 20 | 10 | 100 | 100 |
+| DM J4310 | 50 | 20 | 3000 | 100 |
 
-## 发送候选与共享 DJI 帧
+`BusOptions` 默认单帧完成超时 2 ms，恢复重试间隔 100 ms。[Kconfig](../../../drivers/motor/Kconfig) 默认允许 3 条总线、每总线 16 轴、每组 16 个成员，每条总线 RX 队列深度 32，线程栈 3072 字节，优先级 5。
 
-commit 在短锁内发布完整命令数组和 sequence。I/O 从一次发布复制候选，捕获参与端点的状态和版本，再编码；不能逐槽重读不同批次。
+## 停止进度与错误定位
 
-提交前只锁涉及的 Motor 和 TX 上下文，确认年龄、取消版本、执行依据和协议操作仍有效。Group 不参与授权或锁排序。锁外调用 `can_send(K_NO_WAIT)`，不持锁等待硬件。
+读取 `snapshot().stop` 的 `request_generation`、`progress` 和 `tx_error`。在途帧可能已经交给硬件，机械停稳需另看实际测量。
 
-DJI 四槽分别判断可执行性，一个离线成员只将自己的槽位变为零。为某个停止端点发送的共享帧仍保留其他正常端点的非零目标。停止确认只记入实际携带停止动作的端点。
+| `StopProgress` | 观测含义 |
+| --- | --- |
+| `None` | 无当前停止报告，重新请求运行时清空 |
+| `Pending` | 启动时或取消运行后等待安全帧 |
+| `TxComplete` | 对应停止帧 TX 成功。DJI 到此为止 |
+| `DriveConfirmed` | DM 在停止 TX 完成之后回报 `Disabled` |
+| `Unreachable` | DM 从首次停止 TX 完成起超过协议等待上限仍未确认，可继续重试 |
 
-总线恢复保存 `published_` 与目标原时间；恢复后重新安排最新批次，过期目标不会复活。旧 TX 上下文必须在 `can_stop()` 终止／完成回调后才能复用。RX 队列保留接收时间、总线版本和 callback 顺序，积压反馈不能冒充新鲜测量。
+| 返回值 | 优先检查 |
+| --- | --- |
+| `-EACCES` | 启停或发布时总线未启动，注册时总线已离开 `Unstarted`，或写入者身份不匹配 |
+| `-EALREADY` / `-EBUSY` | 重复注册、重复启动 / 控制器或目标写入权已被占用 |
+| `-ENODEV` / `-EADDRINUSE` / `-ENOSPC` | 设备未就绪 / ID 冲突 / 总线、成员或过滤器资源不足 |
+| `-EINVAL` / `-ERANGE` / `-ENOTSUP` | 参数非法或非有限 / 范围越界 / 型号、模式或能力不支持 |
+| `-EAGAIN` / `-EOVERFLOW` | 重设坐标时反馈不新鲜 / 命令版本、代次或发布序号耗尽 |
 
-
-## 公开入口与源码所有权
-
-| 入口 | 保存 / 返回什么 | 调用约定 |
-| --- | --- | --- |
-| `Motor::enable()` | 持续运行意图 | 初始化成功后持续调用；不等待 Active |
-| `Motor::disable()` | 取消停止前的目标与协议尝试 | 运行→停止时推进取消版本；已停重复调用幂等 |
-| 单参数 `setCurrent` / `setTorque`、原生模式 setter | 最新直接目标及写入时间 | 协议能力、单位、数值范围和 producer 身份必须匹配 |
-| 双参数 `setCurrent` / `setTorque` | 本次反馈计算输出及 `sampled_enable_generation` | 传计算所用快照的代次，禁止用新快照给旧计算盖章 |
-| `invalidateComputedEffort()` | 作废已有计算输出 | 不撤销运行意图；已绑定控制器时由对应 producer 处理 |
-| `snapshot()` / `active()` | 当前测量与实际状态 | 供诊断及计算使用，不作为接收目标的门槛 |
-| `reseedPosition(double)` | 显式可信连续位置与新参考代次 | 需要新鲜反馈和真实坐标依据；不等于设备 SaveZero |
-| `CanBus::attach()` / `start()` | 拓扑注册、配置检查和 I/O 工作线程 | 一个物理 CAN 一个 owner；长期对象覆盖异步回调生命周期 |
-| `CanBus::commit()` | `CommitResult {error, sequence}` | Running / Recovering 接受发布；所有轴更新后统一调用 |
-| `Group::enable()` / `disable()` / `status()` | 明确批量操作与成员计数 | 无独立线程、故障传播、授权状态机或全员就绪屏障 |
-
-`Group::disable()` 返回 `void`，`Motor::disable()` 返回 `int`；不要按同一返回类型编写错误收集代码。`Motor::stage()` 只接受匹配的 producer；控制器 `configure()` 绑定后，直接 setter 混写可能返回 `-EACCES`。
-
-`reseedPosition()` 的非有限输入为 `-EINVAL`，超出内部表示范围为 `-ERANGE`，不支持位置为 `-ENOTSUP`，反馈过期为 `-EAGAIN`，参考代次耗尽为 `-EOVERFLOW`。成功改变连续参考并作废依赖旧反馈的计算输出。
-
-`commit()` 在总线不是 Running / Recovering 时为 `-EACCES`，发布序号耗尽为 `-EOVERFLOW`。成功仅说明最新快照已发布，不保证每帧已发送。Motor setter 的负值表示本次非法调用，设备离线或正在恢复本身不构成拒收理由。
-
-源码：[motor.hpp](../../../include/drivers/motor/motor.hpp)、[motor.cpp](../../../drivers/motor/motor.cpp)、[can_bus.hpp](../../../include/drivers/motor/can_bus.hpp)、[can_bus.cpp](../../../drivers/motor/can_bus.cpp)、[group.hpp](../../../include/drivers/motor/group.hpp)、[group.cpp](../../../drivers/motor/group.cpp)。
+继续阅读[周期装配](../../guides/motor-workflow.md)、[混合拓扑](../../../samples/motor/mixed_topology/README.md)和[恢复样例](../../../samples/motor/recovery/README.md)。

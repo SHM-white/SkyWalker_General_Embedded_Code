@@ -1,115 +1,111 @@
-# 07 Kalman 滤波与矩阵库
+# 姿态 EKF、线性 Kalman 与矩阵库
 
-## 1. 普通线性 Kalman 实例
+> **定位**：为 BMI088 选择四元数姿态估计器，为自定义线性状态空间模型选择通用 Kalman 滤波器。  
+> **权威源码**：[attitude_ekf.hpp](../../../include/control/attitude_ekf.hpp) · [EKF 实现](../../../lib/control/attitude_ekf.cpp) · [kalman_filter.h](../../../include/control/kalman_filter.h) · [线性实现](../../../lib/control/kalman_filter.c) · [matrix.h](../../../include/lib/matrix/matrix.h)  
+> **线程 / 周期 / 单位**：每实例由一个线程串行更新。EKF 输入时间 µs、加速度 m/s²、角速度 rad/s。线性模型的步长和单位由调用者定义。  
+> **核心不变量**：EKF 的输出质量与函数返回值分开判断。线性滤波器借用七块独立缓冲，容量按 float 元素计。
 
-通用线性 Kalman 位于 `lib/control/kalman_filter.c`，公开头文件是 `include/control/kalman_filter.h`。调用者持有独立状态和矩阵缓冲，通过显式初始化绑定；算法不创建 Zephyr device，不分配堆内存，也不需要设备树节点。
+| 选择 | `QuaternionEkf` | `KalmanFilter` |
+| --- | --- | --- |
+| 任务 | 本仓库 BMI088 专用姿态路径，估计 `q_WS` 与陀螺零偏 | 通用线性预测与观测校正，输出 `X` |
+| 内存 | 实例内固定数组，4×4 协方差，固定尺寸临时量 | 调用方提供 7 块持久矩阵，临时栈随维度增长 |
+| [Kconfig](../../../lib/Kconfig) | `CONFIG_SKYWALKER_ATTITUDE_EKF`，无 Matrix / CMSIS-DSP 依赖 | `CONFIG_SKYWALKER_LIB_KALMAN_FILTER` 选择 `CONFIG_SKYWALKER_LIB_CONTROL` 和 `CONFIG_SKYWALKER_LIB_MATRIX`，依赖 CMSIS-DSP |
+| 更新接口 | `init()` → `update(Input)` → `quality()`、`attitude()` | `KalmanFilter_Init` → 配置模型 → `Predict` → `Correct` |
 
-启用算法：
+## QuaternionEkf 的预测、门控与恢复
 
-```conf
-CONFIG_SKYWALKER_LIB_KALMAN_FILTER=y
+```mermaid
+flowchart TD
+    Boot["init() / reset()<br/>P = 0.01 I，generation 递增"] --> Init["Initializing<br/>累积连续静止样本"]
+    Init -->|"运动时重新累计"| Init
+    Init -->|"默认 100 个"| Seed["均值估计零偏和 roll / pitch<br/>局部 yaw = 0，Tracking"]
+    Seed --> Time{"下一有效输入的 dt"}
+    Time -->|"小于 0.2 ms"| Skip["返回 -EAGAIN，保留原时间基准"]
+    Skip --> Time
+    Time -->|"大于 20 ms"| Reset["reset() 后返回 -EAGAIN"]
+    Reset --> Init
+    Time -->|"范围内"| Pred["扣除零偏后预测 q 与 P<br/>归一化 q，低通加速度"]
+    Pred --> Gate{"原始模长接近重力<br/>且滤波模长大于 0.1？"}
+    Gate -->|"否"| Degrade["Degraded · 只保留预测<br/>AccelMagnitude / FilteredNorm / Innovation"]
+    Gate -->|"是"| NIS{"计算残差与新息协方差 S<br/>NIS ≤ 16.27？"}
+    NIS -->|"有限但超限"| Degrade
+    NIS -->|"通过"| Correct["计算增益并可选屏蔽 yaw 校正<br/>修正四元数并归一化"]
+    Correct --> Joseph["Joseph 形式更新 P<br/>Tracking / Accepted"]
+    Joseph --> Valid{"协方差有限且对角非负？"}
+    Degrade --> Valid
+    Valid -->|"是，返回 0"| Time
+    Valid -->|"否"| Fail["数值错误，reset() 后返回 -ERANGE"]
+    NIS -->|"求逆失败或 NIS 非有限"| Fail
+    Pred -->|"归一化失败"| Fail
+    Fail --> Init
 ```
 
-该选项自动选择 CONTROL、MATRIX 及 CMSIS-DSP 矩阵组件，不启用可选 Flash 存储。旧 `skywalker,kalman_filter` binding、驱动头文件和 `CONFIG_SKYWALKER_DRIVER_KALMAN_FILTER` 已移除；使用旧入口的外部应用需要迁移。
+图中阈值采用 `Config` 默认值。未初始化调用返回 `-EACCES`，输入分量非有限返回 `-EINVAL`，时间戳不递增返回 `-ESTALE`。过短间隔和静止样本不足都会返回 `-EAGAIN`，只有实际重置才改变代次。
 
-API：
+| 步骤 | 默认参数与算法 |
+| --- | --- |
+| 静止检测 | 重力模长误差 ≤ 1.0 m/s²，重力基准 9.80665 m/s²，角速度模长 < 0.15 rad/s |
+| 零偏与预测 | 初始化后静止时可用 `adapt_gyro_bias` 更新零偏，时间常数 20 s。`P⁻ = fading_factor × FPFᵀ + process_noise × dt × I`，默认因子 1、过程噪声 0.002 |
+| 重力校正 | 加速度低通时间常数 0.02 s，`R = 0.01 I`。用 `NIS = rᵀ S⁻¹ r` 检查归一化重力残差。默认 `shield_yaw_correction=true`，重力无法观测绝对航向 |
+| Joseph 更新 | 令 `A = I − KH`，则 `P = A P⁻ Aᵀ + K R Kᵀ`。拒绝观测时使用预测协方差 |
+
+`update()==0` 也可能处于 `Degraded`。所有者可读 `diagnostics().correction`、`gravity_error_m_s2`、`innovation_nis`。其他线程读 [IMU 快照](imu.md)的 `diagnostics.estimator`，对比 `last_tracking_us` 和当前时间。BMI088 检测到更新期间代次改变时会推进姿态 `epoch`。
+
+## 线性 Kalman 的七块缓冲
+
+令 n 为状态维度，m 为观测维度，二者均大于零。`KalmanBuffers` 的每项提供 `{data, capacity}`。数组互不重叠，存活时间覆盖实例使用期。描述符可在初始化后释放。
+
+| 字段 | 维度 | 最少 float 数 | 初始化值 |
+| --- | --- | ---: | --- |
+| `F` | n×n | n² | I |
+| `H` | m×n | mn | 前 min(m,n) 个对角元素为 1，其余为 0 |
+| `R` | m×m | m² | I |
+| `X` | n×1 | n | 0 |
+| `P` | n×n | n² | 1000 I |
+| `Q` | n×n | n² | 0.001 I |
+| `K` | n×m | nm | 0，由校正步骤计算 |
+
+`KalmanFilter_Init` 对空指针或零维返回 `-EINVAL`，容量不足返回 `-ENOSPC`，索引或字节数溢出返回 `-EOVERFLOW`。失败时不改缓冲。重复初始化会覆盖模型与状态，成功后再设置应用的 F、H、Q、R、X、P。
+
+### 一维常量观测示例
 
 ```c
-int KalmanFilter_Init(KalmanFilter *kf, uint16_t state_dim,
-                      uint16_t measure_dim, const KalmanBuffers *buffers);
-void KalmanFilter_Predict(KalmanFilter *kf);
-void KalmanFilter_Correct(KalmanFilter *kf, const Matrix *z);
-```
-
-`KalmanBuffers` 为七个矩阵分别提供 `KalmanBuffer { float *data; size_t capacity; }`，容量以 float 元素数计，不是字节数。尺寸要求如下：
-
-| 矩阵 | 维度 | 最小容量 |
-|---|---|---|
-| F/P/Q | n×n | n² |
-| H/K | m×n / n×m | nm |
-| R | m×m | m² |
-| X | n×1 | n |
-
-七块数组须互不重叠，并覆盖实例的全部使用周期。描述符只在初始化调用时读取，滤波器只保留数据指针，不接管内存。独立实例各自持有一套数组；同一实例由所有者线程串行初始化、配置、计算和读取。
-
-`Init` 返回 0 表示成功；空指针或零维度返回 `-EINVAL`，容量不足返回 `-ENOSPC`，维度乘积超过矩阵索引或字节数范围返回 `-EOVERFLOW`。参数失败时不改实例或缓冲；容量检查不能证明任意指针实际指向足够大的分配。
-
-初始化设置 `F=I、P=1000I、Q=0.001I、R=I、X=0、K=0`，H 设置前 `min(n,m)` 个对角观测元素。成功后应按业务覆盖 F/H/Q/R 和初始 X/P。重复初始化会重新设置全部模型和状态，不能当作保留模型的 reset，调用前先停止计算。
-
-下面是一维常量观测的完整 C 调用结构：
-
-```c
-#include <control/kalman_filter.h>
+#include <stdbool.h>
 #include <errno.h>
 #include <math.h>
-#include <stdbool.h>
+#include <control/kalman_filter.h>
 
 int smooth(float observation, float *estimate) {
-    if (!estimate || !isfinite(observation))
-        return -EINVAL;
-    static KalmanFilter filter;
+    static KalmanFilter kf;
     static float f, h, r, x, p, q, gain;
-    static const KalmanBuffers buffers = {
-        .F = {&f, 1}, .H = {&h, 1}, .R = {&r, 1}, .X = {&x, 1},
-        .P = {&p, 1}, .Q = {&q, 1}, .K = {&gain, 1},
-    };
-    static bool initialized;
-    if (!initialized) {
-        int rc = KalmanFilter_Init(&filter, 1, 1, &buffers);
-        if (rc < 0)
-            return rc;
-        initialized = true;
+    static bool ready;
+    if (!estimate || !isfinite(observation)) return -EINVAL;
+    if (!ready) {
+        const KalmanBuffers b = {
+            .F = {&f, 1}, .H = {&h, 1}, .R = {&r, 1}, .X = {&x, 1},
+            .P = {&p, 1}, .Q = {&q, 1}, .K = {&gain, 1},
+        };
+        int rc = KalmanFilter_Init(&kf, 1, 1, &b);
+        if (rc < 0) return rc;
+        ready = true;
     }
     Matrix z;
     Matrix_Init(&z, 1, 1, &observation);
-    KalmanFilter_Predict(&filter);
-    KalmanFilter_Correct(&filter, &z);
-    *estimate = filter.X.pData[0];
+    KalmanFilter_Predict(&kf);
+    KalmanFilter_Correct(&kf, &z);
+    if (!isfinite(x)) return -ERANGE;
+    *estimate = x;
     return 0;
 }
 ```
 
-此示例由一个线程串行调用，默认噪声只用于展示。预测/校正保留原有线性公式和 `void` 接口；不会向调用者传播内部 CMSIS-DSP 运算错误，包括求逆失败。调用方仍须保证模型、观测维度、有限数值与创新协方差可逆。实现仍使用随维度增长的临时栈数组，不宜在 ISR 使用，线程栈须留有余量。
+示例沿用默认噪声，由单线程重复调用。预测计算 `X = FX`、`P = FPFᵀ + Q`。校正使用 m×1 观测 z，增益 `K = PHᵀ(HPHᵀ + R)⁻¹`，更新 `X = X + K(z − HX)`、`P = (I − KH)P`。两步均返回 `void`，不会传出 CMSIS-DSP 求逆等错误。调用前确保维度匹配、新息协方差可逆，并为临时数组预留线程栈。
 
-BMI088 姿态估计使用独立的 `control::QuaternionEkf`，不调用这套线性接口。它由 `CONFIG_SKYWALKER_ATTITUDE_EKF` 控制，自身持有固定尺寸缓冲，不要求启用通用 Kalman 或 Matrix。线性滤波器的维度不能代替姿态 EKF 的非线性模型。
+## Matrix 与可选 Flash
 
-## 2. Matrix 封装
+- `CONFIG_SKYWALKER_LIB_MATRIX` 选择 `CONFIG_CMSIS_DSP` 和 `CONFIG_CMSIS_DSP_MATRIX`。`Matrix` 映射到 `arm_matrix_instance_f32`，`Matrix_Init` 仅绑定行主序缓冲。`Matrix_SetDiag` 会先清零整矩阵。
+- 直接使用 `Matrix_Multiply`、`Matrix_Transpose`、`Matrix_Inverse` 等运算时检查 `arm_status`，为结果提供独立空间。
+- 需要持久化时再开 `CONFIG_SKYWALKER_LIB_MATRIX_STORAGE`。它选择 `CONFIG_FILE_SYSTEM`、`CONFIG_ZMS`、`CONFIG_FLASH_PAGE_LAYOUT`、`CONFIG_FLASH_MAP`。[存储实现](../../../lib/matrix/matrix.c)要求可用 Flash 和 `storage_partition`，按页划分至少两个扇区。
+- 用 `matrix_storage_get_size` 查询行列，初始化目标缓冲后再 `matrix_storage_read`。`matrix_storage_save` 和读取路径在栈上暂存整条记录，长度使用 16 位计数，需确保 4 字节头加数据能容纳。避免在控制周期中执行 Flash 操作。
 
-`include/lib/matrix/matrix.h` 将 `arm_matrix_instance_f32` 和 `arm_mat_*` 映射为 `Matrix`、`Matrix_Init`、`Matrix_Multiply`、`Matrix_Inverse` 等名字。`Matrix_Init` 只绑定调用者提供的 float buffer，不分配、不复制数据。
-
-仅使用矩阵工具时启用：
-
-```conf
-CONFIG_SKYWALKER_LIB_MATRIX=y
-```
-
-下面是一个 2×2 对角矩阵：
-
-```c
-#include <lib/matrix/matrix.h>
-
-float values[4] = {0};
-Matrix gain;
-Matrix_Init(&gain, 2, 2, values);
-Matrix_SetDiag(&gain, 1.0f);
-```
-
-不能把局部数组的地址留给更长寿命的矩阵对象。矩阵 API 返回 `arm_status`，直接调用时应处理错误；不要假定所有运算都支持输入输出重叠。
-
-## 3. 可选 Flash 存储
-
-```conf
-CONFIG_SKYWALKER_LIB_MATRIX=y
-CONFIG_SKYWALKER_LIB_MATRIX_STORAGE=y
-```
-
-存储选项会选择 FILE_SYSTEM、ZMS、FLASH_PAGE_LAYOUT 和 FLASH_MAP，`lib/matrix/matrix.c` 才会加入构建。它依赖可用的 Flash 驱动和 storage partition，不是线性 Kalman 或姿态 EKF 的必需依赖。
-
-## 4. 调试建议
-
-- 初始化先处理返回值，再配置模型，最后开始计算；容量按元素数填写。
-- n/m 较大时预留计算临时栈，持久数组静态分配不代表计算过程没有栈开销。
-- 先确认矩阵尺寸和有限数值，再排查逆矩阵失败；当前线性 API 没有错误传播。
-- BMI088 调用方按 [IMU API](imu.md) 使用独立 QuaternionEkf，遵守初始化、时间戳和姿态质量约定。
-
-更多生命周期和调用顺序见[封装模块调用示例](../call-examples.md)。
+[Kalman API](../../api/kalman.md) · [IMU API](../../api/imu.md)

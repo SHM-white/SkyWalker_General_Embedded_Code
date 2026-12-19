@@ -1,42 +1,59 @@
 # 公共模块地图
 
-公共头文件按 `drivers`、`control`、`communication`、`robotics` 和 `core` 五个职责域组织。应用先通过 Kconfig 与设备树启用所需能力，再静态构造模块对象；绝大多数模块只负责数据处理与状态计算，不自行创建应用级调度或跨总线恢复逻辑。
+> **定位**：从源码目录找到模块手册、API 和可运行的样例，沿依赖关系定位数据生产者与调用者。  
+> **权威源码**：[公共头文件](../../include/) · [设备驱动](../../drivers/) · [算法与服务](../../lib/) · [应用装配](../../applications/)  
+> **线程 / 周期 / 单位**：应用安排控制周期，驱动和接收服务管理各自的 I/O。控制步长用 s，电机时戳用 ms，IMU 时戳用 µs。  
+> **核心不变量**：每个物理接口有唯一的启停所有者。读快照时检查字段有效性，同一电机总线的目标由应用统一发布。
 
-## 模块依赖与分层
+## 五层依赖
+
+箭头从提供能力的一层指向使用者。同层的通信和设备驱动分别接入外设。BMI088 可调用纯算法层的姿态估计器，C++ 电机控制器则依赖电机驱动。
 
 ```mermaid
 flowchart BT
-    Platform["Zephyr Device API / CAN / SPI / UART / PWM / CMSIS-DSP"]
-    Drivers["drivers/<br/>CanBus · Motor (DJI/DM) · Group<br/>IMU (BMI088 / DM-IMU) · LED · Buzzer"]
-    Control["lib/control/ · lib/matrix/<br/>纯 C PID/前馈/斜坡 · KalmanFilter · QuaternionEkf<br/>VelocityMotor · PositionMotor"]
-    Comm["lib/communication/<br/>AsyncUart · DR16 · Referee<br/>Vision (AB) · InterBoardEndpoint (v4)"]
-    Robotics["lib/robotics/<br/>CommandManager · CommandArbiter · DualYawMotionAllocator<br/>InertialGimbal · SwerveChassis · 各 Executor"]
-    Apps["applications/ · samples/<br/>线程所有权 · 板级设备绑定 · 物理 CAN commit"]
-
-    Platform --> Drivers
-    Platform --> Comm
-    Drivers --> Control
-    Control --> Robotics
-    Comm --> Robotics
-    Drivers --> Apps
-    Comm --> Apps
-    Robotics --> Apps
+    Base["1 · Zephyr / core<br/>设备、时钟、测量类型与坐标"]
+    Math["2 · lib/control / lib/matrix<br/>纯 C 控制、QuaternionEkf、线性 Kalman"]
+    Dev["3 · drivers<br/>Motor / CanBus、IMU、LED、Buzzer"]
+    Link["3 · lib/communication<br/>AsyncUart、遥控、裁判、视觉、板间"]
+    Axis["4 · C++ 电机控制<br/>VelocityMotor / PositionMotor"]
+    Robot["4 · robotics<br/>命令仲裁、机构执行器、BoardIndicator"]
+    App["5 · applications / samples<br/>绑定设备、调度、整总线 commit()"]
+    Base --> Math
+    Base --> Dev
+    Base --> Link
+    Math -->|"姿态与温控"| Dev
+    Link -->|"RS485 串口"| Dev
+    Math --> Axis
+    Dev --> Axis
+    Dev --> Robot
+    Link --> Robot
+    Axis --> Robot
+    Robot --> App
+    Axis --> App
+    Dev --> App
 ```
 
-## 源码、主题文档与示例对照
+## 按目录查手册
 
-| 源码目录 | 主题文档 | API 手册 | 推荐示例入口 |
+| 源码目录 | 模块手册 | API 参考 | 样例入口 |
 | --- | --- | --- | --- |
-| `drivers/motor/` | [公共电机模型](drivers/motor.md) · [DJI](drivers/motor-dji.md) · [达妙](drivers/motor-dm.md) | [DJI](../../api/motor-dji.md) · [达妙](../../api/motor-dm.md) | [混合拓扑与 Group](../../samples/motor/mixed_topology/) |
-| `drivers/imu/` | [IMU 独立源与温控](drivers/imu.md) | [IMU](../../api/imu.md) | [双 IMU 样例](../../samples/imu/dual_imu/README.md) |
-| `lib/control/`、`lib/matrix/` | [纯 C 算法](control/algorithms.md) · [电机控制器](control/motor-control.md) · [Kalman/矩阵](drivers/kalman-matrix.md) | [PID](../../api/pid.md) · [电机控制](../../api/motor-control.md) · [Kalman](../../api/kalman.md) | [DJI 速度](../../samples/motor/dji_speed_control/src/main.cpp) · [DJI 位置](../../samples/motor/dji_position_control/src/main.cpp) |
-| `lib/communication/` | [通信层总览](communication/communication.md) · [板间传输后端](communication/interboard-transports.md) · [视觉 AB](communication/vision.md) | [UART](../../api/uart.md) · [遥控](../../api/remote.md) · [裁判](../../api/referee.md) · [板间](../../api/interboard.md) · [视觉](../../api/vision.md) | [命令管理样例](../../samples/robotics/command_manager/README.md) |
-| `lib/robotics/` | [命令服务](robotics/command-service.md) · [机器人算法](robotics/robotics.md) · [机构执行器](robotics/executors.md) · [持续控制与恢复](robotics/command-recovery.md) | [命令](../../api/command.md) · [云台](../../api/gimbal.md) · [底盘](../../api/chassis.md) · [大 Yaw](../../api/big-yaw.md) · [发射](../../api/shooter.md) | [双轴云台](../../samples/robotics/gimbal_control/README.md) · [舵轮](../../samples/robotics/swerve/README.md) |
-| `config/vehicle/`、`drivers/{led,buzzer}/` | [共享实车配置](../../config/vehicle/installed/README.md) · [多车型标定](../guides/vehicle-calibration.md) · [板间 v4](../protocols/interboard-v4.md) | [应用](../../api/application.md) · [遥测与诊断](../../api/telemetry.md) | [21 个实车上车工程](../../samples/bringup/README.md) |
+| `drivers/motor/` | [Motor、CanBus 与 Group](drivers/motor.md) | [DJI](../api/motor-dji.md) · [DM](../api/motor-dm.md) | [混合拓扑](../../samples/motor/mixed_topology/README.md) · [恢复](../../samples/motor/recovery/README.md) |
+| `drivers/motor/dji/` | [DJI 共享电流帧](drivers/motor-dji.md) | [DJI](../api/motor-dji.md) | [速度环](../../samples/motor/dji_speed_control/src/main.cpp) |
+| `drivers/motor/dm/` | [达妙 J4310](drivers/motor-dm.md) | [DM](../api/motor-dm.md) | [MIT](../../samples/motor/dm_mit_control/src/main.cpp) |
+| `drivers/imu/`、`include/core/` | [IMU 采集、坐标与温控](drivers/imu.md) | [IMU](../api/imu.md) · [惯性参考](../api/inertial.md) | [双 IMU](../../samples/imu/dual_imu/README.md) |
+| `drivers/led/`、`drivers/buzzer/`、`include/robotics/vehicle/` | [板载声光指示 (LED / 蜂鸣器)](drivers/indicators.md) | [板级接口](../api/boards.md) · [诊断](../api/telemetry.md) | [灯](../../samples/status_led/) · [蜂鸣器](../../samples/status_buzzer/README.md) |
+| `lib/control/`（C） | [PID、前馈与串级控制](control/algorithms.md) | [PID](../api/pid.md) | [纯 C 调用](../../samples/control/src/main.c) |
+| `lib/control/`（C++） | [速度与位置电机控制](control/motor-control.md) | [电机控制](../api/motor-control.md) | [位置环](../../samples/motor/dji_position_control/src/main.cpp) |
+| `lib/control/`、`lib/matrix/` | [姿态 EKF、线性 Kalman 与矩阵](drivers/kalman-matrix.md) | [Kalman](../api/kalman.md) | [板载 IMU](../../samples/imu_test/) |
+| `lib/communication/` | [通信总览](communication/communication.md) · [板间后端](communication/interboard-transports.md) · [视觉 AB](communication/vision.md) | [UART](../api/uart.md) · [遥控](../api/remote.md) · [裁判](../api/referee.md) · [板间](../api/interboard.md) · [视觉](../api/vision.md) | [板间](../../samples/communication/interboard/) · [视觉](../../samples/communication/vision/) |
+| `lib/robotics/`（命令） | [命令服务](robotics/command-service.md) · [持续控制与恢复](robotics/command-recovery.md) | [命令](../api/command.md) · [命令源](../api/command-sources.md) | [命令管理](../../samples/robotics/command_manager/README.md) |
+| `lib/robotics/`（机构） | [机器人算法](robotics/robotics.md) · [机构执行器](robotics/executors.md) | [云台](../api/gimbal.md) · [底盘](../api/chassis.md) · [大 Yaw](../api/big-yaw.md) · [发射](../api/shooter.md) | [双轴云台](../../samples/robotics/gimbal_control/README.md) · [舵轮](../../samples/robotics/swerve/README.md) |
+| `config/vehicle/`、`applications/` | [实车配置](../../config/vehicle/installed/README.md) · [标定](../guides/vehicle-calibration.md) · [板间 v4](../protocols/interboard-v4.md) | [应用](../api/application.md) · [遥测](../api/telemetry.md) | [上车工程](../../samples/bringup/README.md) |
 
-## 下一步阅读
+## 按任务阅读
 
-- 查“初始化 → 读快照 → 周期调用 → 错误路径”的标准写法：[封装模块调用示例](call-examples.md)
-- 查完整函数签名与生命周期：[独立 Markdown API 参考](../api/README.md)
-- 查旧版电机 API 替换步骤：[电机迁移指引](../guides/motor-migration.md)
-- 更新文档时逐项核对：[文档同步清单](../maintenance.md)
+- 首次装配可从[封装模块调用示例](call-examples.md)进入，再查[电机周期工作流](../guides/motor-workflow.md)。
+- 查询函数签名和返回值用 [API 索引](../api/README.md)，迁移已有调用用[电机迁移指引](../guides/motor-migration.md)。
+- 现场排障先查[声光诊断速查表](../guides/debugging.md)，维护手册时参考[文档同步清单](../maintenance.md)。
+
+**实板验证范围**：本组手册依据仓库源码和设备树编写。具体板卡的接线、驱动持久参数、传感器方向、温控与实际时序仍需在对应硬件上确认。

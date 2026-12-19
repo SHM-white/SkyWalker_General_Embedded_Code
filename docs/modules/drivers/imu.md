@@ -1,142 +1,148 @@
-# 06 IMU 独立源、滤波和温控
+# IMU 独立采集源、姿态滤波与温控
 
-正式接口位于 include/drivers/imu/imu.hpp、imu_types.hpp。旧 imu.h/imu.c、skywalker,imu 聚合设备和 SKYWALKER_DRIVER_IMU 已移除，不提供兼容 wrapper。底层 Zephyr BMI08x sensor 驱动继续使用；姿态 EKF 不依赖通用线性 Kalman 或 Matrix 库；线性 Kalman 也已改为普通算法实例。
+> **定位**：为板载 BMI088、外置 DM-IMU-L1 CAN 或 RS485 各建一个独立数据源，向控制线程提供带时间戳的快照。  
+> **权威源码**：[ImuSource](../../../include/drivers/imu/imu.hpp) · [快照类型](../../../include/drivers/imu/imu_types.hpp) · [ImuState](../../../drivers/imu/imu_state.cpp) · [ImuReceiver](../../../drivers/imu/imu_receiver.cpp) · [驱动实现](../../../drivers/imu/)  
+> **线程 / 周期 / 单位**：每源一个采集所有者，可多线程读。默认每轮服务后休眠 1000 µs。时间戳为本机单调时钟 µs，向量用 m/s²、rad/s，温度用 °C。  
+> **核心不变量**：按字段检查 `fresh_mask`。比较两个姿态时还要核对 `frame_id`、`epoch` 和姿态质量。
 
-## 当前实车入口
+## 三类后端如何发布快照
 
-当前云台应用及独立惯性上车工程使用 `DmImuCanSource`，参数来自 `include/robotics/vehicle/gimbal_profile.hpp::headSensorConfig()`：CAN3 独占、1 Mbps、主动四元数上报、从机 0x1 / 反馈 0x11，安装旋转和参考来自中央标定。`samples/robotics/inertial_gimbal` 也已从错误的 RS485/CAN 设备组合迁移到该 CAN 配置。
+```mermaid
+flowchart TD
+    Sensor["BMI088 · accel0 / gyro0<br/>分别读取与打时戳"] --> BMI["Bmi088Imu<br/>加速度、角速度、温度"]
+    BMI -->|"两次读取成功且偏差合格"| EKF["可选 QuaternionEkf<br/>姿态、零偏与质量"]
+    BMI -->|"可选平面航向"| Yaw["PlanarYawIntegrator<br/>独立校准与积分"]
+    Push["独占 CAN3 · ActiveReport<br/>模块主动上报"] --> Can["DmImuCanSource<br/>64 帧队列，按类型解码"]
+    Poll["独占 CAN3 · RequestReply<br/>主控轮询 RID"] --> Can
+    UART["RS485 · AsyncUart + DMA<br/>24 字节请求应答"] --> Serial["DmImuRs485Source<br/>解析、比例换算"]
+    BMI --> State["各实例自己的 ImuState<br/>按 updated_mask 校验并发布"]
+    Yaw --> State
+    EKF --> State
+    Can --> State
+    Serial --> State
+    State --> Read["ImuReceiver.snapshot()<br/>委托源复制，读时计算年龄"]
+    Read --> Snap["Snapshot<br/>逐字段 fresh_mask + reference + diagnostics"]
+    State -->|"板载温度与有效性"| Heat["可选 ImuHeater<br/>接收线程每轮检查"]
+    Heat --> PWM["imu-heater PWM"]
+    Owner["ImuReceiver 工作线程<br/>一次 init()，循环 service()"] -.-> BMI
+    Owner -.-> Can
+    Owner -.-> Serial
+```
 
-先运行不注册电机的 [gimbal_head_imu](../../../samples/bringup/gimbal_head_imu/README.md)，再进入独立惯性单 Yaw/双轴。观测经 DAPLink 共享诊断口，不依赖目标板 USB。来源能力、姿态字段新鲜度、安装变换和参考一致性仍需实板确认；CAN3 不与 `motor::CanBus` 共享启动所有者。RS485 驱动继续供使用相应物理接线的教学样例或自建工程使用。
+图中三条分支分别实例化。`ImuReceiver` 只管理传入的一个源，不合并多台传感器的数据。
 
-## 数据流和类型
+| 调用 | 预期结果与诊断 |
+| --- | --- |
+| `receiver.start()` | 0 表示已启动线程。检查 `status().init_complete`、`init_error`、`heater_init_error`。重复启动为 `-EALREADY` |
+| `source.service()` | 自行调度时由唯一所有者调用。0 表示有进展，`-EAGAIN` 表示暂未更新。接收线程保留最近一次非 `-EAGAIN` 的 `service_error` |
+| `receiver.snapshot()` | 短锁复制、锁外计算年龄，无外设 I/O。`status()` 单独读取，与快照不保证同一时刻 |
+| 生命周期 | 使用接收线程后，由它独占源和加热器的初始化与服务。源、接收器、估计器、设备和 DMA 缓冲长期存活，无运行中销毁或重启接口 |
 
-~~~text
-BMI088 sensor → Bmi088Imu → 可选 QuaternionEkf → ImuState → Snapshot
-DM RS485 → AsyncUart → DmImuRs485Parser → 单位/安装变换 → ImuState → Snapshot
-DM CAN → 接收队列 → DmImuCanSource → 安装变换 → ImuState → Snapshot
-有效板载温度 → 独立 ImuHeater → PWM
-~~~
+### Snapshot 字段与有效期
 
-各实例拥有自己的状态，任意源均不绑定 base/head、云台角色或应用。温控不属于 ImuSource；外置设备的内部恒温不由 MCU PWM 控制。
+`capabilities` 表示支持的字段，`stamp.valid` 表示已有有效测量，`fresh_mask` 表示此刻未过期。仅 `State::Running` 计算新鲜位，`Uninitialized` 和 `Fault` 时为零。年龄须在 `[0, limit]` 内。
 
-Snapshot 包含 Sample、State、capabilities、fresh_mask 和 Diagnostics：
+| `sample` 字段 | 掩码 / 默认有效期 | 单位和使用条件 |
+| --- | --- | --- |
+| `accel_m_s2` | `Accel`，20 ms | B 系三轴比力，m/s²，静止时含重力对应分量 |
+| `gyro_rad_s` | `Gyro`，20 ms | B 系三轴角速度，rad/s |
+| `orientation` | `Orientation`，20 ms | Hamilton 四元数 `w,x,y,z`，`q_WB` 将 B 系向量转到 W 系 |
+| `temperature_c` | `Temperature`，1000 ms | °C，BMI088 与 CAN 支持，RS485 不发布 |
+| `planar_yaw` | `PlanarYaw`，复用 `gyro_us`，20 ms | `yaw_rad`、`rate_rad_s`、`bias_rad_s` 和独立 `generation`。有效角要求 `Ready` |
+| `reference`、`attitude_quality` | 随姿态使用 | `Unavailable`、`Unknown`、`Initializing`、`Tracking`、`Degraded`。外置源的 `Unknown` 表示没有设备收敛信息 |
 
-| 数据 | 单位/语义 |
-|---|---|
-| accel_m_s2 | 传感器测得的加速度，包括静止时重力对应的比力；m/s² |
-| gyro_rad_s | 输出坐标 B 内角速度；rad/s |
-| orientation | Hamilton wxyz，q_WB 将 B 中向量转到局部参考 W |
-| temperature_c | 摄氏温度，仅支持时声明 Temperature |
-| reference | frame_id 和本地 epoch；参考重置后旧姿态失效 |
-| attitude_quality | Unavailable、Unknown、Initializing、Tracking、Degraded |
+每个 `Measurement` 有 `value` 和 `stamp{time_us, sequence, valid}`。`ImuState::publish()` 对一次 `Update` 整体校验，拒绝未来时间、时间倒退、非法数值和不匹配的姿态参考。加速度到达不会给旧姿态续期。`diagnostics` 记录 `last_error`、`io_errors`、`invalid_updates`、`transport_gaps` 与 `estimator`。
 
-capabilities 是实现支持能力；stamp.valid 表示最后一份测量通过校验；fresh_mask 是本次读取时仍未过期的字段。三者不能混用。Running 仅表示接收/采样已初始化。外置质量 Unknown 表示设备未报告 EKF 收敛状态，不等于无有效数值。
-
-每字段有独立的 time_us 和本地 sequence。失败不改旧时间，读取快照不递增序号，收到 accel 不刷新 quat。Fault 时 fresh_mask=0。diagnostics.last_error 保留最近错误，计数用于排查，不因任意成功帧自动抹掉。
-
-## 接口与线程
-
-推荐使用 `include/drivers/imu/imu_receiver.hpp` 中的 ImuReceiver 管理后台采集：
-
-~~~cpp
-// 静态/长生命周期实例；source、estimator、heater 和 DMA 同样需要长期存活。
-ImuReceiver receiver(source, {.poll_interval_us = 500, .priority = 5}, &heater);
-// 外置源不需要 heater，省略第三个参数即可。
-const int ret = receiver.start();
-
-// 任意读线程，无 I/O：
-const auto snapshot = receiver.snapshot();
-if (snapshot.fresh_mask & skywalker::imu::Orientation) {
-    const auto q = snapshot.sample.orientation.value;
+```cpp
+// receiver 已启动，以下代码在读取线程中执行
+const auto s = receiver.snapshot();
+constexpr auto needed = skywalker::imu::Gyro | skywalker::imu::Orientation;
+if ((s.fresh_mask & needed) == needed) {
+    const auto &sample = s.sample;
+    // 使用前按应用要求检查时间差、sample.reference 和 attitude_quality
+    consume(sample.gyro_rad_s.value, sample.orientation.value);
 }
-const auto status = receiver.status();
-~~~
+```
 
-每个 ImuReceiver 拥有一条采集线程，负责一次初始化、周期调用 source.service，以及可选的 heater.update。滤波仍在 Bmi088Imu 内部执行。start 返回 0 只表示线程已启动；初始化结果查看 status.init_complete、init_error 和 heater_init_error，数据是否可用查看 snapshot.fresh_mask。重复 start 返回 -EALREADY；目前不提供 stop/restart，运行期间不能销毁实例或依赖对象。
+## 安装变换与参考代次
 
-status 提供最近一次非 -EAGAIN 的 service_error，以及 heater_error、heater_disable_error 和 heater_duty；它与测量快照分别读取，不承诺跨接口原子一致。snapshot 直接委托 source 读取，不新增样本缓存；每次读取都会重新计算 freshness。初始化失败后线程仍调用 service，让 RS485 后端自行恢复，不重复注册回调。温控初始化失败不阻止采集；温控成功初始化后，即使本轮没有新测量也检查温度，源故障或温度失效时尝试关断 PWM。
+S 是传感器，B 是安装后的载体，W 是局部世界。`sensor_to_body` 为 `q_BS`，初始化时归一化。若设备已做安装补偿，只应用剩余旋转。
 
-配置中的 poll_interval_us 是每次 service 后的休眠时间，不保证精确采样周期；priority 为抢占式线程优先级。每个实例拥有 CONFIG_SKYWALKER_IMU_RX_STACK_SIZE 字节配置的栈（默认 8192），使用硬件浮点共享时声明 K_FP_REGS。
+```mermaid
+flowchart LR
+    S["S 系测量<br/>完成单位换算"] --> V["accel_B = R(q_BS) accel_S<br/>gyro_B = R(q_BS) gyro_S"]
+    S --> Est["BMI088 在 S 系估计 q_WS"]
+    D["外置设备姿态"] --> Dir{"设备给出 q_SW？"}
+    Dir -->|"是"| Conj["取共轭得到 q_WS"]
+    Dir -->|"否"| Q["q_WB = q_WS * conj(q_BS)"]
+    Est --> Q
+    Conj --> Q
+    Q --> Ref["姿态绑定非零 frame_id / epoch"]
+    V --> Out["按各字段时间戳发布"]
+    Ref --> Out
+    Reset["BMI088 检测到 EKF generation 改变<br/>或外置源成功 resetReference()"] --> Epoch["epoch 加 1，跳过 0<br/>撤销旧姿态时间戳"]
+    Epoch --> Ref
+    Out --> Use{"参考相同且字段新鲜？"}
+    Use -->|"是"| Compare["按质量策略比较姿态"]
+    Use -->|"否"| Anchor["等待新姿态，重新建立参考"]
+```
 
-需要自行调度时仍可直接使用 ImuSource 的 init/service/snapshot。构造不做 I/O；init 不等于已经产生有效姿态。service 不等待下一个周期，但底层 SPI 传输本身可能阻塞。一个底层 sensor 或 UART 必须有唯一所有者；使用 ImuReceiver 后，应用不能再次调用该源的 init/service 或该 heater 的 init/update/disable。快照在短 spinlock 内复制，在锁外取当前时钟重新计算 freshness；锁内不读外设、滤波或解码。
-
-ImuState 是具体发布核心，接收 Update.updated_mask 标识本次成功字段，校验后原子提交。一项非法则该 Update 整体拒绝；后端可把独立读取结果分次提交。倒退时间拒绝，初始单位四元数保持 invalid。
-
-time_us 使用 MCU 同一单调时钟；微秒单位不保证微秒精度。当前 UART chunk 只有毫秒接收时间，不能把稍后的解码时刻当作传感器采样时刻。
-
-## 板载 BMI088 与 EKF
-
-Bmi088Imu 显式接收 accel/gyro device 指针、Config 和可选 QuaternionEkf 指针。没有估计器时只发布原始字段；启用估计器时还需开启 SKYWALKER_ATTITUDE_EKF。安装旋转 sensor_to_body 为 q_BS，算法在 S 内估计：
-
-~~~text
-accel_B = R(q_BS) accel_S
-gyro_B = R(q_BS) gyro_S
-q_WB = q_WS conjugate(q_BS)
-~~~
-
-加速度和角速度分别检查 fetch/get 返回值，读取失败不能用旧缓存冒充新样本。锁定版本的 BMI08x DIE_TEMP 会直接读取温度寄存器，因此温度可独立读取并标记时间；这里与“所有 channel_get 只读缓存”的泛化假设不同。
-
-QuaternionEkf 用固定数组持有四元数、4×4 协方差、低通和静止零偏状态。初始化要求连续 100 次近静止采样，以重力估计 roll/pitch、局部 yaw=0；长期 yaw 没有绝对观测。重力模长/新息异常时保留 Degraded 的 gyro 预测；协方差用 Joseph 形式更新。长采样间隔、数值异常重新初始化，Bmi088Imu 随 generation 变化递增 reference.epoch 并使旧姿态失效。
-
-默认按 1250µs 限速轮询，温度周期 10ms；实际速率取决于线程调度和 SPI。分别读取的 accel/gyro 不宣称硬件同步，也不宣称有 DRDY 去重。两次成功输入的时间差不得超过 max_input_skew_us。
-
-## 温控
-
-MC02 与 C 板默认 DTS 均提供 accel0、gyro0、imu-heater alias。样例分别通过 DEVICE_DT_GET(DT_ALIAS(accel0/gyro0)) 获取传感器，通过 PWM_DT_SPEC_GET(DT_ALIAS(imu_heater)) 获取温控 PWM；温控节点不再由样例 overlay 重复声明。MC02 使用 TIM3 CH4/PB1，C 板使用 TIM10 CH1/PF6，周期均为 20ms。目标温度和 PID 仍由应用配置。
-
-ImuHeater 显式传入 pwm_dt_spec 与温控配置。init 写零占空比，update 才开始输出；按 duty=0—1 的 PID 控制，不复用旧 API 中以纳秒为 PID 输出的参数。
-
-双 IMU 样例使用 TIM3 CH4/PB1、周期 20ms、目标 50℃，测量达到 65℃时撤销输出。温度过期、非法、时间倒退或 PID/PWM 错误均尝试关 PWM，关闭失败保存在 disable_error。温控失败不会阻止 gyro 读取；ImuReceiver 会持续调用 update；自行调度时需由所有者线程完成，软件不是独立硬件热保护。
-
-## DM-IMU-L1 RS485
-
-DmImuRs485Source 使用固件 2.0.3.0 的固定 24 字节 A5/5A 请求应答协议，轮询 RID 3/1/0（四元数/角速度/加速度），默认超时 50ms、最多重试两次。RS485 不主动上报。旧 55 AA + CRC 解析器仅保留供 USB/旧串行流使用，不用于当前 RS485 源。详细接线见双 IMU 样例。
+- BMI088 默认 `{frame_id=1, epoch=1}`，DM 两后端默认 `{2,1}`。应用需为独立参考指定可区分的身份。收到新帧或普通通信恢复不会自动证明远端参考未变。
+- 确知外置设备归零、校准或重启后，由**源所有者**调用 `resetReference()`，仅改变本地参考。CAN 存在在途事务时返回 `-EBUSY`，成功后清队列并隔离一个应答超时窗口。RS485 丢弃残帧、回到空闲并延迟下一请求。
+- [Bmi088Imu](../../../include/drivers/imu/bmi088_imu.hpp) 默认 `sample_period_us=1000`、`temperature_period_us=10000`、`max_input_skew_us=2000`。两路读取独立发布，超出时间差时跳过 [EKF](kalman-matrix.md) 并报告 `-ESTALE`。未传估计器时不发布四元数。
+- 可选 `lever_arm_m` 为 B 系偏移，两路成功时扣除 `ω × (ω × r)`。`correct_gyro_bias` 要求估计器，在初始化结束后先减 S 系零偏再旋转。它与 `planar_yaw_enabled` 互斥。[平面航向](../../../include/control/planar_yaw.hpp)针对近水平载体，每次完成静止校准才推进自己的代次，独立于姿态重置。
 
 ## DM-IMU-L1 CAN
 
-`DmImuCanSource` 是可实例化的 `ImuSource`，开启 `CONFIG_CAN`、`CONFIG_SKYWALKER_IMU_DM_CAN`，交给 `ImuReceiver` 调度。构造不做 I/O；`init/service/resetReference` 仅由采集所有者调用，`snapshot` 允许多读者。设备和实例必须长期存活。
+[云台设备树](../../../config/vehicle/installed/gimbal.overlay)将 `imu-can` 指向 CAN3。[双 IMU 示例](../../../samples/imu/dual_imu/app.overlay)按 1 Mbit/s 配置。`DmImuCanSource` 独占控制器，已被 `motor::CanBus` 等启动时返回 `-EBUSY`。模块模式、地址、速率和上报项需在设备端保存，驱动只读。
 
-协议依据工作区 [V1.3 手册](../../datasheets/DM-IMU-L1%20六轴惯性测量单元使用说明书%20V1.3%202026-09-22.pdf) 附录 B/C。手册没有列出读取请求字节和四元数各字节拆分，补充依据[厂家 MC02 CAN 示例](https://github.com/dmBots/DM-IMU/blob/ca10a12d46c4df9e219b696f2e0b016fc43a9a58/examples/mc02-can-transmit-receive-example/DM-IMU/dm_imu.c)。请求实现采用该示例的寄存器读取协议，与 V1.3 的从机 ID 接收、主机 ID 返回描述一致；新固件实机兼容性尚未验证，不采用旧版 0x6FF/DLC4 请求。
+| [Config](../../../include/drivers/imu/dm_imu_can.hpp) 字段 | 默认值与约束 |
+| --- | --- |
+| `can`、`slave_id`、`feedback_id` | 传入可用设备。请求发到 `0x01`，接收 `0x11`，须为不同的标准 ID |
+| `mode` | `ActiveReport` 只收。`RequestReply` 用于被动模块，一次一个请求 |
+| `attitude` | `Quaternion=4`，可选 `Euler=3`。只发布选定的姿态流 |
+| `request_interval_us`、`response_timeout_us` | 事务结束后至少等 1000 µs；TX 完成后应答窗口 50000 µs |
+| `max_retries`、`recovery_retry_us` | 默认重试 2 次，允许 0–3。控制器恢复重试 100000 µs |
+| `device_quaternion_is_world_to_sensor` | 默认 `false`，设备给出反向旋转时设为 `true` |
 
-| 配置 | 默认值与含义 |
-|---|---|
-| `can` | 独占 CAN 控制器；应用 DT alias `imu-can` 指向云台 CAN3 |
-| `feedback_id / slave_id` | 0x11 / 0x1，分别对应上位机的主机地址 / 从机地址 |
-| `mode` | `Mode::ActiveReport`；可选 `Mode::RequestReply` |
-| `attitude` | `Attitude::Quaternion`；可选 `Attitude::Euler`，由 ZYX 欧拉角转换四元数 |
-| `request_interval_us` | 完成一个请求后至少等待 1000µs；不是每字段输出周期 |
-| `response_timeout_us / max_retries` | 50000µs / 2；超时重试后推进下一字段 |
-| `sensor_to_body / reference` | 与 RS485 同义；应用沿用中央头部安装标定 |
-| `freshness` | 加速度、角速度、姿态各 20ms；温度 1s |
+被动请求为 `CC RID 00 DD 00 00 00 00`，轮询姿态 4 或 3 → 角速度 2 → 加速度 1。按 RID 和接收时间窗口匹配，无事务序号，无法完全区分同 RID 的迟到回复。[解码实现](../../../drivers/imu/dm_imu_can.cpp)要求响应 ID 匹配、flags 为 0、DLC 为 8。
 
-主动模式不发送读取请求，处理模块输出的标准数据帧。被动模式按姿态 → 角速度 → 加速度/温度循环，单次最多一个未完成请求：发送到从机 ID，DLC=8，`CC RID 00 DD 00 00 00 00`，RID 为 4（或 Euler=3）、2、1；接收主机 ID 的对应类型和时间窗口内的回包。CAN 协议没有事务序号，无法完全识别同 RID 的迟到回复；模块必须与所选模式一致，不应在主动输出时用被动模式推断请求匹配。
+| B0 | B1–B7 的解释 | 发布前换算 |
+| --- | --- | --- |
+| 1 | B1 为整数温度，B2/4/6 各起一个小端 u16，X/Y/Z | `raw × 470.4 / 65535 − 235.2` m/s²，同时更新温度 |
+| 2 | B2/4/6 小端 u16，X/Y/Z | `raw × 69.76 / 65535 − 34.88` rad/s |
+| 3 | B2/4/6 小端 u16，顺序 pitch、yaw、roll | pitch 映射 ±90°，另两轴 ±180°，转 rad 后按 roll、pitch、yaw 构造四元数 |
+| 4 | B1–B7 连续四个 14 位数，W/X/Y/Z，高位先行。W 为 `(B1 << 6) + (B2 >> 2)` | 每分量 `raw × 2 / 16383 − 1`，再归一化 |
 
-所有回包为经典 CAN 标准数据帧、DLC=8。加速度按 `raw/65535*470.4-235.2` 转 m/s²；角速度按 `raw/65535*69.76-34.88` 转 rad/s。类型 1 的温度字节直接按整数 ℃ 发布。四元数按 W/X/Y/Z 连续四个 14 位字段拆分，高位先行，每分量 `raw/16383*2-1`，检查范数后归一化；W 的低六位使用 `DATA[2] >> 2`，保留 bit2。Euler 的数据顺序为 pitch/yaw/roll，单位度，转换后才应用安装旋转。只发布所选姿态格式，另一种姿态帧不会替旧姿态续期。
+接收回调入队并记录本机时间。队列溢出会丢弃积压并记录断流。总线异常进入 `Fault`，等待在途 TX 回调结束后复用上下文。排障看 `dm_imu_can` 日志，主动模式 `tx=0` 正常，被动模式对比 `tx/replies/timeouts`。
 
-ISR 只入有界队列并记录本地单调接收时间；采集线程执行解码和安装变换。字段独立盖时间，`fresh_mask` 全部新鲜时为 15。断流自然过期，错误不刷新旧值；总线故障进入 Fault，独占控制器停启恢复，在途 TX 回调退休后才复用发送上下文。若控制器已被其他组件启动，初始化报 `-EBUSY`，不接管电机总线。当前不支持与 `motor::CanBus` 共用同一个控制器。
+## DM-IMU-L1 RS485
 
-每秒输出 `dm_imu_can` 日志：`mode/slave/feedback/rx/updates/tx/replies/timeouts/invalid`。主动模式 `tx=0` 正常；被动模式应看到 `tx/replies` 增长。`init` 失败查 `ImuReceiver::status()`，当前有效性看 `snapshot`；计数与最近错误保留历史，不因成功清零。
+[RS485 源](../../../drivers/imu/dm_imu_rs485.cpp)通过 `AsyncUart` 轮询 2.x 固件，使用[固定 24 字节协议](../../../drivers/imu/dm_imu_protocol.cpp)。帧头 `A5 0D ID RID`，B4 为 0，B5 起为小端 float32，B21 为响应码，末尾 `00 5A`，无 CRC。收发器须抑制本机回显。
 
-`resetReference()` 不发送归零命令；仅在已知远端参考变化后由源所有者调用，递增 epoch、撤销旧姿态、清队列并隔离一个应答超时窗口。在途请求存在时返回 `-EBUSY`，所有者需稍后调用；不能从另一个线程直接调用。远端静默重启不能自动可靠识别。
+默认 ID 1，RID 按 3（四元数）→ 1（角速度）→ 0（加速度）轮询。组帧超时 20 ms，应答超时 50 ms，最多重试 2 次，事务间隔 1 ms。两个向量比例系数默认均为 1，先换算再旋转。UART 块时间戳只有 ms 精度，换算成 µs 后仍保留该精度。
 
-上位机负责选择 CAN、主动/被动模式、波特率、主从地址和输出项并保存。本驱动不自动写配置、归零或校准。开启主动上报时至少选择四元数、角速度、加速度（含温度），位图为 0x0D；开启 Euler 也可，默认不会用它覆盖四元数。若模块已应用安装旋转，软件不能再重复应用同一变换。
+## ImuHeater 与板级 PWM
 
-## 配置与样例
+| 板卡 | `imu-heater` | PWM 周期 |
+| --- | --- | ---: |
+| [MC02](../../../boards/damiao/dm_mc02/dm_mc02.dts) | TIM3_CH4 / PB1 | 20 ms |
+| [Type-C](../../../boards/rm_typec/rm_typec.dts) | TIM10_CH1 / PF6 | 20 ms |
 
-| 配置 | 作用 |
-|---|---|
-| SKYWALKER_IMU | CPP 接口与具体状态核心，不强制总线/PWM |
-| SKYWALKER_IMU_RECEIVER | 每实例后台采集线程，可选驱动 heater；不强制 PWM |
-| SKYWALKER_IMU_BMI088 | SENSOR/BMI08X 采样 |
-| SKYWALKER_ATTITUDE_EKF | 实例化算法，固定数组，无 device/DSP 注册依赖 |
-| SKYWALKER_IMU_HEATER | 可选 PWM 和控制算法 |
-| SKYWALKER_IMU_DM_PROTOCOL | USB/旧串行解析与新 RS485 请求应答解析 |
-| SKYWALKER_IMU_DM_RS485 | 固件 2.x 请求应答 UART_TRANSPORT 后端 |
-| SKYWALKER_IMU_DM_CAN | 独占经典 CAN 接收与可选轮询 |
-| SKYWALKER_IMU_DM_CAN_PASSIVE | 应用/双 IMU 样例选择被动模式，默认 n |
-| SKYWALKER_IMU_DM_CAN_SLAVE_ID / FEEDBACK_ID | 应用/双 IMU 样例的从机/主机地址 |
+[温控器](../../../drivers/imu/imu_heater.cpp)从 `PWM_DT_SPEC_GET(DT_ALIAS(imu_heater))` 接收配置。`init()` 先写零占空比。默认目标 50 °C，控制周期 100 ms，温度超时 200 ms，PID 输出 duty 为 0–1。这个超时比快照温度的 1 s 更短。
 
-[双 IMU 样例](../../../samples/imu/dual_imu/README.md) 同时启用板载采样/滤波/温控和 485-2 外置模块，并给出 VOFA 通道。samples/imu_test 作为单板载入口已迁移新 API，输出 roll/pitch/yaw、温度、duty、fresh_mask 六通道。算法/协议/过期及模拟 PWM 的运行检查见 [主流程验收](../../../tests/vision_imu/README.md)。
+即使本轮未更新，接收线程也检查温度。过期、非有限、低于 −40 °C、达到 65 °C、时间倒退或 PID/PWM 错误都会触发清历史并尝试关闭。查 `heater_error` 和 `heater_disable_error` 区分原始错误与关断失败，后者发生时 duty 保留上次记录。
 
-没有进行实物温控、SPI、RS485、CAN 或姿态方向验收；协议兼容性、方向和实际可持续频率应上板确认。
-更多封装对象的初始化和周期调用见[封装模块调用示例](../call-examples.md)。
+## 编译选择
+
+| [Kconfig](../../../drivers/imu/Kconfig) | 作用 |
+| --- | --- |
+| `CONFIG_SKYWALKER_IMU` | 独立源和快照基础，依赖 `CONFIG_CPP` |
+| `CONFIG_SKYWALKER_IMU_RECEIVER` | 依赖多线程。`CONFIG_SKYWALKER_IMU_RX_STACK_SIZE` 默认 8192 字节，`CONFIG_SKYWALKER_IMU_RX_PRIORITY` 默认 6 |
+| `CONFIG_SKYWALKER_IMU_BMI088` | 依赖 `CONFIG_SENSOR` 及 `CONFIG_BMI08X` 或 `CONFIG_SKYWALKER_SIM_IMU` |
+| `CONFIG_SKYWALKER_ATTITUDE_EKF` / `CONFIG_SKYWALKER_IMU_HEATER` | 分别启用估计器与 PWM 温控，温控还依赖 `CONFIG_PWM` |
+| `CONFIG_SKYWALKER_IMU_DM_CAN` | 依赖 `CONFIG_CAN`。应用用 `CONFIG_SKYWALKER_IMU_DM_CAN_PASSIVE` 选择被动模式，默认 n |
+| `CONFIG_SKYWALKER_IMU_DM_CAN_SLAVE_ID` / `CONFIG_SKYWALKER_IMU_DM_CAN_FEEDBACK_ID` | 应用配置地址，实例最终使用传入的 `Config` |
+| `CONFIG_SKYWALKER_IMU_DM_RS485` | 依赖 `CONFIG_SKYWALKER_UART_TRANSPORT`，选择 `CONFIG_SKYWALKER_IMU_DM_PROTOCOL` |
+
+[IMU API](../../api/imu.md) · [单独检查头部 IMU](../../../samples/bringup/gimbal_head_imu/README.md) · [双 IMU](../../../samples/imu/dual_imu/README.md) · [惯性参考 API](../../api/inertial.md)

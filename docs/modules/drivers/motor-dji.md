@@ -1,95 +1,90 @@
 # DJI CAN 电机驱动
 
-实现位于 `drivers/motor/{motor,can_bus,group}.cpp` 和 `drivers/motor/dji/dji_protocol.cpp`；接口位于 `include/drivers/motor/`。型号、ID、限幅和时序由 C++ 配置，设备树提供物理 CAN 设备。
+> **定位**：配置 M3508、M2006 或 GM6020，按标准 CAN ID 和槽位定位共享电流命令与单轴反馈。  
+> **权威源码**：[型号配置](../../../include/drivers/motor/dji_motor.hpp) · [帧接口](../../../include/drivers/motor/dji_protocol.hpp) · [编解码](../../../drivers/motor/dji/dji_protocol.cpp) · [反馈换算](../../../drivers/motor/motor.cpp) · [共享帧构建](../../../drivers/motor/can_bus.cpp)  
+> **线程 / 周期 / 单位**：应用周期写 **A**，总线 I/O 线程收发。输出轴位置 rad、速度 rad/s，默认命令 10 ms、反馈 20 ms 超时。  
+> **核心不变量**：逐槽判断输出资格。GM6020 仅支持电流模式，确认固件配置后才可设 `current_mode_confirmed = true`。
 
-调用顺序为配置 → Motor → CanBus attach/start → 持续 enable 与 setter/update → commit。电机不存在或短暂离线时仍接收目标；恢复后自动执行最新有效目标。Group 是批量启停工具，每台电机独立执行和恢复。完整并发说明见[电机工作链路](../../guides/motor-workflow.md)。
+## 型号与 ID
 
-## 型号、ID 和电流换算
+| 工厂 / `dji::Model` | 电机 ID | 反馈 ID | 协议满幅 A / raw | 默认减速比 | 温度 |
+| --- | --- | --- | --- | ---: | --- |
+| `m3508` / `M3508C620` | 1–8 | `0x200 + id` | 20 / 16384 | 19 | 有 |
+| `m2006` / `M2006C610` | 1–8 | `0x200 + id` | 10 / 10000 | 36 | 无 |
+| `gm6020` / `GM6020Current` | 1–7 | `0x204 + id` | 3 / 16384 | 1 | 有 |
 
-| 型号 | 反馈 ID | 命令 ID：ID 1–4 / 高 ID | 电机 ID | 协议满幅电流 | 温度反馈 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| M3508-C620 | `0x200 + id` | `0x200` / `0x1FF` | 1–8 | 20 A | 有效 |
-| M2006-C610 | `0x200 + id` | `0x200` / `0x1FF` | 1–8 | 10 A | 无效 |
-| GM6020 current | `0x204 + id` | `0x1FE` / `0x2FE` | 1–7 | 3 A | 有效 |
+`current_limit_a` 必须为正且不超过协议满幅。`gear_ratio` 为电机轴转数除以输出轴转数，按实际传动填写。`dji::describe()` 可查 ID 与槽位，完整配置由 `CanBus::start()` 校验。例如 GM6020 ID 1 与 M3508 ID 5 的反馈都是 `0x205`，同总线会报 `-EADDRINUSE`。
 
-ID 1–4 映射到低命令帧的 slot 0–3，ID 5 起映射到高命令帧的 slot 0–3。一个 8 字节命令帧包含四个 big-endian `int16`。`dji::describe()` 提供反馈 ID、命令 ID、slot、协议满幅和减速比。
+## CAN 共享帧的四槽打包与单槽隔离
 
-量化公式为 `round(目标安培 × 原始满幅 / 协议满幅安培)`。M2006 原始满幅为 10000，其他型号为 16384。3508 的 1 A 约为 819，字节为 `03 33`；−1 A 为 −819，16 位补码为 `FC CD`。ID3 使用 slot 2，即字节 4–5。一个电机离线时只有对应槽位为零，其他槽位正常控制。
+```mermaid
+flowchart LR
+    Low["ID 1 / 2 / 3 / 4<br/>slot = id − 1"] --> L1["M3508 / M2006 · 0x200<br/>槽 0 / 1 / 2 / 3"]
+    Low --> L2["GM6020 · 0x1FE<br/>槽 0 / 1 / 2 / 3"]
+    High["ID 5 / 6 / 7 / 8<br/>slot = id − 5"] --> H1["M3508 / M2006 · 0x1FF<br/>槽 0 / 1 / 2 / 3"]
+    High -->|"仅 ID 5–7"| H2["GM6020 · 0x2FE<br/>槽 0 / 1 / 2，槽 3 固定为零"]
+    L1 --> Ex["例：同一批次的 0x200<br/>四槽初值均为零"]
+    Ex --> Ok["ID 1 / 3 / 4 有效<br/>填入各自的有符号电流"]
+    Ex --> Lost["ID 2 离线<br/>仅槽 1 保持 0"]
+    Ok --> Wire["槽 0：I1 ｜ 槽 1：0 ｜ 槽 2：I3 ｜ 槽 3：I4<br/>每槽两字节，高字节在前"]
+    Lost --> Wire
+```
 
-## 配置与周期调用
+I/O 线程为同一命令 ID 只建一个发送单元。即使由某轴 `disable()` 触发安全帧，也会为同帧其他轴重新判断有效性并保留可用命令。共享物理 CAN 故障的处理见[公共电机模型](motor.md)。
+
+## 8 字节对照与换算
+
+经典标准数据帧，DLC 为 8。下表按从 0 开始的字节索引排列。TX 每槽为大端有符号 16 位数，RX 多字节字段同样高字节在前。
+
+| 字节 | TX 共享命令 | RX 单轴反馈 | 解码后用途 |
+| --- | --- | --- | --- |
+| 0–1 | 槽 0 | `encoder`，无符号，0–8191 | 越界拒收整帧 |
+| 2–3 | 槽 1 | `speed_rpm`，有符号 | `velocity_rad_s = rpm × 2π / (60 × gear_ratio)` |
+| 4–5 | 槽 2 | `current_raw`，有符号 | 在原始满幅内才置 `FeedbackCurrent` |
+| 6 | 槽 3 高字节 | `temperature_raw` | 支持温度的型号按 °C 发布 |
+| 7 | 槽 3 低字节 | 未使用 | 解码器忽略 |
+
+| 方向 | 公式与边界 |
+| --- | --- |
+| 命令 A → raw | `lround(I_A × raw_max / protocol_max_A)`。软件限幅只用于拒绝越界值，不改变比例 |
+| 反馈 raw → A | `current_a = current_raw × protocol_max_A / raw_max` |
+| 示例 | M3508 ID 3 的 +1 A 量化为 819，字节 4–5 为 `03 33`。−1 A 对应 −819，即 `FC CD` |
+
+## 选用位置字段
+
+先检查 `snapshot().feedback_fresh` 和 `feedback.valid` 的对应位。调试原始值时看 `native_dji_feedback_valid` 与 `native_dji_feedback`，同一轴时间戳未严格递增的帧会被拒绝。
+
+| 字段 | 坐标与计算 | 断流后 |
+| --- | --- | --- |
+| `position_rad` | 三型号首帧为 0。相邻编码器差大于 4096 减 8192，小于 −4096 加 8192。累计 tick 再乘 `2π / (8192 × gear_ratio)` | 连续参考失效后等待可信 `reseedPosition()`，同时检查 `position_reference_valid` |
+| `absolute_position_rad` | 仅 1:1 GM6020。将 `encoder − encoder_zero_ticks` 折到 `[-4096,4096)`，乘 `2π / 8192` 得 `[-π,π)`。固定零点范围 0–8191 | 有新鲜 `FeedbackAbsolutePosition` 即可重建最近目标，无需恢复多圈计数 |
+
+## 最小 C++20 调用
+
+启用 `CONFIG_CAN`、`CONFIG_SKYWALKER_DRIVER_MOTOR`、`CONFIG_SKYWALKER_MOTOR_DJI`。下面假定设备树启用了 `can1` 且仅挂这一轴，示范直接电流目标。调用一次 `prepare()`，成功后周期调用 `tick()`。
 
 ```cpp
-using namespace skywalker;
-static motor::Motor drive{motor::dji::m3508({
-    .id = 3,
-    .current_limit_a = 0.3f,
-    .gear_ratio = 3591.0f / 187.0f,
-    .timing = {.feedback_timeout_ms = 20, .command_timeout_ms = 20,
-               .enable_timeout_ms = 100, .retry_interval_ms = 100},
-})};
-static motor::CanBus bus{DEVICE_DT_GET(DT_NODELABEL(can1))};
+#include <drivers/motor/can_bus.hpp>
+#include <zephyr/devicetree.h>
+using namespace skywalker::motor;
 
-int initialize() {
-    const int error = bus.attach(drive);
-    return error < 0 ? error : bus.start();
+static Motor drive{dji::m3508({.id = 3, .current_limit_a = 1.0f})};
+static CanBus bus{DEVICE_DT_GET(DT_NODELABEL(can1))};
+
+int prepare() {
+    const int rc = bus.attach(drive);
+    return rc < 0 ? rc : bus.start();
 }
 
-// run_requested 由用户操作和输入有效期决定，电机状态不改变它。
-void tick(bool run_requested, float current_a) {
-    if (run_requested) {
-        recordCallError(drive.enable());
-        recordCallError(drive.setCurrent(current_a));
-    } else {
-        recordCallError(drive.disable());
+int tick(bool run, float current_a) {
+    int rc = run ? drive.enable() : drive.disable();
+    if (run && rc == 0) {
+        rc = drive.setCurrent(current_a);
+        if (rc < 0) (void)drive.disable();  // 本例在非法输入时取消该轴
     }
-    recordCallError(bus.commit().error);
+    const auto publication = bus.commit();
+    return rc < 0 ? rc : publication.error;
 }
 ```
 
-`recordCallError()` 表示应用自己的错误记录入口。同一物理 CAN 上所有 DJI/DM 电机使用一个 CanBus，由统一发布者协调 setter/update 与每周期一次 commit。
-
-`enable()` 保存持续运行意图，重复调用成功。setter 返回 0 表示目标已保存，不表示设备已经运动。`commit()` 返回 0 表示整条总线最新命令已发布，Recovering 期间也接受发布。命令过期不被重复 commit 续期。
-
-非有限值、超出配置限幅或命令类型不匹配分别返回调用错误，不锁存电机故障。`current_limit_a` 必须为正且不超过协议满幅；`gear_ratio` 是电机轴转数除以输出轴转数。
-
-GM6020 使用实际固定零点 `encoder_zero_ticks`，范围 0–8191，并在确认电流控制模式后填写 `current_mode_confirmed=true`。设备持久模式必须与代码匹配。
-
-## 反馈与位置参考
-
-快照包含 `enabled_requested`、实际 `state`、`feedback_fresh`、最近命令序号／写入时间和历史错误。`active()` 是观测实际执行的辅助查询，上层不得用它阻止目标提交。
-
-`position_rad` 是连续输出轴位置，首帧建立初始坐标；`velocity_rad_s` 为输出轴速度，`current_a` 为实际电流。GM6020 的 1:1 固定零点配置提供 `absolute_position_rad`，范围 `[-π, π)`。检查 `feedback.valid` 后使用字段，检查 `native_dji_feedback_valid` 后使用原始反馈。
-
-连续位置在反馈中断后可能失去可信参考。速度环继续恢复；连续位置轴等待可信坐标，可显式调用 `reseedPosition(known_position_rad)`。GM6020 的绝对角控制可从新的单圈反馈恢复，无需重新定义多圈零点。
-
-反馈帧：
-
-```text
-data[0..1] encoder      big-endian uint16
-data[2..3] speed_rpm    big-endian int16
-data[4..5] current_raw  big-endian int16
-data[6]    temperature uint8
-data[7]    reserved
-```
-
-## 停止与自动恢复
-
-`disable()` 在运行意图真→假时取消此前命令和协议操作；持续重复已停止的 disable 不推进版本，也不擦掉停止后新写入的目标。新目标仍须后续 enable 才执行。
-
-反馈掉线影响本轴实际输出，意图和最新目标保持。新反馈到达后本轴自动恢复；软件 PID 重新建立本轴历史，使用恢复后的反馈计算输出。两参数 `setCurrent(a, sampled_enable_generation)` 用于反馈计算得到的电流，防止掉线前的计算结果直接跨恢复发送；直接电流命令用单参数接口。
-
-CanBus 自行处理传输故障。真实总线故障会影响该物理总线上的输出，其他总线和上层目标生产继续。`BusStatus.last_recovery` 保存重启前错误；当前 Running 状态与历史错误分别理解。
-
-`StopProgress` 表示软件停止帧的发送进度。软件返回成功、CAN TX 完成和机械停止是三个不同事实；失能后机构仍可能自由运动。
-
-## 编译配置
-
-```conf
-CONFIG_CAN=y
-CONFIG_SKYWALKER_DRIVER_MOTOR=y
-CONFIG_SKYWALKER_MOTOR_DJI=y
-```
-
-Timing 字段依次为反馈超时、命令超时、协议超时、重试间隔。默认 20、10、100、100 ms；配置使用具名字段。控制周期应短于命令超时，断点暂停后上层恢复更新即可继续。
-
-样例：[recovery](../../../samples/motor/recovery/)、[dji_speed_control](../../../samples/motor/dji_speed_control/)、[dji_position_control](../../../samples/motor/dji_position_control/)、[mixed_topology](../../../samples/motor/mixed_topology/)。
+反馈闭环计算请用带 `sampled.enable_generation` 的重载或[电机控制器](../control/motor-control.md)。查阅 [DJI API](../../api/motor-dji.md)、[速度样例](../../../samples/motor/dji_speed_control/src/main.cpp)和[位置样例](../../../samples/motor/dji_position_control/src/main.cpp)。

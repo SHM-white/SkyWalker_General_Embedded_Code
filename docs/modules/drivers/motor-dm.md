@@ -1,82 +1,98 @@
-# 达妙 DM CAN 电机驱动
+# 达妙 J4310 CAN 电机驱动
 
-实现位于 `drivers/motor/{motor,can_bus,group}.cpp` 和 `drivers/motor/dm/dm_protocol.cpp`；接口位于 `include/drivers/motor/`。当前支持 J4310-2EC-V1.1。配置在 C++ 中构造，设备树提供物理设备。
+> **定位**：`J4310_2EC_V1_1` 的 MIT、PosVel、Velocity 三种持久模式，含反馈路由、故障握手和协议角展开。  
+> **权威源码**：[配置工厂](../../../include/drivers/motor/dm_motor.hpp) · [协议枚举](../../../include/drivers/motor/dm_protocol.hpp) · [帧编解码](../../../drivers/motor/dm/dm_protocol.cpp) · [角度与确认](../../../drivers/motor/motor.cpp) · [协议调度](../../../drivers/motor/can_bus.cpp)  
+> **线程 / 周期 / 单位**：应用周期写目标，总线线程异步握手。输出轴用 rad、rad/s，力矩用 **N·m**。默认反馈 50 ms、命令 20 ms、单次协议等待 3000 ms、重试间隔 100 ms。  
+> **核心不变量**：持久模式、PMAX、VMAX、TMAX 必须与驱动器一致。清错和使能分别等待对应 TX 之后的真实反馈。
 
-调用顺序为配置 → Motor → CanBus attach/start → 持续 enable 与 setter/update → commit。目标提交不等待电机反馈。掉线、握手和真实驱动故障期间，上层继续提交；底层逐电机自动重试、清错和使能。详细并发约定见[电机工作链路](../../guides/motor-workflow.md)。
+## 选模式和配置
 
-## 模式和配置
+启用 `CONFIG_CAN`、`CONFIG_SKYWALKER_DRIVER_MOTOR` 和 `CONFIG_SKYWALKER_MOTOR_DM`。`id` 范围 1–15。选择工厂只决定主控编解码方式，驱动器的持久模式需事先配置。
 
-持久模式须与电机调试助手一致，分别用 `dm::j4310Mit()`、`j4310PositionVelocity()`、`j4310Velocity()` 创建配置。
+| `dm::ControlMode` / 工厂 | 标准控制 ID | DLC 与载荷 | `Motor` 入口 |
+| --- | --- | --- | --- |
+| `Mit` / `j4310Mit` | `id` | 8，P16、V12、Kp12、Kd12、T12 | `setMit(cmd)` 或 `setTorque(nm)` |
+| `PositionVelocity`（PosVel）/ `j4310PositionVelocity` | `0x100 + id` | 8，两个小端 float32，位置与非负速度上限 | `setPositionVelocity(rad, max_rad_s)` |
+| `Velocity` / `j4310Velocity` | `0x200 + id` | 4，一个小端 float32，有符号速度 | `setVelocity(rad_s)` |
 
 ```cpp
-using namespace skywalker;
-static motor::Motor drive{motor::dm::j4310Mit({
+#include <drivers/motor/motor.hpp>
+using namespace skywalker::motor;
+
+static Motor joint{dm::j4310Mit({
     .id = 1, .master_id = 0x11,
-    .position_max_rad = 12.5f,
-    .velocity_max_rad_s = 30.0f,
-    .torque_max_nm = 10.0f,
-    .torque_limit_nm = 1.0f,
-    .timing = {.feedback_timeout_ms = 50, .command_timeout_ms = 20,
-               .enable_timeout_ms = 3000, .retry_interval_ms = 100},
+    .position_max_rad = 12.5f, .velocity_max_rad_s = 30.0f,
+    .torque_max_nm = 10.0f, .torque_limit_nm = 1.0f,
 })};
-static motor::CanBus bus{DEVICE_DT_GET(DT_NODELABEL(can1))};
 ```
 
-ID 范围为 1–15，Master ID 是标准 CAN 反馈 ID。PMAX、VMAX、TMAX 使用设备实际值，既决定命令量化，也参与反馈解码。软件力矩上限为正且不超过 TMAX。
+这些量程是[样例](../../../samples/motor/dm_mit_control/src/main.cpp)的示例值。三个协议量程均需有限且为正，软件上限满足 `0 < torque_limit_nm ≤ TMAX`。`setTorque()` 产生仅含前馈力矩的 MIT 命令，其余工程量为零。`setMit()` 的软件上限约束 `torque_ff_nm`，驱动器内部的 Kp、Kd 还会产生额外作用。
 
-初始化时 attach 全部电机，再 start 物理总线。控制循环持续调用 enable、模式对应 setter、commit；无需先取得设备反馈。Group 可以批量启停跨 CAN 成员，但不等待或联动成员实际状态。
+## 位布局与共享 master_id
 
-## 模式与字节布局
+`master_id` 是标准反馈 ID，范围 `0x000–0x7FF`。总线先按反馈 ID 筛选，再按 `B0` 低四位分发。两台 DM 可共享反馈 ID，但帧内 ID 必须不同。控制 ID 不得重复或撞上任一反馈 ID。例如 Velocity ID 1 的 `0x201` 会与 DJI M3508 ID 1 的反馈冲突。
 
-| 模式 | 标准 CAN ID | DLC | 数据 | 命令 |
-| --- | ---: | ---: | --- | --- |
-| MIT | motor ID | 8 | 位置 16 bit，速度/KP/KD/力矩各 12 bit | `setTorque()`、`setMit()` |
-| 位置速度 | `0x100 + ID` | 8 | little-endian float 位置与速度上限 | `setPositionVelocity()` |
-| 速度 | `0x200 + ID` | 4 | little-endian float 速度 | `setVelocity()` |
+| 字节 | MIT TX（高位先行） | 三种模式共用 RX（DLC 8） |
+| --- | --- | --- |
+| B0 | P[15:8] | 高 4 位状态，低 4 位电机 ID |
+| B1 | P[7:0] | P[15:8] |
+| B2 | V[11:4] | P[7:0] |
+| B3 | V[3:0]、Kp[11:8] | V[11:4] |
+| B4 | Kp[7:0] | V[3:0]、T[11:8] |
+| B5 | Kd[11:4] | T[7:0] |
+| B6 | Kd[3:0]、T[11:8] | MOS 温度 °C |
+| B7 | T[7:0] | 转子温度 °C，同时发布为 `feedback.temperature_c` |
 
-MIT 有符号工程量通过线性偏移量化到无符号字段：`(value - min) × ((1 << bits) - 1) / (max - min)`。KP 范围为 0–500，KD 为 0–5。量化和字节打包由已有协议函数完成，应用只传工程单位。
+每个拼接字节先列高位。P、V、T 分别以 ±PMAX、±VMAX、±TMAX 映射，Kp 为 0–500，Kd 为 0–5。令 `M = 2ⁿ − 1`，编码先检查范围，再将 `(x − min) × M / (max − min)` 向零截断并限制到 M。解码为 `raw × (max − min) / M + min`。
 
-`setTorque()` 生成零 KP/KD、零位置速度、仅前馈力矩的 MIT 命令。软件位置／速度 PID 输出 N·m 时，使用携带实际反馈执行代次的两参数力矩提交。原生模式直接目标使用单参数 setter。
+`DriveStatus` 的 `0x0` 为 `Disabled`，`0x1` 为 `Enabled`。`0x8–0xE` 依次为过压、欠压、过流、MOS 过温、电机过温、通信丢失、过载。其余值映射为 `Unknown`，也按故障处理。查看 `native_drive_status_valid` 和 `native_temperatures_valid` 后再读原始状态和两路温度。
 
-| 特殊命令 | 末字节 | 用途 |
-| --- | ---: | --- |
-| ClearError | `0xFB` | 清驱动故障 |
-| Enable | `0xFC` | 使能 |
-| Disable | `0xFD` | 失能 |
-| SaveZero | `0xFE` | 持久化零点，仅底层协议提供 |
+## 协议恢复与 ±PMAX 展开角
 
-特殊帧前七字节为 `FF`。自动恢复只使用协议清错、使能、停止及必要探测，不自动 SaveZero。
+特殊帧沿用当前模式的控制 ID，DLC 为 8，B0–B6 均为 `FF`。
 
-## 反馈和逐轴恢复
+| B7 | `SpecialCommand` | 使用时机 |
+| --- | --- | --- |
+| `0xFB` | `ClearError` | 仍请求运行且有新鲜故障状态 |
+| `0xFC` | `Enable` | 无新鲜故障或清错已确认，尝试激活 |
+| `0xFD` | `Disable` | 用户停止或清错后的探测 |
+| `0xFE` | `SaveZero` | 仅协议层提供，自动恢复和 `reseedPosition()` 都不会发送 |
 
-反馈 ID 为 Master ID，`data[0]` 高四位为设备状态，低四位为 motor ID。共享 Master ID 的设备按帧内 ID 分发；重复 ID、命令冲突及 TX/RX 冲突在 start 时报告配置错误。
-
-快照的 `enabled_requested` 表示上层意图；`state` 和 `output_permitted` 描述实际执行。`feedback.valid`、`feedback_fresh` 描述测量有效性。原生 MOS／转子温度和设备状态仅在对应 valid 标记为真时使用。
-
-设备报告过压、欠压、过流、过温、通信丢失或过载时，本轴 Fault；底层限频 ClearError，得到对应操作之后的真实 Disabled 反馈，再自动 Enable。故障持续则继续本轴重试，其他电机正常运行。
-
-Enable 与反馈顺序用 callback 顺序号确认，不用毫秒相等推断先后。缺少反馈也允许发起协议尝试，设备稍后接入可自动运行。必要的探测发送零力矩／速度，位置速度模式只在知道原生位置时使用当前位置；不伪造零位置。
-
-`feedback.position_rad` 是连续参考，`native_position_rad` 是本次解码的原生位置。多圈参考中断后不能自动猜回原坐标；速度控制恢复，依赖多圈参考的轴只等待自己的可信参考。显式 reseed 后继续最新目标。
-
-## 命令接收、停止和诊断
-
-合法 setter 在设备离线和 Fault 时返回 0。负返回值表示参数、模式、范围或写入者错误，不能用于撤销其他轴。commit 返回发布结果，Recovering 期间持续覆盖最新命令。重复 commit 不刷新原命令年龄。
-
-停止取消此前命令与旧协议操作；持续已停 disable 幂等。停止后写入的新目标保存在缓存，之后 enable 才运行。`StopProgress` 的 Pending、TxComplete、DriveConfirmed、Unreachable 分别表示等待发送、发送完成、真实 Disabled 确认、暂未确认，不能当成机械停止测量。
-
-正常掉电恢复无需控制台重新复位。观察最近命令序号、运行意图、反馈年龄、实际状态、retry_count、BusStatus.last_tx 和 last_recovery。实际 CAN 整体不可用时，该总线无法执行；其他总线持续工作。
-
-## 资源和使用
-
-```conf
-CONFIG_CAN=y
-CONFIG_SKYWALKER_DRIVER_MOTOR=y
-CONFIG_SKYWALKER_MOTOR_DM=y
+```mermaid
+flowchart TD
+    Start["持续请求运行，当前未激活"] --> Fault{"有新鲜的驱动故障？"}
+    Fault -->|"有"| Clear["ClearError (0xFB)<br/>记录 TX 完成回调序号 c"]
+    Clear --> Check{"Disabled 且 RX 序号大于 c？"}
+    Check -->|"确认"| Enable["Enable (0xFC)<br/>记录 TX 完成回调序号 e"]
+    Fault -->|"无"| Enable
+    Enable --> Ready{"Enabled 且 RX 序号大于 e？"}
+    Ready -->|"确认"| Active["Active<br/>enable_generation 递增"]
+    Check -->|"未确认"| Wait["忽略旧确认，必要时探测<br/>尝试超时后按间隔重试"]
+    Ready -->|"未确认"| Wait
+    Wait --> Start
+    Active -->|"再次报告故障"| Start
+    Rx["每个被接收的反馈<br/>按 callback_order 去除旧事件"] --> Status["状态字段用于确认握手"]
+    Status -.-> Check
+    Status -.-> Ready
+    Rx --> Raw["P16 → native_position_rad<br/>首帧保留原始角，计数为 0"]
+    Raw --> Diff{"后续 raw − previous"}
+    Diff -->|"小于 −PMAX"| Up["native_wrap_count 加 1"]
+    Diff -->|"大于 +PMAX"| Down["native_wrap_count 减 1"]
+    Diff -->|"其余"| Same["计数不变"]
+    Up --> Angle["native_unwrapped_position_rad<br/>raw + count × 2 × PMAX"]
+    Down --> Angle
+    Same --> Angle
+    Keep["disable() / reseedPosition()<br/>均保留原始角和跨度计数"] -.-> Angle
 ```
 
-J4310 默认反馈 50 ms、命令 20 ms、协议等待 3000 ms、重试间隔 100 ms，使用具名 Timing。每条 CAN 一个工作线程，协议任务限频轮转并与正常目标交替，缺失设备不会占满发送机会。
+同一毫秒内也能用回调序号判先后。清错探测可发 `Disable`，使能探测用中性目标。MIT 各工程量置零，Velocity 速度置零，PosVel 使用已知原生位置和零速度上限，缺少位置就跳过。进入 `Active` 后有 100 ms 宽限，随后再收到 `Disabled` 会记录 `UnexpectedDisabled`。用户取消运行时中止自动尝试，详见[停止进度](motor.md)。
 
-首次使用核对 CAN、ID、Master ID、持久模式和 PMAX/VMAX/TMAX。恢复后继续运动是默认行为，现场应在能够正常运动的条件下接入电机电源。
+| 位置读数 | 本例 PMAX = 12.5 rad 时的含义 |
+| --- | --- |
+| `native_position_rad` | 本次协议角，跨边界可能从 +12.4 跳到 −12.4 rad |
+| `native_unwrapped_position_rad` | 跨度为 25 rad，向上跨界后 `−12.4 + 25 = 12.6` rad。跨度与机械一圈 `2π` 不同 |
+| `feedback.position_rad` | 首帧相对位置为 0，正常时累计修正过的差分。参考丢失后需由已知连续坐标重设 |
 
-样例：[dm_mit_control](../../../samples/motor/dm_mit_control/)、[dm_velocity_control](../../../samples/motor/dm_velocity_control/)、[dm_position_control](../../../samples/motor/dm_position_control/)、[dm_mit_velocity_control](../../../samples/motor/dm_mit_velocity_control/)、[dm_mit_position_control](../../../samples/motor/dm_mit_position_control/)。
+展开计数在反馈间断时也保留，但相邻读数无法辨识超过半跨度的真实运动。间断或设备重启后要独立判断坐标是否仍可信。
+
+[DM API](../../api/motor-dm.md) · [原生速度](../../../samples/motor/dm_velocity_control/) · [原生位置速度](../../../samples/motor/dm_position_control/) · [MIT 软件速度环](../../../samples/motor/dm_mit_velocity_control/) · [MIT 软件位置环](../../../samples/motor/dm_mit_position_control/)
