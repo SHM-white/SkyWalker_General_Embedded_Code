@@ -1,0 +1,18 @@
+config SKYWALKER_STATUS_BUZZER
+    bool "Non-blocking status buzzer pattern player"
+    depends on CPP && MULTITHREADING
+    help
+        Play static tone patterns on the buzzer0 PWM channel from a worker.
+        Without PWM or an enabled buzzer0 alias the C++ API is a no-op.
+
+config SKYWALKER_STATUS_BUZZER_STACK_SIZE
+    int "Status buzzer worker stack size"
+    depends on SKYWALKER_STATUS_BUZZER
+    default 1024
+    range 512 4096
+
+config SKYWALKER_STATUS_BUZZER_PRIORITY
+    int "Status buzzer preemptible thread priority (larger means lower priority)"
+    depends on SKYWALKER_STATUS_BUZZER
+    default 12
+    range 0 15

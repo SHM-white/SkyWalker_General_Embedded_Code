@@ -33,6 +33,16 @@
 		};
 	};
 
+	pwmbuzzer {
+		status = "okay";
+		compatible = "pwm-leds";
+
+		buzzer: buzzer_pwm {
+			pwms = <&pwm_buzzer 2 PWM_USEC(250) PWM_POLARITY_NORMAL>; // TIM12_CH2 PB15 (4 kHz resonant)
+			label = "buzzer";
+		};
+	};
+
 	// PWM wiring only; ImuHeater owns temperature control.
 	imu_heater_config {
 		compatible = "pwm-leds";
@@ -45,6 +55,7 @@
 	aliases {
 		sw0 = &user_button;
 		led-strip = &rgb_led;
+		buzzer0 = &buzzer;
 		telemetry-uart = &usart1;
 		remote-uart = &uart5;
 		usart1 = &usart1;
@@ -154,6 +165,17 @@
 		status = "okay";
 		pinctrl-names = "default";
 		pinctrl-0 = <&tim3_ch4_pb1>;
+	};
+};
+
+&timers12 {
+	status = "okay";
+	st,prescaler = <239>; /* 240 MHz TIMPCLK1 / 240 = 1 MHz */
+
+	pwm_buzzer: pwm {
+		status = "okay";
+		pinctrl-names = "default";
+		pinctrl-0 = <&tim12_ch2_pb15>;
 	};
 };
 
