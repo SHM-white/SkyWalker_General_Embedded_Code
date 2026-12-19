@@ -1,191 +1,199 @@
-# 11 调试与观测
+# 声光诊断与遥测观测
 
-## 板载声光初步诊断（WS2812 状态灯 + 无源蜂鸣器）
+> **定位**：上电先靠板载声光做秒级分诊，再经 UART7 921600 异步 DMA 诊断链切换文本日志、VOFA 曲线或 SirinLink V2 遥测，无需为了换模式反复烧录。  
+> **权威源码 / 配置**：[BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp) · [灯光映射](../../include/robotics/vehicle/led_status.hpp) · [诊断实现](../../lib/robotics/vehicle_diagnostics.cpp) · [默认参数](../../include/robotics/vehicle/diagnostics_config.hpp) · [common.overlay](../../config/vehicle/installed/common.overlay)  
+> **核心参数 / 不变量**：UART7 `921600 8N1`（PE8 TX / PE7 RX），上电默认 `Vofa` / `20 ms`；发送侧 `control_queue`（8×512 B）+ `diagnostic_queue`（16×512 B），`__nocache` DMA `tx_buffer`（512 B）+ `rx_buffers`（2×256 B）。声光仅反映诊断状态，不授予运动权限；上电 450 ms 内仅 `EStop` 与 `InitFault` 可抢占开机音。
 
-先看灯色和节拍，再听一组提示音，最后用串口确认具体原因。两板的 [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp) 共用[灯态映射](../../include/robotics/vehicle/led_status.hpp)、[灯光时序](../../include/drivers/led/led_patterns.hpp)和[蜂鸣时序](../../include/drivers/buzzer/buzzer_patterns.hpp)。声光只反映诊断状态，不能据此判断电机是否已断电。
+## 双层诊断体系与运行期切换
 
-**上电前 450 ms** 内，`start()` 把灯设为 `Initializing`，蜂鸣器默认播放一次 Boot。此时 LED 仍随每次更新变化，只有 `EStop` 和 `InitFault` 可以立即打断开机音。窗口结束后按当前信号播放。相同请求默认不重启曲谱，正常 `Running` 静音。
+```mermaid
+flowchart LR
+    subgraph L1["第一层：板载声光即时分诊 (BoardIndicator)"]
+        App["GimbalApp / ChassisApp<br/>周期上报 reason / active / estop / error"]
+        Led["StatusLed (WS2812 / SPI6)<br/>每次 update() 即时刷新灯效"]
+        Buz["StatusBuzzer (PWM TIM12_CH2 / PB15)<br/>450 ms 窗口内仅 EStop / InitFault 抢占"]
+        App --> Led
+        App --> Buz
+    end
 
-表中时间均为 ms。灯光“亮/灭”按所列时长循环，单色常亮保持该颜色。蜂鸣“频率 × 时长”使用 Hz × ms，“停”为静音。先匹配前两行覆盖条件，再查 `DiagnosticReason`。
+    subgraph L2["第二层：UART7 921600 异步 DMA 诊断链 (Diagnostics)"]
+        CtrlQ["control_queue (8 × 512 B)<br/>高优先级：SirinLink V2 响应"]
+        DiagQ["diagnostic_queue (16 × 512 B)<br/>观测流：Log / VOFA / 遥测"]
+        Worker["diagnostic_worker 线程<br/>栈 2048 B / prio 12 / 先读控制队列"]
+        DmaTx["__nocache tx_buffer (512 B)<br/>单帧在途，等待 tx_done (250 ms)"]
+        Uart7["UART7 921600 8N1<br/>PE8 TX / PE7 RX"]
+        DmaRx["__nocache rx_buffers (2 × 256 B)<br/>双缓冲轮转接收上位机指令"]
 
-| 条件或原因 | LedStatus 与灯光 | BuzzerSignal 与节拍 | 第一项检查 |
+        App --> CtrlQ
+        App --> DiagQ
+        CtrlQ --> Worker
+        DiagQ --> Worker
+        Worker --> DmaTx
+        DmaTx --> Uart7
+        Uart7 --> DmaRx
+    end
+
+    subgraph Out["输出模式与运行期控制（无需重烧）"]
+        M_Log["Log：启动身份 + 事件 + 1 Hz 摘要"]
+        M_Vofa["VOFA JustFloat：云台 schema 113 /<br/>底盘 schema 109 / 独立工程 layout 1"]
+        M_Sirin["SirinLink V2：按目录订阅 + CONFIG"]
+        M_Off["Off：关闭诊断输出"]
+        Cmd["运行时指令（需接 PE7 RX）<br/>ASCII: mode=vofa|log|off|sirinlink|default<br/>ASCII: period=5..1000<br/>SirinLink CONFIG: diag.mode (0..3)"]
+
+        Uart7 --> M_Log
+        Uart7 --> M_Vofa
+        Uart7 --> M_Sirin
+        Uart7 --> M_Off
+        DmaRx --> Cmd
+        Cmd -.->|"原子更新 mode / period"| Worker
+    end
+```
+
+## 1. 板载声光速查（WS2812 + 无源蜂鸣器）
+
+现场先看灯色与节拍，再听提示音，最后接 UART7 核对具体错误码。两板的 [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp) 共用 [灯态映射](../../include/robotics/vehicle/led_status.hpp)、[灯光时序](../../include/drivers/led/led_patterns.hpp) 与 [蜂鸣时序](../../include/drivers/buzzer/buzzer_patterns.hpp)。驱动内部机制见 [板载声光模块](../modules/drivers/indicators.md)。
+
+- **开机音窗口**：`start()` 将灯设为 `Initializing`，蜂鸣器默认播放一次 `Boot`（300 ms），并在接下来 **450 ms**（`kBootChimeGraceMs`）内只允许 `EStop` 和 `InitFault` 打断开机音；LED 仍随每次 `update()` 立即更新。
+- **匹配顺序**：先匹配前两行覆盖条件（`emergency_stop`、`execution_error < 0`），再查 `DiagnosticReason`。相同曲谱默认不重启，正常 `Running` 保持静音。
+- **表格记号**：灯光“亮/灭”单位为 ms，常亮表示保持单色；蜂鸣“频率×时长”单位为 Hz×ms，“停”为静音。
+
+| 条件或 `DiagnosticReason` | `LedStatus` 与灯效 | `BuzzerSignal` 与节拍 | 第一项检查 |
 | --- | --- | --- | --- |
-| `emergency_stop=true` | `EStop` 红常亮 | `EStop` 循环，4000×120、停80、4000×120、停880 | 保持停机，检查急停输入和动力支路 |
-| `execution_error < 0` | `Fault` 红 150/150 | `InitFault` 循环，3800×160、2200×160、停120、3800×160、2200×160、停1440 | 读执行错误码，查电机供电和对应 CAN |
-| `InitFailed` | `Fault` 红 150/150 | `InitFault` 同上，双组高低音循环 | 查首个失败的初始化事件、`power1` 和总线接线 |
-| `Configuration` | `Fault` 红 150/150 | `InitFault` 同上，双组高低音循环 | 核对车型、IMU 安装与接线确认值 |
-| `TransportError` | `Initializing` 蓝 150/850 | `InitFault` 同上，双组高低音循环 | 核对串口分配、TX/RX、共地和波特率 |
-| `RemoteStale` | `LinkLost` 琥珀亮120、灭120、亮120、灭640 | `LinkLost` 循环，3200×90、停90、3200×90、停2730 | 查 DR16 供电、配对及 UART5 RX |
-| `PeerStale` | `LinkLost` 同上，琥珀双闪 | `LinkLost` 同上，每 3 s 两短鸣 | 查对板供电、板间交叉接线及 1 Mbps，云台还需查大 Yaw 反馈 |
-| `FeedbackStale` | `Recovering` 蓝 350/350 | `SensorFault` 循环，2800×80、停80、2800×80、停80、2800×80、停2600 | 查电机供电、CAN ID 和反馈年龄，底盘同时查航向保持 |
-| `ImuStale` | `Recovering` 蓝 350/350 | `SensorFault` 同上，每 3 s 三短鸣 | 查 BMI088 的 SPI2 或头部 IMU 的 CAN3、参考代次和时间戳 |
+| `emergency_stop=true` | `EStop` 红常亮 | `EStop` 循环：4000×120、停80、4000×120、停880 | 保持停机，查急停输入与动力支路 |
+| `execution_error < 0` | `Fault` 红 150/150 | `InitFault` 循环：3800×160、2200×160、停120、3800×160、2200×160、停1440 | 查负错误码、电机供电与对应 CAN |
+| `InitFailed` | `Fault` 红 150/150 | `InitFault` 同上，双组高低音循环 | 查首个失败的初始化事件、`power1` 与总线接线 |
+| `Configuration` | `Fault` 红 150/150 | `InitFault` 同上，双组高低音循环 | 核对车型标定、IMU 安装与确认标志 |
+| `TransportError` | `Initializing` 蓝 150/850 | `InitFault` 同上，可抢占开机音 | 核对串口分配、TX/RX 交叉、共地与波特率 |
+| `RemoteStale` | `LinkLost` 琥珀 120/120/120/640 | `LinkLost` 循环：3200×90、停90、3200×90、停2730 | 查 DR16 供电、配对与 UART5 RX（PD2） |
+| `PeerStale` | `LinkLost` 琥珀双闪 | `LinkLost` 同上，每 3 s 两短鸣 | 查对板供电、板间交叉线与 1 Mbps；云台同时查大 Yaw 反馈 |
+| `FeedbackStale` | `Recovering` 蓝 350/350 | `SensorFault` 循环：2800×80、停80、2800×80、停80、2800×80、停2600 | 查电机供电、CAN ID 与反馈年龄；底盘同时查航向保持 |
+| `ImuStale` | `Recovering` 蓝 350/350 | `SensorFault` 同上，每 3 s 三短鸣 | 查板载 BMI088（SPI2）或头部 IMU（CAN3）、参考代次与时间戳 |
 | `CycleInvalid` | `Initializing` 蓝 150/850 | `SensorFault` 同上，每 3 s 三短鸣 | 查调试器是否暂停、控制周期与超时记录 |
-| `CommandStale` | `Recovering` 蓝 350/350 | `Silent` 静音 | 查输入源是否持续发送、会话和命令年龄 |
-| `Disarmed` | `Disarmed` 琥珀常亮 | `Disarmed` 单次，2400×60、停10 | 查拨杆、归中状态及解锁条件 |
+| `CommandStale` | `Recovering` 蓝 350/350 | `Silent` 静音 | 查输入源是否持续发送、会话与命令年龄 |
+| `Disarmed` | `Disarmed` 琥珀常亮 | `Disarmed` 单次：2400×60（10% 占空比）、停10 | 查遥控拨杆、归中状态与解锁条件 |
 | `Permission` | `Disarmed` 琥珀常亮 | `Disarmed` 同上，单次 | 查权限来源接线与最近有效许可 |
-| `Ready` 且未活动 | `Ready` 绿常亮 | `Ready` 单次，3500×70、停50、4000×100、停10 | 核对设备反馈和运行请求 |
-| `Ready` 且活动 | `Running` 青 100/900 | `Running` 静音 | 对照各轴 Active 和电机在线位 |
-| `Boot` | `Boot` 紫 100/100，共三闪，单次 | `Boot` 单次，2700×70、停30、3300×70、停30、4000×90、停10 | 反复出现时查供电与复位 |
-| 其余未匹配原因 | `Initializing` 蓝 150/850 | `Silent` 静音 | 查启动事件及当前固件角色 |
+| `Ready` 且未活动 | `Ready` 绿常亮 | `Ready` 单次：3500×70、停50、4000×100、停10 | 核对设备反馈与运行请求 |
+| `Ready` 且活动 | `Running` 青 100/900 | `Running` 静音 | 对照各轴 `Active` 与电机在线位图 |
+| `Boot` | `Boot` 紫 100/100（三闪，单次） | `Boot` 单次：2700×70、停30、3300×70、停30、4000×90、停10 | 反复出现时查供电跌落与复位原因 |
+| 其余（含 `Aligning`） | `Initializing` 蓝 150/850 | `Silent` 静音 | 查启动事件与当前固件角色 |
 
-表中包含通用映射。两个正式应用当前传给 `update()` 的急停参数均为 false，普通撤权不会点亮急停红灯。两板实际产生哪些原因及判断顺序见[主循环流程](../applications/main-loop-flow.md)。例如底盘四轮和大 Yaw 只要有一路活动就可能报 Running。
+> 两套正式应用当前传给 `BoardIndicator::update()` 的 `emergency_stop` 参数均为 `false`，普通撤权显示 `Disarmed` 而非 `EStop`。两板产生各原因的具体分支顺序见 [双主控主循环流程](../applications/main-loop-flow.md)。
 
-### 单独检查蜂鸣器
+### 单独检查蜂鸣器与静音控制
 
-- MC02 板载 MLT-5020 由 `buzzer0`（TIM12_CH2 / PB15）驱动，计数时钟 1 MHz，谐振频率 4 kHz。可先用 [samples/status_buzzer](../../samples/status_buzzer/README.md) 独立检查，构建命令见[样例索引](../getting-started/samples.md)。`HardwareTest` 曲谱依次播放 2000、2800、3500、4000 Hz，各 200 ms，单次。
-- `BoardIndicator::setBuzzerMuted(true)` 只静音，灯态照常更新。传 false 解除静音时从最新请求的第一步开始播放。可用 `isBuzzerMuted()` 查询。
-- 始终无声时，先排除正常静音，再查 `CONFIG_SKYWALKER_STATUS_BUZZER`、`CONFIG_PWM` 和 `buzzer0` 节点状态。[StatusBuzzer](../../include/drivers/buzzer/status_buzzer.hpp) 不可用时使用空实现，不能仅凭 `start()` 返回 0 判断硬件可用。
+- MC02 板载 MLT-5020 接 `buzzer0`（TIM12_CH2 / PB15，计数时钟 1 MHz，谐振频率 4 kHz）。独立验证使用 [samples/status_buzzer](../../samples/status_buzzer/README.md)（构建命令见 [样例索引](../getting-started/samples.md)），`HardwareTest` 依次单次播放 2000、2800、3500、4000 Hz（各 200 ms）。
+- 调参静音可调用 `BoardIndicator::setBuzzerMuted(true)`，仅关闭 PWM 发声，LED 照常更新；解除静音后从最新请求曲谱的第一步开始播放。状态通过 `isBuzzerMuted()` 查询。
+- 始终无声时先排除 `Running` / `Silent` / 已静音，再核对 `CONFIG_SKYWALKER_STATUS_BUZZER`、`CONFIG_PWM` 与 `buzzer0` 节点状态。[StatusBuzzer](../../include/drivers/buzzer/status_buzzer.hpp) 编译条件不满足时退化为空实现（`available == false`），`start()` 返回 0 并不代表硬件可用。
 
-## 0. 当前实车通过 DAPLink 观察
+## 2. 实车 UART7 921600 诊断与运行期模式切换
 
-两板共享 [installed 配置](../../config/vehicle/installed/README.md)。[common.overlay](../../config/vehicle/installed/common.overlay) 将 `diagnostic-uart` 绑定到 UART7，按 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 的诊断速率使用 **921600 8N1**。候选接线为 PE8 TX 接 DAPLink RX 并共地，实际接头仍需确认。板间云台 USART10 ↔ 底盘 USART1 使用 1 Mbps。
+两板共享 [installed 配置](../../config/vehicle/installed/README.md)。[common.overlay](../../config/vehicle/installed/common.overlay) 将 `diagnostic-uart` 绑定到 **UART7（921600 8N1）**，资源日志标注 `UART7/PE8-TX,PE7-RX`（板间链路则为云台 USART10 ↔ 底盘 USART1，**1 Mbps**）。`gimbal.conf` 与 `chassis.conf` 均启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y` 与 `CONFIG_SKYWALKER_SIRIN_LINK=y`。
 
-`gimbal.conf` 和 `chassis.conf` 均启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y` 和 `CONFIG_SKYWALKER_SIRIN_LINK=y`。先核对固件输出模式，同一时刻只让一个工具占用诊断串口。
+### 队列、DMA 缓冲与非阻塞边界
 
-| 输出模式 | 主机与观察内容 |
-| --- | --- |
-| Log | 串口终端查看车型与版本、启动事件、低频状态和原因变化。 |
-| VOFA | 选择 JustFloat。正式云台为 [schema 113，32 通道](../dev/云台双轴响应VOFA通道说明.md)，底盘为 [schema 109，49 通道](../../applications/sentry_chassis/README.md)。多数独立上车工程使用 19 通道布局 1。 |
-| SirinLink V2 | 使用匹配 V2 的上位机和对应板角色的通道目录。不要按文本或 JustFloat 解码。 |
+[vehicle_diagnostics.cpp](../../lib/robotics/vehicle_diagnostics.cpp) 在 `SYS_INIT(POST_KERNEL, 99)` 初始化诊断口并启动后台线程 `diagnostic_worker`（栈 2048 B，优先级 12）：
 
-按原工程配置选择输出并重新构建、烧录。无效反馈可为 NaN，未知年龄为 -1。停流时检查主机采集时间，不能继续使用最后一个样本。
+- **双队列隔离**：`control_queue`（**8 × 512 B**）专供 SirinLink V2 响应帧（如 `HELLO` / `QOS` / `LIST`），`diagnostic_queue`（**16 × 512 B**）承接文本日志、VOFA 与周期遥测；worker 每轮优先取控制队列，避免高频遥测饿死控制应答。满队非阻塞丢弃并累计 `dropped_packets`，控制线程永不等待串口。
+- **独立 `__nocache` DMA 缓冲**：异步发送使用 `tx_buffer`（**512 B**，`__nocache`、32 B 对齐），单帧在途并等待 `tx_done`（250 ms 超时则 `uart_tx_abort` 记丢包）；异步接收使用 `rx_buffers`（**2 × 256 B**，`__nocache`、32 B 对齐）双缓冲轮转。无异步 API 的板卡自动退回 `uart_poll_out`。
+- **独占所有权**：共享配置已删除 `zephyr,console` / `zephyr,shell-uart` 并禁用默认 UART 日志后台，由专用 `vehicle_diagnostic_backend` 统一决定文本是否入队。**严禁**对 UART7 再次调用 `vofa_init()`、挂载 `AsyncUart` 或同时被两个上位机打开。
 
-共享系统配置从初始化阶段关闭 console/shell/banner 和默认 UART 日志后台，由专用诊断后台决定文本是否入队。实车诊断使用 16 包队列与独立发送 worker；满队列丢观测并统计，控制线程不等待串口。不要在同口再调用 `vofa_init()`、启动 AsyncUart 或直接打印文本。下面的 `lib/vofa` 和 USB 示例仍适用于其他独占观测口的通用台架。
+### 四种输出模式与协议格式
 
-先选无电机的 `gimbal_io`/`chassis_io`，并确认诊断已启用，再观察 RC、CAN IMU 和板间链路，随后进入单轴动作。当前编译通过记录不代表任何机构已经完成现场验证。
+| 输出模式 | 上电默认 | 适用工具与通道布局 |
+| --- | --- | --- |
+| `Vofa` | **是**（20 ms） | VOFA+ JustFloat。正式云台为 [schema 113（32 通道，132 B/帧）](../dev/云台双轴响应VOFA通道说明.md)；底盘为 [schema 109（49 通道，200 B/帧）](../../applications/sentry_chassis/README.md)；独立上车工程为 layout 1（19 通道，80 B/帧）。 |
+| `Log` | 否 | 串口终端查看启动身份（`app/role/vehicle/hardware/calibration`）、初始化事件、原因跳变与 1 Hz 状态摘要。 |
+| `SirinLink` | 否 | 匹配 SirinLink V2 的上位机与板角色通道目录（云台/底盘独立 catalog）；勿按文本或 JustFloat 解码。 |
+| `Off` | 否 | 关闭常规遥测与日志输出，仅保留串口接收以便切回其他模式。 |
 
-## 1. VOFA+ JustFloat
+> 无效反馈编码为 `NaN`，未知年龄（`UINT32_MAX`）编码为 `-1.0f`。上位机停流时先检查时间戳与接收计数，不要把最后一个缓存样本误判为实时反馈。
 
-`lib/vofa` 的发送帧是：
+### 运行期切换模式与周期（无需重烧）
 
-```text
-[little-endian float0] ... [little-endian floatN-1] [00 00 80 7F]
-```
+只要把主机 TX 接到板端 **UART7 RX（PE7）并共地**，即可在运行期实时切换输出模式与周期，修改立即生效且不会打断控制线程：
 
-末尾 `0x7F800000` 是同步标记。USART 和 USB CDC ACM 共用 IRQ/FIFO 收发接口：`vofa_send()` 将完整帧复制进实例自己的队列并立即返回，驱动回调负责分段发送。USART 的 VOFA 路径不再使用 UART Async/DMA API。启用：
+| 控制通道 | 指令 / 参数 | 有效取值与行为说明 |
+| --- | --- | --- |
+| UART ASCII 行指令（非 SirinLink 模式，`\n` 结尾，忽略 `\r`，`=` 两侧勿加空格） | `mode=vofa` / `mode=log` / `mode=off` / `mode=sirinlink` / `mode=default` | 立即切换输出模式；`default` 恢复编译期默认值；同步更新 SirinLink 参数镜像。切入 `sirinlink` 后同批次后续字节立刻交给协议解析。 |
+| UART ASCII 行指令 | `period=<ms>` | 仅接受 `0..1000` 的无符号十进制整数，小于 `5` 时钳位到 **5 ms**，大于 `1000` 忽略；同步更新 SirinLink 参数 `index=1`。 |
+| SirinLink V2 `CONFIG`（SirinLink 模式） | `diag.mode`（`index=0`） | 外部编号：`0=vofa`、`1=log`、`2=off`、`3=sirinlink`。离开模式 `3` 时自动清空订阅表。 |
+| SirinLink V2 `CONFIG`（SirinLink 模式） | `diag.period`（`index=1`） | 接受 **5..1000 ms**，越界忽略。 |
 
-```conf
-CONFIG_SKYWALKER_LIB_VOFA=y
-```
+若现场仅接单向 TX（未接 PE7 RX），可在 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 中修改编译期上电默认值 `diagnostic_output`、`diagnostic_period_ms` 后重新编译烧录。
 
-库自动选择 `CONFIG_UART_INTERRUPT_DRIVEN=y`。其他设备如果需要异步 UART，仍可启用 `CONFIG_UART_ASYNC_API`，但不能对 VOFA 所占用的同一设备再注册 Async 回调。
+上车调试建议先烧无电机的 `gimbal_io` / `chassis_io` 确认 RC、CAN IMU 与板间链路，再进入单轴动作；构建通过不代表硬件已验收。
 
-### 初始化时切换设备
+## 3. 独立台架观测：`lib/vofa` 与 USB CDC ACM
+
+正式整车使用上述 `Diagnostics` 后端；独立驱动/算法台架（独占其他串口或 USB CDC ACM）可使用 `lib/vofa`（`CONFIG_SKYWALKER_LIB_VOFA=y`，自动选择 `CONFIG_UART_INTERRUPT_DRIVEN=y`）。
+
+- **帧格式**：`[little-endian float0 ... floatN-1][00 00 80 7F]`，每帧 1–19 个 float，每实例内置 4 帧非阻塞队列。
+- **返回码**：`0` 表示整帧已入队（可立即复用局部数组）；`-ENOBUFS` 表示队列满拒收整帧；`-EINVAL` 参数无效；`-ENODEV` 未初始化。FIFO 底层报负错后停止 TX，不支持原地重初始化。
+- **生命周期**：`Vofa` 实例及 `vofa_set_handler()` 的行缓冲（至少 2 B）必须静态存活，不可与 `AsyncUart` 或 Console 共享同一 UART。
 
 ```c
 static Vofa vofa;
-
-/* 二选一；同一个实例只初始化一次。 */
+/* 二选一；同一实例仅初始化一次 */
 int err = vofa_init(&vofa, DEVICE_DT_GET(DT_NODELABEL(usart1)));
 /* int err = vofa_init(&vofa, DEVICE_DT_GET(DT_NODELABEL(cdc_acm_uart0))); */
 if (err != 0) {
-    /* 报告初始化错误，不能继续使用这个 VOFA 实例。 */
     return err;
 }
-
-const float channels[] = {1.0f, 2.0f};
-err = vofa_send(&vofa, channels, 2);
+const float ch[] = {1.0f, 2.0f};
+err = vofa_send(&vofa, ch, 2);
 ```
 
-两个设备使用完全相同的发送调用。也可像 `samples/hello` 一样使用 `DT_ALIAS(telemetry_uart)`，通过设备树选择目标。
-
-- 每帧 1–19 个 float，每个实例可排队 4 帧；驱动还有自己的发送缓冲。
-- 返回 0 表示已复制完整帧，可以立即复用输入数组；不表示主机已收到。
-- 队列满返回 `-ENOBUFS`，拒绝整帧；输入无效返回 `-EINVAL`，实例未成功初始化返回 `-ENODEV`。
-- FIFO 驱动返回负错误时停止该实例 TX，后续发送返回该错误；需要排查配置并重新启动，不支持原地重初始化。
-- `vofa_send()` 可从多个线程或普通 ISR 调用，不等待主机打开端口。未连接时缓冲可能保留旧帧，缓冲满后新帧被拒绝；断线不保证数据交付。
-- `Vofa` 实例必须保持地址不变且一直有效，不能复制、热切换设备，或让局部变量在回调仍有效时退出作用域。
-- 初始化/接收配置应在启动线程中完成，并检查返回值。原有忽略返回值的发送语句仍可编译，但无法统计丢帧或报告错误。
-
-### DM MC02 的 USB VOFA 示例
-
-MC02 的 USB D−/D+ 为 PA11/PA12。板级设备树已启用 `usbotg_hs`，继承 HSI48 和片内 FS PHY，使用全速模式；USB 栈按应用配置启用。
-
-从仓库根目录运行（已激活工作区 Zephyr 环境）：
+- **接收行命令**：`vofa_set_handler(&vofa, buf, sizeof(buf), handler)` 自动开启 RX，按 `key=value\n`（兼容 CRLF，十进制，不含科学计数法）回调。回调运行于 ISR（USART）或工作队列（CDC ACM），仅允许更新参数快照或非阻塞投递，禁止睡眠或直接跑闭环。
+- **MC02 USB VOFA 示例（`samples/hello`）**：MC02 的 USB D−/D+ 为 PA11/PA12，默认通过 `app.overlay` 的 `telemetry-uart` 指向 `cdc_acm_uart0` 输出 1 Hz 正弦波（无需等待 DTR，勿叠加 `cdc-acm-console` snippet）。如需改走 USART1，仅将 `app.overlay` 的 `telemetry-uart` 指向 `&usart1`。
 
 ```bash
-# hello 默认通过 USB CDC ACM 输出 VOFA，无需额外配置参数。
-# 首次迁移用 -p always 清理旧 overlay / EXTRA_CONF_FILE 缓存。
 west build -p always -b dm_mc02/stm32h723xx \
   -d samples/hello/build/dm_mc02/stm32h723xx samples/hello
-
 west flash -d samples/hello/build/dm_mc02/stm32h723xx
 ```
 
-USB 配置已并入默认 `prj.conf`，设备选择在自动加载的 `app.overlay` 中；原来的 `usb-vofa.conf` / `usb-vofa.overlay` 已移除。若 IDE 曾显式添加这两个文件，需要移除对应参数。`prj.conf` 使用新 USB Device 栈的单 CDC ACM 启动辅助代码，不需要手动调用 `usb_enable()` 或 `usbd_enable()`。MC02 的 Console/Shell 继续指向 USART10，不要叠加 `cdc-acm-console` snippet。
+## 4. 构建产物、AsyncUart 与实时电机调试
 
-要将 hello 的 VOFA 切回 USART1，只需把 `app.overlay` 中 `telemetry-uart` 的目标改为 `&usart1`，`main.c` 无需修改；保留 USB 配置时设备仍会枚举，但 VOFA 数据会发往 USART1。
+### 必查的四个构建产物
 
-电脑端在 VOFA+ 选择新出现的 COMx 或 `/dev/ttyACM*`、JustFloat 协议，hello 每隔约 10 ms 发送一个正弦波通道，周期 1 秒、幅值 1，数值范围为 −1 到 +1。可在 `samples/hello/src/main.c` 调整 `VOFA_SEND_PERIOD_MS`、`SINE_PERIOD_MS` 和 `SINE_AMPLITUDE`。USB 的串口波特率设置不改变 USB 总线速率。无需等待 DTR 才启动业务。
+不要只看 `prj.conf`，board defconfig、Kconfig `select` 与 overlay 都会改写最终结果。每次排查配置先核对：
 
-移植到其他应用时添加同样的 CDC ACM 节点和 USB 配置，再将初始化设备或 `telemetry-uart` 指向它；仅换设备指针不能代替 USB 栈初始化。USB VOFA 实例需独占，不能混入 Console/Shell 文字，也不能同时注册其他串口接收回调。
+- `build/<name>/zephyr/.config`：最终生效的 Kconfig 符号。
+- `build/<name>/zephyr/zephyr.dts`：合并后的完整设备树（引脚、波特率、DMA、节点 `status`）。
+- `build/<name>/zephyr/runners.yaml`：默认烧录 runner 与探针参数。
+- `build/<name>/zephyr/zephyr.map`：Flash/RAM 占用与 `.nocache` 段地址范围。
 
-样例通道通常包括 target、measurement、error、reference、effort、温度和状态。使用 VOFA 看连续曲线，日志只打印状态切换和错误。
+### AsyncUart 业务循环规范
 
-### 接收命令
-
-初始化成功后调用一次 `vofa_set_handler(&vofa, buffer, sizeof(buffer), handler)`，它会自动启用接收。buffer 至少 2 字节，包含字符串结束符空间，且生命周期必须覆盖设备使用期间。
-
-库按字节流拼接 `key=value\n`，支持命令跨多个 USART/USB 回调及 CRLF；超长或含 NUL 的行丢弃到下一次换行。数值保留原有十进制解析规则，不支持科学计数法。handler 的 key 指针仅在回调期间有效。
-
-handler 在设备回调中运行：USART 可能在 ISR，当前 CDC ACM 在工作队列中。回调只更新参数快照或非阻塞投递消息，不要睡眠或直接运行闭环。RX 配置不支持并发设置或运行时替换。
-
-从旧版迁移：移除手动注册 `vofa_uart_cb` 和调用 `uart_rx_enable()` 的代码；旧 Async 回调已移除，收发均由库管理。
-
-## 2. 日志与构建信息
-
-```conf
-CONFIG_LOG=y
-CONFIG_LOG_DEFAULT_LEVEL=3
-CONFIG_ASSERT=y
-CONFIG_MAIN_STACK_SIZE=8192
-```
-
-每次构建后先看：
-
-- `build/<name>/zephyr/.config`：最终 Kconfig。
-- `build/<name>/zephyr/zephyr.dts`：合并后的设备树。
-- `build/<name>/zephyr/runners.yaml`：默认 runner 和 probe 参数。
-- `build/<name>/zephyr/zephyr.map`：链接、Flash 和 RAM 占用。
-
-不要只看 `prj.conf`；board defconfig、Kconfig select 和 overlay 可能改变最终结果。
-
-## 3. 异步 UART 调试
-
-`AsyncUart` 的 callback 只把 RX 数据切成固定 chunk 放入队列。业务线程必须循环：
+`AsyncUart` 回调只切 64 B `RxChunk` 入队，业务线程必须循环排空并显式处理溢出：
 
 ```cpp
-uart.service(now);
-while (uart.read(chunk) == 0)
-    parser.process(chunk.bytes, chunk.size, chunk.timestamp_ms);
+uart.service(now_ms);
+while (true) {
+    const int rc = uart.read(chunk);
+    if (rc == 0) {
+        parser.process(chunk.bytes, chunk.size, chunk.timestamp_ms);
+    } else if (rc == -EOVERFLOW) {
+        parser.discardPartial(); // 必须清空半帧，禁止继续拼接
+    } else {
+        break; // -EAGAIN 等无新数据
+    }
+}
 ```
 
-`read()` 返回 `-EOVERFLOW` 时，表示 RX buffer/队列发生丢失或代际变化；必须调用 parser 的 `discardPartial()`，然后等待新帧。继续拼接旧半帧会污染协议状态。
+### 电机闭环实时调试提醒
 
-## 4. 电机实时调试
+软件闭环采用真实 `dt`。打断点暂停 CPU 会立刻引发反馈时间戳超时、PID `dt > dt_max_s`、命令缓存过期以及对端心跳超时。首次调参请用 VOFA / SirinLink 曲线观察而非单步断点；需要停机检查时先用遥控/上位机撤权或物理断动力电。`CONFIG_STM32_ENABLE_DEBUG_SLEEP_STOP=y` 仅用于维持调试器连接，不会冻结控制时钟。
 
-软件闭环使用真实 dt。断点暂停会导致：
+## 5. 观测速查与现场记录
 
-- 反馈 timestamp 超时。
-- PID dt 超过 `dt_max_s`。
-- command cache 超时。
-- 当前轴计算输出暂不可用，Motor/CAN 独立恢复；输入停更仍按输入有效期撤销。
+| 异常现象 | 优先观测项 |
+| --- | --- |
+| 电机无动作 | `enabled_requested`、电机 `state`、`BusState`、反馈年龄、`update/commit` 返回码 |
+| 方向或零点异常 | 原始编码器 ticks、`absolute_position_rad`、减速比、`direction` 符号 |
+| 控制振荡或发抖 | `dt_us` / `max_dt_us`、滤波速度、PID 误差、`effort` 与限幅饱和位 |
+| 总线或电机反复恢复 | `MotorSnapshot.last_fault` / `retry_count`、`BusStatus.last_recovery`、CAN 错误计数 |
+| 双板通信掉线 | `AsyncUart::droppedChunks()`、CRC/序号、`peer boot_id`、原始源年龄与生产年龄 |
+| 机构一直不输出 | 执行器 `WaitReason`、`BigYawGate`、权限时间戳、远端心跳与反馈年龄 |
 
-首次调试建议用日志/VOFA 而不是断点；要停机检查时先通过键盘/遥控发送 disable，或者直接切断动力电源。MC02 的部分样例打开 `CONFIG_STM32_ENABLE_DEBUG_SLEEP_STOP=y` 只是帮助睡眠时保持调试连接，不会修复控制时序。
-
-## 5. 观测点
-
-| 现象 | 优先观测 |
-|---|---|
-| 电机无动作 | `device state`、BusState、反馈 timestamp、enabled_requested、update/commit 返回值 |
-| 位置方向错误 | raw encoder、`absolute_position_rad`、减速比、motor direction |
-| 控制发抖 | dt、filtered velocity、PID error、effort、限幅状态 |
-| 反复恢复 | `MotorSnapshot.last_fault/retry_count`、`BusStatus.last_recovery`、CAN state |
-| 双主控不在线 | AsyncUart dropped chunks、parser CRC/sequence、peer boot_id、原始 source age/sequence、状态生产年龄 |
-| 安全一直 Disable | active reason、权限 timestamp、远端 heartbeat/feedback age |
-
-最新 M2006 台架通道、诊断触发与旧日志标签的区别见 [M2006 速度样例](../../samples/motor/m2006_speed_control/README.md)。单舵轮的 16 通道与两轴有效性见 [舵轮台架](../../samples/robotics/swerve/README.md)。
-
-## 6. 现场记录
-
-每次上机建议记录 board、commit、overlay、motor firmware、CAN ID、限幅、零点和日志中的错误码。这样才能区分代码变化、硬件接线和标定参数变化。
+台架细节另见 [M2006 速度样例](../../samples/motor/m2006_speed_control/README.md) 与 [舵轮台架](../../samples/robotics/swerve/README.md)。每次上机测试建议固定记录：**板型、commit、overlay/车型配置、电机固件版本、CAN ID/限幅/零点，以及观测到的首个负错误码**，以区分代码改动、接线故障与标定偏差。

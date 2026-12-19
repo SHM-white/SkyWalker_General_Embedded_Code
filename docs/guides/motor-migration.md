@@ -1,32 +1,47 @@
 # 电机持续目标与逐轴恢复：旧代码迁移
 
-本文是 2026-10-05 旧代码到持续目标/逐轴恢复模型的迁移记录，已在 `dd3f673`（2026-11-15）复核表中“当前契约”列。不能只替换方法名后保留旧的全员就绪判断。
+> **定位**：指导旧代码从“会话/组级就绪门控”模型迁移到现行“持续目标 + 逐轴自动恢复”契约，避免仅替换方法名却残留已废弃的全员阻塞逻辑。  
+> **权威源码 / 配置**：[motor.hpp](../../include/drivers/motor/motor.hpp) · [can_bus.hpp](../../include/drivers/motor/can_bus.hpp) · [公共电机模型](../modules/drivers/motor.md) · [周期工作流](motor-workflow.md)  
+> **核心参数 / 不变量**：`MotorSession`、`RecoveryGate`、`ready()`、`clearFault()` 及板间 `resume_generation` 均已移除；`enable()` 只表达持续运行意图，恢复由 `Motor` / `CanBus` 逐轴独立完成。
 
-阅读顺序：[公共电机模型](../modules/drivers/motor.md) → [控制封装](../modules/control/motor-control.md) → [周期工作流](motor-workflow.md)。签名与调用示例见 [DJI](../api/motor-dji.md)、[DM](../api/motor-dm.md)、[速度 / 位置控制器](../api/motor-control.md)。
+推荐阅读顺序：[公共电机模型](../modules/drivers/motor.md) → [控制封装](../modules/control/motor-control.md) → [周期工作流](motor-workflow.md)。完整函数签名与调用示例见 [DJI 接口](../api/motor-dji.md)、[DM 接口](../api/motor-dm.md) 与 [速度/位置控制器接口](../api/motor-control.md)。
 
-## 旧假设到当前契约
+## 1. 范式切换：从全员就绪门控到逐轴独立恢复
 
-| 旧代码 / 假设 | 当前契约 | 应用需要修改什么 |
+```mermaid
+flowchart LR
+    subgraph Old["旧模型（已移除）"]
+        O1["ready() / clearFault() /<br/>MotorSession / RecoveryGate"] -->|"任一轴未就绪即阻断"| O2["Group 故障传播<br/>整组停机等待人工重授权"]
+    end
+
+    subgraph New["现行契约"]
+        N1["输入源有效性与意图<br/>(与 MotorState 解耦)"] -->|"每周期持续 enable + update"| N2["各 Motor 端点独立恢复<br/>CanBus 按槽统一 commit()"]
+    end
+```
+
+## 2. 旧假设与现行契约对照
+
+| 旧代码 / 旧假设 | 现行契约 | 迁移修改动作 |
 | --- | --- | --- |
-| MotorSession、RecoveryGate 或 Group 管整个机构恢复 | 已删除；Motor / CanBus 独立自动恢复 | 移除组级故障锁存和设备恢复后的人工重新授权路径 |
-| `ready()` / `clearFault()` / preflight 决定能否写目标 | 公共 ready / clearFault 已移除；合法目标持续接收 | 配置阶段校验能力，运行时持续生产，不以 Active / ready 门控 |
-| enable 成功等于已上线或已运动 | enable 保存用户持续运行意图 | 分别显示 `enabled_requested`、实际 `state`、反馈与输出有效性 |
-| update / setter 失败或一轴离线就停止所有轴 | 等待设备 / 参考时合法目标仍被接受 | 分别记录每轴结果；不提前 return 导致其他轴和 CAN 跳过 |
-| Group 将一台故障传播给其他成员 | Group 只批量 enable / disable 和统计 | 批量停止只能来自明确业务意图，不能沿用组级恢复状态机 |
-| 重复 commit 能刷新命令期限 | 原目标时间来自 setter | 真实控制周期生产新目标；总线重发不续期 |
-| 反馈计算完成后取当前 generation 再提交 | 输出绑定计算所用快照的 `enable_generation` | 使用同一快照；控制封装已通过专属 producer 执行 |
-| 丢失多圈位置后首帧重新当零点 | 连续参考等待可信来源，绝对参考按模式恢复 | 明确选取位置模式；只在有依据时 reseed |
-| reset 能重新定义 StartupRelative 原点 | reset 只重置本轴控制历史 | 保留可信原点；恢复不采集新的任意零点 |
-| 恢复后执行掉线期间积压的目标 | 只保留最新有效命令，年龄仍有效 | 不在应用排队补发旧轨迹；恢复不会复活停止前命令 |
-| DM SaveZero 可用于自动恢复 | 自动恢复不 SaveZero | 持久零点是单独硬件操作，不用于软件重试 |
-| 一个共享 DJI 帧中的停机轴要求全帧为零 | 按槽独立决定输出 | 保留其他正常端点目标；统一由 CanBus 编码和发送 |
-| 板间 resume_generation 或电机反馈 ready 决定能否发送 | v4 无 resume_generation；原生产年龄仍受约束 | 同步升级两板；保留 boot、producer sequence 和原年龄，不重新盖时间 |
+| `MotorSession`、`RecoveryGate` 或 `Group` 统一托管机构恢复 | 已删除；`Motor` / `CanBus` 逐轴自动恢复 | 删除组级故障锁存和设备恢复后的人工重新授权逻辑 |
+| 用 `ready()` / `clearFault()` / preflight 门控目标写入 | 公共 `ready()` / `clearFault()` 已移除；合法目标持续接受 | 初始化阶段校验能力，运行期持续下发，不再以 `Active`/`ready` 门控 |
+| `enable()` 成功等同于电机已上线或已运动 | `enable()` 仅保存用户持续运行意图 | 诊断中分开展示 `enabled_requested`、实际 `state`、`feedback_fresh` 与 `output_permitted` |
+| 单轴 `update`/`setter` 返回等待或一轴离线就停止全部轴 | 等待设备或参考期间合法目标仍正常接收 | 逐轴记录返回值，禁止提前 `return` 跳过同总线其他轴或 `commit()` |
+| `Group` 将单台故障传播给所有成员 | `Group` 只做显式批量 `enable`/`disable` 与状态统计 | 联动停机必须来自明确业务意图，不可沿用组级恢复状态机 |
+| 重复调用 `commit()` 能续期命令超时 | 命令生产时间仅来自 `setter` | 由真实控制周期生产新目标；总线重发不刷新命令年龄 |
+| 反馈计算完成后再读取当前代次提交 | 输出绑定计算所依据快照的 `enable_generation` | 使用同一快照代次；标准控制器已通过专属 producer 自动绑定 |
+| 丢失多圈位置后把恢复首帧直接当新零点 | 连续位置等待可信参考，绝对位置按模式恢复 | 明确选择位置模式；仅在有可信参考时执行 reseed |
+| `reset()` 会重置 `StartupRelative` 原点 | `reset()` 仅清零本轴控制历史（积分/微分等） | 保留可信原点；恢复流程不采集任意新零点 |
+| 恢复后补发掉线期间积压的历史目标 | 每轴只保留最新有效目标且受原年龄约束 | 不在应用层排队补发旧轨迹；恢复不会复活停机前旧命令 |
+| 自动恢复过程中发送 DM `SaveZero` | 自动恢复绝不执行 `SaveZero` | 持久零点仅限独立硬件标定操作，不纳入软件重试 |
+| DJI 共享帧中任一轴停机即把整帧清零 | 共享帧按槽位独立决策输出 | 保留同帧其余正常槽位的有效目标，由 `CanBus` 统一编码发送 |
+| 板间依赖 `resume_generation` 或反馈 ready 才允许发控 | 板间 v4 无 `resume_generation`，严格校验原生产年龄 | 两板同步升级 v4；保留 `boot_id`、producer sequence 与原年龄，禁止重盖当前时间 |
 
-## 周期任务的基本形状
+## 3. 现行周期任务模板
 
 ```cpp
-// 构造、attach/start、configure 已完成；对象长期存活。
-// input_valid 来自真正的用户/外部来源有效期，不来自电机状态。
+// 前提：静态对象已完成构造、attach/start 与 configure。
+// input_valid 必须源自真实用户/外部输入有效期，绝不由 MotorState 推导。
 void controlTick(bool input_valid, float left_target, float right_target, float dt_s) {
     if (input_valid) {
         recordCallError(left_motor.enable());
@@ -41,20 +56,18 @@ void controlTick(bool input_valid, float left_target, float right_target, float 
 }
 ```
 
-这是已有对象上的周期片段，`recordCallError` 为应用自己的诊断函数。多个物理 CAN 分别 commit；一条失败也不能漏掉另一条。本地固定目标每周期生产；遥控 / 板间目标必须检查真实输入生产时间，不能重复读取缓存就视为新输入。
+多条物理 CAN 须分别 `commit()`，一条出错不能漏掉其余总线。同时区分四个独立观测事件：**停止请求返回 0、停止帧 TX 完成、驱动回报 `Disabled`、机械真正停稳**。停机前在途 CAN 帧可能稍后到达；存在机械互锁要求时，须在业务层表达共同停止意图，切勿把独立恢复误解为机械同步保障。
 
-停止请求返回成功、停止帧 TX 完成、驱动确认 Disabled 与机械停止是不同观测。停止前已有在途帧可能迟到；有机械互锁需求时在业务层表达共同停止意图，不能把独立恢复误当成机械联动保证。
+## 4. 迁移与验收待办清单
 
-## 迁移待办
+- [ ] 核对电机型号、控制模式、ID/`master_id`、`Timing`、唯一物理 CAN 所有权与 `attach()`/`start()` 返回值。
+- [ ] 移除旧版会话管理、组级恢复、人工 `clearFault()`、`ready()`/preflight 与 `resume_generation`。
+- [ ] 将运行意图改为仅由启停操作、急停与真实输入有效期驱动，不从电机反馈状态反向推导。
+- [ ] 所有轴每周期持续接收目标，每条 CAN 末尾统一 `commit()`，逐项记录返回码。
+- [ ] 自写反馈闭环严格绑定同一快照的 `enable_generation`；控制器已绑定电机后不混用普通 `setter`。
+- [ ] 遥测中分开展示目标接收、输出许可、反馈新鲜度、实际 `MotorState`、位置参考与停止进度。
+- [ ] 覆盖测试：失联重接、单轴故障隔离、CAN 控制器恢复、停机后新目标下发、位置参考丢失。
+- [ ] 两板同步升级板间 v4 并保留原始生产年龄；存在联动约束的机构由业务层显式控制共同停机。
+- [ ] 按 [文档同步清单](../maintenance.md) 更新关联 API、主题页、样例与架构浏览器说明。
 
-- [ ] 核对型号、模式、ID、Timing、物理 CAN 所有权与 attach/start 初始化错误。
-- [ ] 删除已移除的会话、组级恢复、人工 clearFault、ready/preflight 和恢复 generation 使用。
-- [ ] 把运行意图改为来自启停操作、急停和真实输入有效期；不由反馈状态反向生成。
-- [ ] 所有轴持续接收目标；每条 CAN 每周期统一 commit，结果逐项记录。
-- [ ] 自写反馈控制使用同一快照的计算代次；控制器绑定后不混用普通 setter。
-- [ ] 分别展示目标接收、输出有效、反馈有效、实际状态、参考与停止进度。
-- [ ] 检查失联重接、单轴故障、总线恢复、停止后新目标及位置参考丢失场景。
-- [ ] 同步两板 v4 和原生产年龄；联动机构仍由业务层表达明确停止策略。
-- [ ] 按[文档维护清单](../maintenance.md)同步接口、主题页、样例、应用说明与在线图。
-
-这些勾选项是迁移和验收要求，不表示本次已经完成实板验收。新模型默认在条件恢复后执行最新有效目标，现场上电前应按对应样例核对接线、模式、单位、限幅与机械条件。
+> 新契约在条件恢复后会立即执行最新有效目标。现场上电前务必按对应单轴样例完成空载接线、模式、单位、限幅与机械限位验证。
