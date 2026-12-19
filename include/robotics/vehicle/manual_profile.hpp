@@ -91,11 +91,11 @@ inline HeadImuVisionController::Config sentryVisionImuConfig() {
     c.pitch_min_rad = pitch_min_rad;
     c.pitch_max_rad = pitch_max_rad;
     c.max_inertial_pitch_rad = 0.9f;
-    c.yaw_angle_kp = 20.0f;
+    c.yaw_angle_kp = 16.5f;
     c.yaw_angle_deadband_rad = 0.0005f;
     c.yaw_rate_ff_gain = 1.0f;
-    c.yaw_max_rate_rad_s = 8.0f;
-    c.pitch_angle_kp = 14.0f;
+    c.yaw_max_rate_rad_s = 7.0f;
+    c.pitch_angle_kp = 13.0f;
     c.pitch_angle_deadband_rad = 0.0008f;
     c.pitch_rate_ff_gain = 1.0f;
     c.pitch_max_rate_rad_s = 5.5f;
@@ -197,9 +197,9 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     // 手动持续运动提取时间常数（s）：加快大 Yaw 接管持续转向。
     c.slow_tau_s = 0.08f;
     // 视觉持续运动时间常数（s）：低频持续跟靶由大 Yaw 承担，高频抖动由小 Yaw 吸收。
-    c.vision_slow_tau_s = 0.14f;
+    c.vision_slow_tau_s = 0.18f;
     // 视觉角度误差 → 头部速率增益（1/s）：与 HeadImuVisionController 外环对齐。
-    c.vision_angle_gain_s_inv = 20.0f;
+    c.vision_angle_gain_s_inv = 16.5f;
     // ---- 小 Yaw 关节加减速能力（用来收紧头部加速度窗）----
     c.joint_acceleration_max_pos_rad_s2 = 60.0f;
     c.joint_acceleration_max_neg_rad_s2 = 60.0f;
@@ -210,8 +210,8 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     c.vision_center_deadband_rad = 0.10f;
     // 小偏角回中比例增益（拐点以下）：保持温和不干扰精细瞄准。
     c.center_kp_rad_s_per_rad = 2.0f;
-    // 分段拐点（rad，约 10.3°）与大偏角高增益斜率：偏离增大时迅速拉高大 Yaw 回中速率。
-    c.center_high_threshold_rad = 0.18f;
+    // 分段拐点（rad，约 9.2°）与大偏角高增益斜率：偏离增大时迅速拉高大 Yaw 回中速率。
+    c.center_high_threshold_rad = 0.16f;
     c.center_high_kp_rad_s_per_rad = 7.0f;
     // 回中速率上限（rad/s）：释放大偏角急转时的回中瓶颈。
     c.center_rate_max_rad_s = 2.5f;

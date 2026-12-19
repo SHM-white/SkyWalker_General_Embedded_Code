@@ -106,12 +106,12 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
     c.loop.velocity_feedforward_gain = yaw_velocity_feedforward_gain;
     // 头部 IMU 速度内环以 A 为单位，惯量补偿由 external_acceleration_effort_gain 提供。
     c.has_external_velocity = true;
-    c.external_velocity.regulator.feedback = {.kp = 2.1f,
-                                              .ki = 5.0f,
+    c.external_velocity.regulator.feedback = {.kp = 1.65f,
+                                              .ki = 2.6f,
                                               .kd = 0.0f,
                                               .derivative_tau_s = 0.0f,
-                                              .integral_min = -1.2f,
-                                              .integral_max = 1.2f,
+                                              .integral_min = -0.9f,
+                                              .integral_max = 0.9f,
                                               .output_min = -3.0f,
                                               .output_max = 3.0f,
                                               .deadband = 0.0f,
@@ -126,12 +126,12 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig() {
                                                  .acceleration_epsilon = 0.0f,
                                                  .gravity_model = CONTROL_GRAVITY_NONE,
                                                  .static_friction_ramp_rad_s = 0.06f};
-    c.external_velocity.reference_slew = {150.0f, 150.0f};
+    c.external_velocity.reference_slew = {120.0f, 120.0f};
     c.external_velocity.measurement_filter_tau_s = 0.004f;
     c.external_velocity.soft_deadband_rad_s = 0.001f;
     c.external_velocity.requested_velocity_abs_max_rad_s = 10.0f;
     c.external_velocity.effort_abs_max = small_yaw.effort_limit;
-    c.external_acceleration_effort_gain = 0.028f;
+    c.external_acceleration_effort_gain = 0.015f;
     return c;
 }
 inline skywalker::control::PositionMotor::Config pitchMotorConfig() {
