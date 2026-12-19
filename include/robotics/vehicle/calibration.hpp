@@ -213,12 +213,12 @@ inline constexpr float chassis_drive_slew_rad_s2 = 180.0f, chassis_steer_slew_ra
 // 现在只从 rate_kp=0.15 起步，逐个确认符号、抖动与掉帧后再考虑加 ki。
 // 注意：驱动器内部速度环的 kd 不在这里，见 bigYawMotorConfig() 的说明。
 // release_epsilon_rad_s 是回中断的“零速”判断，只用于松手捕获航向，不是运行许可。
-inline constexpr float big_yaw_heading_kp = 2.0f, big_yaw_heading_rate_max_rad_s = 6.0f;
-inline constexpr float big_yaw_heading_rate_kp = 0.15f, big_yaw_heading_rate_ki = 0.0f;
+inline constexpr float big_yaw_heading_kp = 3.0f, big_yaw_heading_rate_max_rad_s = 6.0f;
+inline constexpr float big_yaw_heading_rate_kp = 0.25f, big_yaw_heading_rate_ki = 0.0f;
 inline constexpr float big_yaw_heading_integral_max_rad_s = 1.5f;
 inline constexpr float big_yaw_heading_release_epsilon_rad_s = 1e-4f;
 // 调参：大 Yaw 原生速度模式的目标加速度，单位电机轴 rad/s²。
-inline constexpr float big_yaw_native_acceleration_rad_s2 = 30.0f;
+inline constexpr float big_yaw_native_acceleration_rad_s2 = 45.0f;
 static_assert(positive(manual_max_vx_m_s) && positive(manual_max_vy_m_s) && positive(manual_max_wz_rad_s) &&
                   positive(manual_max_gimbal_yaw_rate_rad_s) && positive(manual_max_gimbal_pitch_rate_rad_s),
               "manual speed limits must be positive");

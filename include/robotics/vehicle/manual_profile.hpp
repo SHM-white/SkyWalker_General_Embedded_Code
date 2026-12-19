@@ -91,14 +91,14 @@ inline HeadImuVisionController::Config sentryVisionImuConfig() {
     c.pitch_min_rad = pitch_min_rad;
     c.pitch_max_rad = pitch_max_rad;
     c.max_inertial_pitch_rad = 0.9f;
-    c.yaw_angle_kp = 14.0f;
-    c.yaw_angle_deadband_rad = 0.002f;
+    c.yaw_angle_kp = 20.0f;
+    c.yaw_angle_deadband_rad = 0.0005f;
     c.yaw_rate_ff_gain = 1.0f;
-    c.yaw_max_rate_rad_s = 6.0f;
-    c.pitch_angle_kp = 8.0f;
-    c.pitch_angle_deadband_rad = 0.002f;
+    c.yaw_max_rate_rad_s = 8.0f;
+    c.pitch_angle_kp = 14.0f;
+    c.pitch_angle_deadband_rad = 0.0008f;
     c.pitch_rate_ff_gain = 1.0f;
-    c.pitch_max_rate_rad_s = 4.0f;
+    c.pitch_max_rate_rad_s = 5.5f;
     c.yaw_brake_decel_rad_s2 = 20.0f;
     c.yaw_limit_margin_rad = 0.03f;
     c.pitch_brake_decel_rad_s2 = 25.0f;
@@ -179,7 +179,7 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     // 头部世界速率硬上限（rad/s）：1 kHz 闭环下允许更高短时修正带宽。
     c.head_rate_max_rad_s = 8.0f;
     // 头部世界加速度上限（rad/s²）：放宽头部加速窗，避免拖慢起步与换向。
-    c.head_acceleration_max_rad_s2 = 40.0f;
+    c.head_acceleration_max_rad_s2 = 60.0f;
     // 头部 jerk 上限（rad/s³）：0 = 关闭 jerk 整形，只做每周期加速度钳制。
     c.head_jerk_max_rad_s3 = 0;
     // 持续运动预算（rad/s）：长期可交给大 Yaw 的世界速率，必须 ≤ head_rate_max。
@@ -187,31 +187,31 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig() {
     // ---- 大 Yaw 世界意图（发给底盘的 world rate，不是关节速度）----
     // 大 Yaw 世界意图上限（rad/s）：500 Hz 板间链路下放宽跟随余量，避免小 Yaw 频繁贴边。
     c.big_intent_max_rad_s = 4.5f;
-    // 大 Yaw 世界意图加速度上限（rad/s²）：配合底盘 30 rad/s² 斜率提高大 Yaw 起步响应。
-    c.big_acceleration_max_rad_s2 = 20.0f;
+    // 大 Yaw 世界意图加速度上限（rad/s²），为大 Yaw 跟随修正保留加速度余量。
+    c.big_acceleration_max_rad_s2 = 30.0f;
     // 大 Yaw jerk 上限（rad/s³）：0 = 关闭。
     c.big_jerk_max_rad_s3 = 0;
     // 大 Yaw 意图收敛增益（1/s）：把“持续分量 + 回中”拉向世界意图的速度。
-    c.big_track_gain_s_inv = 6.0f;
+    c.big_track_gain_s_inv = 8.0f;
     // ---- 快慢分离（决定高频由谁承担）----
     // 手动持续运动提取时间常数（s）：加快大 Yaw 接管持续转向。
     c.slow_tau_s = 0.08f;
     // 视觉持续运动时间常数（s）：低频持续跟靶由大 Yaw 承担，高频抖动由小 Yaw 吸收。
-    c.vision_slow_tau_s = 0.35f;
+    c.vision_slow_tau_s = 0.14f;
     // 视觉角度误差 → 头部速率增益（1/s）：与 HeadImuVisionController 外环对齐。
-    c.vision_angle_gain_s_inv = 14.0f;
+    c.vision_angle_gain_s_inv = 20.0f;
     // ---- 小 Yaw 关节加减速能力（用来收紧头部加速度窗）----
-    c.joint_acceleration_max_pos_rad_s2 = 40.0f;
-    c.joint_acceleration_max_neg_rad_s2 = 40.0f;
+    c.joint_acceleration_max_pos_rad_s2 = 60.0f;
+    c.joint_acceleration_max_neg_rad_s2 = 60.0f;
     // ---- 分段非线性回中（小偏角温和不扰动瞄准，大偏角快速拉回留足余量）----
     // 回中死区（rad，约 0.5°）：中心附近不动，避免来回微抖。
     c.center_deadband_rad = 0.0087f;
     // 视觉专用回中死区（rad，约 5.7°）：在余量内吸收小幅自瞄，避免大 Yaw 滞后叠加过冲。
     c.vision_center_deadband_rad = 0.10f;
-    // 小偏角回中比例增益（< 15°）：保持温和不干扰精细瞄准。
+    // 小偏角回中比例增益（拐点以下）：保持温和不干扰精细瞄准。
     c.center_kp_rad_s_per_rad = 2.0f;
-    // 分段拐点（rad，约 15°）与大偏角高增益斜率：偏离增大时迅速拉高大 Yaw 回中速率。
-    c.center_high_threshold_rad = 0.26f;
+    // 分段拐点（rad，约 10.3°）与大偏角高增益斜率：偏离增大时迅速拉高大 Yaw 回中速率。
+    c.center_high_threshold_rad = 0.18f;
     c.center_high_kp_rad_s_per_rad = 7.0f;
     // 回中速率上限（rad/s）：释放大偏角急转时的回中瓶颈。
     c.center_rate_max_rad_s = 2.5f;

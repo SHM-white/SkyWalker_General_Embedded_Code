@@ -31,6 +31,8 @@ typedef struct {
     float gravity_angle_offset_rad;
     const control_gravity_point *gravity_table;
     size_t gravity_table_count;
+    // Speed at full static compensation. Zero selects the velocity/acceleration thresholds.
+    float static_friction_ramp_rad_s;
 } control_feedforward_config;
 
 typedef struct {

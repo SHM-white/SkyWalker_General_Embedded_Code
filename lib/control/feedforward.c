@@ -8,7 +8,8 @@
 static bool feedforward_fields_are_finite(const control_feedforward_config *config) {
     return isfinite(config->k_bias) && isfinite(config->k_static) && isfinite(config->k_velocity) &&
            isfinite(config->k_acceleration) && isfinite(config->k_gravity) && isfinite(config->velocity_epsilon) &&
-           isfinite(config->acceleration_epsilon) && isfinite(config->gravity_angle_offset_rad);
+           isfinite(config->acceleration_epsilon) && isfinite(config->gravity_angle_offset_rad) &&
+           isfinite(config->static_friction_ramp_rad_s);
 }
 
 static bool gravity_table_is_valid(const control_gravity_point *table, size_t count) {
@@ -40,6 +41,11 @@ static float gravity_table_torque(const control_gravity_point *table, size_t cou
 
 static float direction_from_reference(const control_feedforward_config *config,
                                       const control_feedforward_reference *reference) {
+    if (config->static_friction_ramp_rad_s > 0.0f) {
+        const float direction = reference->velocity_ref / config->static_friction_ramp_rad_s;
+        return fminf(1.0f, fmaxf(-1.0f, direction));
+    }
+
     if (fabsf(reference->velocity_ref) > config->velocity_epsilon) {
         return reference->velocity_ref > 0.0f ? 1.0f : -1.0f;
     }
@@ -58,7 +64,8 @@ int control_feedforward_validate(const control_feedforward_config *config) {
     if (!feedforward_fields_are_finite(config)) {
         return -EINVAL;
     }
-    if (config->velocity_epsilon < 0.0f || config->acceleration_epsilon < 0.0f) {
+    if (config->velocity_epsilon < 0.0f || config->acceleration_epsilon < 0.0f ||
+        config->static_friction_ramp_rad_s < 0.0f) {
         return -EINVAL;
     }
     switch (config->gravity_model) {
