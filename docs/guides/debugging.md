@@ -1,18 +1,54 @@
 # 11 调试与观测
 
+## 板载声光初步诊断（WS2812 状态灯 + 无源蜂鸣器）
+
+先看灯色和节拍，再听一组提示音，最后用串口确认具体原因。两板的 [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp) 共用[灯态映射](../../include/robotics/vehicle/led_status.hpp)、[灯光时序](../../include/drivers/led/led_patterns.hpp)和[蜂鸣时序](../../include/drivers/buzzer/buzzer_patterns.hpp)。声光只反映诊断状态，不能据此判断电机是否已断电。
+
+**上电前 450 ms** 内，`start()` 把灯设为 `Initializing`，蜂鸣器默认播放一次 Boot。此时 LED 仍随每次更新变化，只有 `EStop` 和 `InitFault` 可以立即打断开机音。窗口结束后按当前信号播放。相同请求默认不重启曲谱，正常 `Running` 静音。
+
+表中时间均为 ms。灯光“亮/灭”按所列时长循环，单色常亮保持该颜色。蜂鸣“频率 × 时长”使用 Hz × ms，“停”为静音。先匹配前两行覆盖条件，再查 `DiagnosticReason`。
+
+| 条件或原因 | LedStatus 与灯光 | BuzzerSignal 与节拍 | 第一项检查 |
+| --- | --- | --- | --- |
+| `emergency_stop=true` | `EStop` 红常亮 | `EStop` 循环，4000×120、停80、4000×120、停880 | 保持停机，检查急停输入和动力支路 |
+| `execution_error < 0` | `Fault` 红 150/150 | `InitFault` 循环，3800×160、2200×160、停120、3800×160、2200×160、停1440 | 读执行错误码，查电机供电和对应 CAN |
+| `InitFailed` | `Fault` 红 150/150 | `InitFault` 同上，双组高低音循环 | 查首个失败的初始化事件、`power1` 和总线接线 |
+| `Configuration` | `Fault` 红 150/150 | `InitFault` 同上，双组高低音循环 | 核对车型、IMU 安装与接线确认值 |
+| `TransportError` | `Initializing` 蓝 150/850 | `InitFault` 同上，双组高低音循环 | 核对串口分配、TX/RX、共地和波特率 |
+| `RemoteStale` | `LinkLost` 琥珀亮120、灭120、亮120、灭640 | `LinkLost` 循环，3200×90、停90、3200×90、停2730 | 查 DR16 供电、配对及 UART5 RX |
+| `PeerStale` | `LinkLost` 同上，琥珀双闪 | `LinkLost` 同上，每 3 s 两短鸣 | 查对板供电、板间交叉接线及 1 Mbps，云台还需查大 Yaw 反馈 |
+| `FeedbackStale` | `Recovering` 蓝 350/350 | `SensorFault` 循环，2800×80、停80、2800×80、停80、2800×80、停2600 | 查电机供电、CAN ID 和反馈年龄，底盘同时查航向保持 |
+| `ImuStale` | `Recovering` 蓝 350/350 | `SensorFault` 同上，每 3 s 三短鸣 | 查 BMI088 的 SPI2 或头部 IMU 的 CAN3、参考代次和时间戳 |
+| `CycleInvalid` | `Initializing` 蓝 150/850 | `SensorFault` 同上，每 3 s 三短鸣 | 查调试器是否暂停、控制周期与超时记录 |
+| `CommandStale` | `Recovering` 蓝 350/350 | `Silent` 静音 | 查输入源是否持续发送、会话和命令年龄 |
+| `Disarmed` | `Disarmed` 琥珀常亮 | `Disarmed` 单次，2400×60、停10 | 查拨杆、归中状态及解锁条件 |
+| `Permission` | `Disarmed` 琥珀常亮 | `Disarmed` 同上，单次 | 查权限来源接线与最近有效许可 |
+| `Ready` 且未活动 | `Ready` 绿常亮 | `Ready` 单次，3500×70、停50、4000×100、停10 | 核对设备反馈和运行请求 |
+| `Ready` 且活动 | `Running` 青 100/900 | `Running` 静音 | 对照各轴 Active 和电机在线位 |
+| `Boot` | `Boot` 紫 100/100，共三闪，单次 | `Boot` 单次，2700×70、停30、3300×70、停30、4000×90、停10 | 反复出现时查供电与复位 |
+| 其余未匹配原因 | `Initializing` 蓝 150/850 | `Silent` 静音 | 查启动事件及当前固件角色 |
+
+表中包含通用映射。两个正式应用当前传给 `update()` 的急停参数均为 false，普通撤权不会点亮急停红灯。两板实际产生哪些原因及判断顺序见[主循环流程](../applications/main-loop-flow.md)。例如底盘四轮和大 Yaw 只要有一路活动就可能报 Running。
+
+### 单独检查蜂鸣器
+
+- MC02 板载 MLT-5020 由 `buzzer0`（TIM12_CH2 / PB15）驱动，计数时钟 1 MHz，谐振频率 4 kHz。可先用 [samples/status_buzzer](../../samples/status_buzzer/README.md) 独立检查，构建命令见[样例索引](../getting-started/samples.md)。`HardwareTest` 曲谱依次播放 2000、2800、3500、4000 Hz，各 200 ms，单次。
+- `BoardIndicator::setBuzzerMuted(true)` 只静音，灯态照常更新。传 false 解除静音时从最新请求的第一步开始播放。可用 `isBuzzerMuted()` 查询。
+- 始终无声时，先排除正常静音，再查 `CONFIG_SKYWALKER_STATUS_BUZZER`、`CONFIG_PWM` 和 `buzzer0` 节点状态。[StatusBuzzer](../../include/drivers/buzzer/status_buzzer.hpp) 不可用时使用空实现，不能仅凭 `start()` 返回 0 判断硬件可用。
+
 ## 0. 当前实车通过 DAPLink 观察
 
-`samples/bringup/` 的 21 个独立工程和两个 sentry 应用，使用 [共享实车资源](../../config/vehicle/installed/README.md)。诊断候选是 UART7 PE8 TX 接 DAPLink RX、共地、115200 8N1；实际 DAPLink 接线尚需现场确认。云台板间是 USART10，底盘板间是 USART1，不把它们误当日志口。
+两板共享 [installed 配置](../../config/vehicle/installed/README.md)。[common.overlay](../../config/vehicle/installed/common.overlay) 将 `diagnostic-uart` 绑定到 UART7，按 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 的诊断速率使用 **921600 8N1**。候选接线为 PE8 TX 接 DAPLink RX 并共地，实际接头仍需确认。板间云台 USART10 ↔ 底盘 USART1 使用 1 Mbps。
 
-先确认工程启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS`；启用后可在 `include/robotics/vehicle/diagnostics_config.hpp` 选择输出：
+`gimbal.conf` 和 `chassis.conf` 均启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y` 和 `CONFIG_SKYWALKER_SIRIN_LINK=y`。先核对固件输出模式，同一时刻只让一个工具占用诊断串口。
 
-```cpp
-inline constexpr DiagnosticOutput diagnostic_output = DiagnosticOutput::Vofa;
-```
+| 输出模式 | 主机与观察内容 |
+| --- | --- |
+| Log | 串口终端查看车型与版本、启动事件、低频状态和原因变化。 |
+| VOFA | 选择 JustFloat。正式云台为 [schema 113，32 通道](../dev/云台双轴响应VOFA通道说明.md)，底盘为 [schema 109，49 通道](../../applications/sentry_chassis/README.md)。多数独立上车工程使用 19 通道布局 1。 |
+| SirinLink V2 | 使用匹配 V2 的上位机和对应板角色的通道目录。不要按文本或 JustFloat 解码。 |
 
-选择 `DiagnosticOutput::Vofa` 或 `DiagnosticOutput::Log` 后，按原工程命令重编译、烧录；前者用 VOFA 打开同一 DAPLink COM 口并选择 JustFloat，后者使用串口终端。运行期间不切换模式，不依赖目标板 USB 或串口接收命令。电脑端关闭当前工具后再由另一个工具占用同口。
-
-Log 模式报告启动身份、初始化步骤、低频状态和原因变化；Vofa 布局由工程选择：多数上车工程使用 19 通道布局 1；正式云台使用 [32 通道布局 113](../dev/云台双轴响应VOFA通道说明.md)。字段顺序与单位以各工程 README 为准。无效反馈为 NaN，未知年龄为 -1；不能只看数值为零就判断实际零速。若系统停止发送，主机应按时间判断停流。
+按原工程配置选择输出并重新构建、烧录。无效反馈可为 NaN，未知年龄为 -1。停流时检查主机采集时间，不能继续使用最后一个样本。
 
 共享系统配置从初始化阶段关闭 console/shell/banner 和默认 UART 日志后台，由专用诊断后台决定文本是否入队。实车诊断使用 16 包队列与独立发送 worker；满队列丢观测并统计，控制线程不等待串口。不要在同口再调用 `vofa_init()`、启动 AsyncUart 或直接打印文本。下面的 `lib/vofa` 和 USB 示例仍适用于其他独占观测口的通用台架。
 

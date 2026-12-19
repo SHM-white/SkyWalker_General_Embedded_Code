@@ -1,14 +1,10 @@
 # 板级：MC02 / RoboMaster Type-C：接口与调用参考
 
-源码核对基线：`dd3f673`（2026-11-15）。本文维护为独立 Markdown，可在编辑器或 GitHub 直接阅读；在线浏览器读取同一正文。完整源码、硬件配置和未列出的接口以文末链接为准。
-
-把物理引脚、外设、alias、时钟、DMA与电源连接交给Zephyr，业务参数保留在应用配置。
-
-**接入状态：已有代码。** 两套板级存在；正式整车实物参数集中 calibration.hpp，当前 `connections_confirmed` 与 `imu_mounting_confirmed` 均为 true；样例可另有 board_config。确认 bool 只是代码约定，不能替代现场记录。
+Zephyr 板级配置描述物理引脚、外设、alias、时钟、DMA 与电源。正式应用的实物参数在 `include/robotics/vehicle/profiles/`。默认 sentry 的 `confirmations.connections` 和 `confirmations.imu_mounting` 均为 true，仍需核对实物。选择方式见[多车型标定](../guides/vehicle-calibration.md)。
 
 ## 职责与关联
 
-DTS描述物理设备与连接，overlay选择应用实际使用的设备，Kconfig决定哪些实现进入构建，board_config.hpp提供电机ID/限幅/机械方向/链路身份。它们是四个不同层次。
+DTS描述物理设备与连接，overlay选择应用实际使用的设备，Kconfig决定哪些实现进入构建，车型配置或样例的 board_config.hpp 提供电机 ID、限幅、方向与链路身份。它们是四个不同层次。
 
 输入 / 依赖：直接对接底层设备或算法。
 
@@ -74,7 +70,18 @@ PWM_DT_SPEC_GET(DT_ALIAS(imu_heater))
 
 **错误 / 边界：** PWM spec存在不表示温控已启动或有效温度已就绪；缺alias无法编译。
 
-### 4. int regulator_enable(const device *dev)
+### 4. PWM_DT_SPEC_GET(DT_ALIAS(buzzer0))
+
+`PWM_DT_SPEC_GET(DT_ALIAS(buzzer0))` 取得无源蜂鸣器的 `pwm_dt_spec`。两块板使用相同 alias，实际定时器不同。
+
+| 板卡 | 引脚与通道 | 板级配置 |
+| --- | --- | --- |
+| DM MC02 | TIM12_CH2 / PB15 | MLT-5020，4 kHz 谐振，`PWM_USEC(250)`，正常极性。TIM12 输入 240 MHz，预分频值 239，计数时钟 1 MHz。 |
+| RoboMaster Type-C | TIM4_CH3 / PD14 | 同样通过 `buzzer0` 取 PWM 规格。 |
+
+[StatusBuzzer](../../include/drivers/buzzer/status_buzzer.hpp) 使用静态存储，由工作线程按音符控制 PWM。启用 `CONFIG_SKYWALKER_STATUS_BUZZER` 和 `CONFIG_PWM` 并确保 `buzzer0` 可用。两板正式应用由 [BoardIndicator](../../include/robotics/vehicle/board_indicator.hpp) 统一请求灯态与提示音。台架见 [samples/status_buzzer](../../samples/status_buzzer/README.md)，音型见[声光速查表](../guides/debugging.md)。
+
+### 5. int regulator_enable(const device *dev)
 
 ```cpp
 int regulator_enable(const device *dev)
@@ -92,7 +99,7 @@ MC02的power1/power2固定电源口默认regulator-boot-off，应用显式启用
 
 **错误 / 边界：** 确认支路连接后启用；开启电源不等于Motor软件enable，设备反馈与实际执行仍独立观测。
 
-### 5. app.overlay + prj.conf + src/board_config.hpp
+### 6. 样例的 app.overlay + prj.conf + src/board_config.hpp
 
 ```cpp
 app.overlay + prj.conf + src/board_config.hpp
@@ -108,7 +115,7 @@ app.overlay + prj.conf + src/board_config.hpp
 
 **返回 / 输出：** 构建时配置，不是运行期接口。
 
-**线程 / 时序：** 先把本应用连接参数填写完整，再构建；上车固件初始化应据connections_configured决定是否允许运动。
+**线程 / 时序：** 先把本应用连接参数填写完整，再构建；正式应用按 `cal_.confirmations.connections` 判断是否挂接电机和启用动力支路。
 
 **错误 / 边界：** alias正确并不保证协议一致；修改overlay需pristine build。不要把电机型号/Group写成物理DTS驱动节点。
 
@@ -161,7 +168,7 @@ const device *telemetry = DEVICE_DT_GET(DT_ALIAS(telemetry_uart));
 2. overlay绑定物理设备和alias；prj.conf纳入模块并选择UART/FPU/缓存策略。
 3. 应用取得device并检查ready；按实际供电需要显式开启MC02电源支路。
 4. 依赖资源构造长寿命业务对象并按模块生命周期启动。
-5. 机械方向、零点、量程、通信身份与控制增益确认后才解除应用connections_configured门槛。
+5. 机械方向、零点、量程、通信身份与控制增益确认后再设置对应的连接确认项。
 
 ## 配置与使用边界
 

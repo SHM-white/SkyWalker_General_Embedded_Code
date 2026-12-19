@@ -6,7 +6,7 @@
 
 现场使用优先从 [samples/bringup 入口表](../../samples/bringup/README.md) 选目录：诊断与 RC/CAN IMU 观察 → 小 Yaw/Pitch 单轴 → 机械/惯性双轴 → 板间只观察 → 大 Yaw/双 Yaw → 固定 FL/FR/RL/RR → 四轮直线与低速行走。共有 21 个独立工程，每个 main 只装配所需对象，不用角色宏或额外 conf 换机构。
 
-所有入口共享 [实车配置](../../config/vehicle/installed/README.md) 和 `include/robotics/vehicle/` 参数，诊断用 DAPLink 单口 Log/Vofa，模式由代码变量选定后重编译烧录。2026-10-25 的 27 项相关工程编译记录见入口表；实板输入、单机构与组合均待确认。其余本页样例用于学习模块或历史台架，不能由旧目录名推断接线与当前实车一致。
+所有入口共享 [实车配置](../../config/vehicle/installed/README.md) 和 `include/robotics/vehicle/` 参数，诊断候选为 UART7 / DAPLink，921600 8N1。按固件选择日志、VOFA 或 SirinLink V2，见[调试与观测](../guides/debugging.md)。2026-10-25 的 27 项相关工程编译记录见入口表；实板输入、单机构与组合均待确认。其余本页样例用于学习模块或历史台架，不能由旧目录名推断接线与当前实车一致。
 
 ## 1. 基础与算法
 
@@ -16,6 +16,7 @@
 | `samples/control` | PID、前馈、角度、斜坡等控制算法自检 | 任一已支持板卡 |
 | `samples/imu_test` | 新接口的单板载 BMI088、EKF、温控、VOFA | MC02 板载传感器与 TIM3 CH4 加热 |
 | `samples/status_led` | MC02 板载 WS2812 状态灯自检、满亮度与白色阶梯 | MC02 板载 SPI6 WS2812 |
+| [samples/status_buzzer](../../samples/status_buzzer/README.md) | 台架单独检查无源蜂鸣器和提示音 | `buzzer0`。MC02 为 TIM12_CH2 / PB15，MLT-5020，4 kHz 谐振，计数时钟 1 MHz。Type-C 为 TIM4_CH3 / PD14 |
 | [samples/imu/dual_imu](../../samples/imu/dual_imu/README.md) | 底盘/载体/头部安装位置观测，原始时间、质量、参考代次及 VOFA | MC02；云台配置另需 DM-IMU-L1 |
 
 ```bash
@@ -23,6 +24,7 @@ west build -p -b dm_mc02/stm32h723xx -d build/hello samples/hello
 west build -p -b dm_mc02/stm32h723xx -d build/control samples/control
 west build -p -b dm_mc02/stm32h723xx -d build/imu samples/imu_test
 west build -p -b dm_mc02/stm32h723xx -d build/status_led samples/status_led
+west build -p -b dm_mc02/stm32h723xx -d build/status_buzzer samples/status_buzzer
 ```
 
 ## 2. 通信样例
@@ -130,9 +132,9 @@ west build -p -b dm_mc02/stm32h723xx -d build/swerve \
 |---|---|
 | `samples/bringup/` | 当前实车的 21 个固定装配入口，共享物理参数、纯配置和诊断 |
 | 其他 `samples/` | 教学或历史台架，接线、USB、角色配置以各样例为准 |
-| `applications/sentry_chassis` | 独立 main：四舵轮、大 Yaw、实际板间授权；不启用功率闭环 |
-| `applications/sentry_gimbal` | 独立 main：遥控、CAN3 头 IMU、视觉/导航来源、双轴控制与发射执行器；详见应用 README |
+| `applications/sentry_chassis` | `ChassisApp`（2 ms），四舵轮、大 Yaw、实际板间授权；不启用功率闭环 |
+| `applications/sentry_gimbal` | `GimbalApp`（1 ms），遥控、CAN3 头 IMU、视觉/导航来源、双轴控制与发射执行器；详见应用 README |
 
 整机应用的配置和线程关系见 [双主控应用](../applications/dual-controller.md)；从遥控到执行器的调用顺序见 [模块联动](../applications/module-integration.md)。
 
-中央标定入口为 `include/robotics/vehicle/calibration.hpp`。所有新入口的源码 TODO 指向硬件端口、模式、机械参数、IMU 安装、索引/热量来源和实测性能；框架入口存在不代表实板通过。`command_gimbal` 另有裁判权限、视觉观察和视觉执行三种配置，视觉执行必须经过头部惯性参考适配。
+车型选择入口为 `include/robotics/vehicle/active_vehicle.hpp`，见[多车型标定](../guides/vehicle-calibration.md)。所有新入口的源码 TODO 指向硬件端口、模式、机械参数、IMU 安装、索引/热量来源和实测性能；框架入口存在不代表实板通过。`command_gimbal` 另有裁判权限、视觉观察和视觉执行三种配置，视觉执行必须经过头部惯性参考适配。

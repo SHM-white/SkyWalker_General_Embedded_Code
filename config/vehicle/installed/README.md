@@ -2,26 +2,27 @@
 
 正式应用的载体航向使用参考 v4 `0x0404`；外置头部 IMU 提供视觉参考。资源与现场验收要求见[双主控应用](../../../docs/applications/dual-controller.md)及[板间 v4 契约](../../../docs/protocols/interboard-v4.md)。
 
-配置文档初始日期：2026-10-25；本页主要资源按 2026-11-15 的 `dd3f673` 源码整理。此目录固定新 [独立上车工程](../../../samples/bringup/README.md) 和两个最终应用的板级资源、系统输出策略与驱动后端。当前内容依据仓库已有接线配置收敛，尚未实查 DAPLink 接线或完成实板验证。
+初始配置记录始于 2026-10-25。此目录为[独立上车工程](../../../samples/bringup/README.md)和两个正式应用提供共享板级资源、系统输出策略与驱动后端。实际 DAPLink 接线、供电与机构动作仍待实板确认。
 
-每个工程的 `app.overlay` 只包含对应 `gimbal.overlay` 或 `chassis.overlay`；构建文件固定引用 `base.conf`、板级 conf 与工程本地 `prj.conf`。本地工程只选择所需模块能力，使用自己的 `main.cpp` 装配对象、启动接收器和执行控制循环。物理设备声明不意味着每个工程都会创建或使能该设备的执行器。
+工程的 `app.overlay` 包含 [gimbal.overlay](gimbal.overlay) 或 [chassis.overlay](chassis.overlay)，两者均包含 [common.overlay](common.overlay)。构建使用 `base.conf`、对应板级 conf 与本地 `prj.conf`。正式应用的 `main.cpp` 通过 `activeCalibration()` 构造静态 `GimbalApp` 或 `ChassisApp`，由应用对象启动服务和调度控制循环，详见[双板主循环](../../../docs/applications/main-loop-flow.md)。
 
 ## 资源所有权
 
 | 板卡 | 设备 | 代码基线与所有者 |
 | --- | --- | --- |
 | 云台 | UART5 / DBUS | DR16 遥控，保留板上电气通路 |
-| 云台 | USART10 | 板间 UART，PE3 TX / PE2 RX，460800 8N1；DMAMUX 通道 12/13，TX/RX 请求 119/118 |
+| 云台 | USART10 | 板间 UART，PE3 TX / PE2 RX，1 Mbps（1000000 8N1）；DMAMUX 通道 12/13，TX/RX 请求 119/118 |
 | 云台 | UART7 | `diagnostic-uart`，PE8 TX / PE7 RX，921600 8N1；全局配置 TX/RX DMA 5/7，由诊断 worker 单独发送 |
-| 云台 | CAN1 / CAN2 | 小 Yaw / Pitch 电机 |
+| 云台 | CAN1 / CAN2 | 小 Yaw 与供球电机 / Pitch 电机 |
 | 云台 | CAN3 | 外置头部 DM IMU（1 Mbps、主动四元数）；正式云台实例化该来源，板载 SPI BMI088 为载体航向来源 |
 | 云台 | PC15 | 外部 5 V 供电使能，启动时启用；仍须核对实物供电 |
 | 底盘 | CAN1 / CAN2 / CAN3 | 四舵向 / 四轮驱 / 大 Yaw，分别只有一个 CAN 所有者 |
-| 底盘 | USART1 | 板间 UART，460800 8N1；沿用板级 DMA 通道 3/4 |
-| 底盘 | UART7 | 与云台相同的单口诊断配置，保留全局 DMA 5/7 |
+| 底盘 | USART1 | 板间 UART，1 Mbps（1000000 8N1）；沿用板级 DMA 通道 3/4 |
+| 底盘 | UART7 | `diagnostic-uart`，921600 8N1，保留全局 DMA 5/7 |
 | 底盘 | USART10 | 原生 TTL 裁判输入，PE2 RX / PE3 TX，115200 8N1，DMA 12/13；经板间转发至云台 |
-| 云台 | USART1 | 导航 RX / 裁判转发 TX，PA10 / PA9，115200 8N1，DMA 3/4 |
+| 云台 | USART1 | 导航 RX / 裁判转发 TX，PA10 / PA9，921600 8N1，DMA 3/4 |
 | 云台 | USB CDC ACM | AB 自瞄目标接收，USB 通道不使用 UART DMA |
+| 两板 | WS2812 与 `buzzer0` | `BoardIndicator` 统一控制。MLT-5020 无源蜂鸣器使用 TIM12_CH2 / PB15，计数时钟 1 MHz，谐振频率 4 kHz |
 
 DMA 统一在全局 [dm_mc02.dts](../../../boards/damiao/dm_mc02/dm_mc02.dts) 声明；正式应用及 MC02 样例 overlay 不再重复分配或删除串口 DMA。角色只决定各口用途和波特率。
 
@@ -41,35 +42,27 @@ DAPLink 目标连接尚未实查：当前候选是 UART7 PE8 TX 接 DAPLink RX�
 
 正式云台的 `vision-uart` 使用 USB CDC ACM，UART7 由诊断独占。`referee-uart` 仅在底盘角色中绑定原生 USART10；云台裁判数据通过板间扩展 `0x0201` 接收，不占用云台 USART3，也不需要 TTL/RS485 转换。两块板都需烧录新应用；旧参考底盘不具备裁判原始帧转发能力。
 
-## 单变量选择日志或 VOFA
+## 诊断与声光
 
-先启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS`（当前 `gimbal.conf` 启用、`base.conf` 关闭，底盘未覆盖）；输出选择位于 [diagnostics_config.hpp](../../../include/robotics/vehicle/diagnostics_config.hpp)：
+[gimbal.conf](gimbal.conf) 与 [chassis.conf](chassis.conf) 均设置 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y` 和 `CONFIG_SKYWALKER_SIRIN_LINK=y`。底盘另设 `CONFIG_SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS=y`。同时启用模块不表示串口同时输出多种格式。
 
-```cpp
-inline constexpr DiagnosticOutput diagnostic_output = DiagnosticOutput::Vofa;
-```
-
-选择 `DiagnosticOutput::Log` 或 `DiagnosticOutput::Vofa` 后，用原工程命令重新编译和烧录；如果工程尚未启用诊断，也需要在工程配置中启用该 Kconfig。模式编入二进制并在本次运行期间固定，复位继续使用该固件模式。电脑端同一时刻只让串口终端或 VOFA 中一个程序占用 DAPLink COM 口，波特率统一为 921600（可用 115200 作为降级）。
-
-`base.conf` 关闭串口日志后台、console、shell 和启动 banner，启用专用日志后台。Log 模式把 `LOG_*` 与接入 Zephyr 日志的 `printk` 文本送入同一输出队列；Vofa 模式从初始化阶段丢弃这些文本，只发送 JustFloat，不因普通错误自动切回日志。以后新增错误路径也应使用这个输出策略，不能直接向 UART7 调用文本发送函数。
-
-诊断队列固定为 16 项，每项报文缓冲 208 字节（扩展帧 200 字节，文本行缓冲 192 字节），生产方通过 `K_NO_WAIT` 提交。队列满或数据过长时丢弃观测并累计丢帧数，不阻塞控制线程。唯一诊断 worker 从队列读取后向 UART7 发送；日志、状态、波形不分别抢占串口。设备不可用时计数丢弃，也不改变电机授权或目标。VOFA 状态按 20 ms 预算提交，日志状态通常为 1 Hz，原因变化单独报告；共享通道、布局版本和单位见 [上车说明](../../../samples/bringup/README.md)。
+- UART7 固定为 **921600 8N1**。核对 [diagnostics_config.hpp](../../../include/robotics/vehicle/diagnostics_config.hpp) 和固件输出模式，主机使用匹配的日志终端、VOFA JustFloat 或 SirinLink V2 客户端，同一时间只开一个程序。
+- Log 模式用于查询版本、初始化事件和状态变化。VOFA 模式下，正式云台为 schema 113（32 个 float），底盘为 schema 109（49 个 float）。SirinLink V2 使用对应板角色的通道目录。
+- `base.conf` 关闭默认 UART 日志后台、console、shell 和启动 banner。诊断生产方非阻塞提交，发送线程独占 UART7。队列满时丢弃观测并计数，不改变运动授权。
+- `BoardIndicator` 为开机音保留 450 ms，急停或初始化故障提示可抢占。灯光、鸣叫节拍与首查项见[板载声光诊断](../../../docs/guides/debugging.md)。
 
 无效测量由有效位与 NaN 标识，未知年龄为 -1 ms；大序号和丢帧计数拆成高低 16 位，避免 float 精度损失。诊断初始化失败、系统致命故障或执行中止时，数据流可能停止，主机应保留采集时间，不能把停流解释为最后测量值仍有效。普通 RAM 记录在复位/重新烧录后丢失，切回日志固件不会恢复上次 VOFA 的历史故障；波形应由电脑保存。
 
 ## 参数与版本
 
-标定数据在 [calibration.hpp](../../../include/robotics/vehicle/calibration.hpp)，硬件/PID/控制策略由同目录的 `gimbal_profile.hpp`、`manual_profile.hpp`、`chassis_profile.hpp`、`swerve_profile.hpp` 和 `big_yaw_profile.hpp` 提供；这些都是无副作用配置，不隐藏静态电机、线程、总线提交或入口循环。
+[vehicle_calibration.hpp](../../../include/robotics/vehicle/vehicle_calibration.hpp) 定义 `VehicleCalibration` 和编译期校验。[profiles/sentry.hpp](../../../include/robotics/vehicle/profiles/sentry.hpp) 保存当前候选，[profiles/template_vehicle.hpp](../../../include/robotics/vehicle/profiles/template_vehicle.hpp) 提供确认项全关的模板。[active_vehicle.hpp](../../../include/robotics/vehicle/active_vehicle.hpp) 根据构建选择返回标定常量。`calibration.hpp` 保留兼容别名，各 `*_profile.hpp` 工厂将车型数据转换为模块配置。新增车型见[多车型标定指南](../../../docs/guides/vehicle-calibration.md)。
 
-[diagnostics_config.hpp](../../../include/robotics/vehicle/diagnostics_config.hpp) 当前候选标识为硬件 `mc02-installed-20261025-candidate`、标定 `vehicle-20261025-unverified`；协议固定 v4。启动身份还包含应用、板角色和源码版本，便于区分本地未提交修改。配置修改后重建所有受影响阶段和最终应用；已烧录固件及旧通过记录不会自动更新。
+默认启动身份包含 `vehicle=sentry`、`hardware=mc02-installed-20261025-candidate` 和 `calibration=vehicle-20261025-unverified`。两板分别核对应用、角色、源码版本和这三个字段。更新车型后重建受影响的阶段和正式应用，旧固件及旧验收记录不会自动更新。
 
-中央确认标志当前保留连接、IMU 安装、发射约束为 true，功率模型为 false。它们是当前代码配置，不能代替现场核对。阶段工程只应使能其明确负责的机构；正式云台启用导航和视觉接收并装配发射执行器；热量与发射许可输入、功率实测和有载发射仍需单独核实与验收。
+默认 sentry 的连接、IMU 安装、视觉执行、供球约束确认值为 true，功率模型为 false。热量与供球许可、功率实测和带载表现仍待单独核实。
 
 ## 2026-10-28 舵轮参考候选
 
-`calibration.hpp::swerve_calibration_set` 可选择旧候选或参考工程 7c7e870 的候选，默认仍保留旧值。
-参考的轮位 ID 已核对，零位和方向尚未在本工程重新实测；详见
-[符号、单位及上车验收](../../../docs/dev/哨兵参考工程移植验收.md)。默认新增最终舵角联锁和 cos³ 驱动补偿，
-不改变 CAN1/2/3 所有权或功率标定状态。
+`profiles/sentry.hpp` 的 `chassis.swerve_set` 默认选择 `LegacyCandidate`，另有参考工程 7c7e870 的 `Reference20261028Candidate`。轮位 ID 有历史核对记录，零位和方向仍待实测，详见[符号、单位及上车验收](../../../docs/dev/哨兵参考工程移植验收.md)。切换标定集不改变 CAN1/2/3 所有权。
 
 > 正式云台通过参考 v4 `0x0404/32B` 向底盘发布板载 BMI088 载体航向，并单独启动 CAN3 外置头部 IMU。详见[当前双主控应用](../../../docs/applications/dual-controller.md)。

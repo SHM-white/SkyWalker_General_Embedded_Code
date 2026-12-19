@@ -6,7 +6,7 @@
 
 | board | SoC | RAM / Flash metadata | 主要外设 | 默认烧录 |
 |---|---|---:|---|---|
-| `dm_mc02/stm32h723xx` | STM32H723 | 192 KB / 512 KB | FDCAN1/2/3、BMI088 SPI2、WS2812 SPI6、USART/RS485、UART5、USART10 | OpenOCD |
+| `dm_mc02/stm32h723xx` | STM32H723 | 192 KB / 512 KB | FDCAN1/2/3、BMI088 SPI2、WS2812 SPI6、无源蜂鸣器、USART/RS485、UART5、USART10 | OpenOCD |
 | `rm_typec` | STM32F407 | 128 KB / 1024 KB | CAN1/2、BMI088、USB CDC-ACM、USART1/3/6、音频、蜂鸣器 | OpenOCD + 外部探针 |
 
 MCU 频率和引脚以各自 DTS 为准。表中的 RAM/Flash 是板级 `board.yaml` 元数据（`board.yml` 只登记 board root/名称）；实际链接布局还应查看生成的 linker map 和 build 输出。
@@ -21,6 +21,7 @@ MCU 频率和引脚以各自 DTS 为准。表中的 RAM/Flash 是板级 `board.y
 - `can1`、`can2`、`can3`，默认 1 Mbps。
 - BMI088 加速度计和陀螺仪挂在 SPI2。
 - SPI6 上的 WS2812。
+- 板载 MLT-5020 无源蜂鸣器，`buzzer0` 对应 TIM12_CH2 / PB15。定时器计数时钟 1 MHz，默认周期 250 µs，对应 4 kHz 谐振频率。单独检查见[蜂鸣器样例](samples.md)，组合提示见[声光诊断](../guides/debugging.md)。
 - USART1（默认 telemetry/通用 UART）、USART2/3 RS485、UART5 遥控输入、USART10 console/shell。
 - XT30_1 / XT30_2 固定电源 regulator，默认关闭，由应用显式控制。
 - 用户按键、RGB LED、rng、backup SRAM 等。
@@ -44,7 +45,7 @@ west flash -d build/app
 - STM32F407，CPU 时钟 168 MHz。
 - CAN1 和 CAN2 默认 1 Mbps。
 - BMI088、USB FS CDC-ACM、USART1/3/6；当前 DTS 的 console/shell 使用 USART1，`telemetry-uart` alias 使用 USART6，USART3 默认 100000 baud，可用于遥控/串行设备。alias `usart1` 也指向 USART6；`DT_ALIAS(usart1)` 与 `DT_NODELABEL(usart1)` 不是同一个设备。
-- 板载 LED、按键、PWM 蜂鸣器、音频 I2S/I2C 外设。
+- 板载 LED、按键、PWM 蜂鸣器（`buzzer0`，TIM4_CH3 / PD14）、音频 I2S/I2C 外设。
 - 无板载调试器，需要外接 CMSIS-DAP 或 ST-Link。
 
 示例：
@@ -69,7 +70,7 @@ west flash -d build/dji_position
 &can1 { status = "okay"; };
 ```
 
-应用通过 `DEVICE_DT_GET(DT_NODELABEL(can1))` 获取物理 CAN，电机对象由 `motor::dji::gm6020(...)` 等工厂构造。两个 `applications/sentry_*` 与新的上车工程共享 `include/robotics/vehicle/` profile 和标定，不维护应用私有 `board_config.hpp`。当前中央连接/IMU/发射确认值为 true、功率模型为 false；这些值仍需现场核对，不能当作验收结果。
+应用通过 `DEVICE_DT_GET(DT_NODELABEL(can1))` 获取物理 CAN，电机对象由 `motor::dji::gm6020(...)` 等工厂构造。两个 `applications/sentry_*` 与新的上车工程共享 `include/robotics/vehicle/` profile 和标定，不维护应用私有 `board_config.hpp`。默认 [sentry 标定](../guides/vehicle-calibration.md) 的连接/IMU/发射确认值为 true、功率模型为 false；这些值仍需现场核对，不能当作验收结果。
 
 ### 当前实车共享 overlay
 
@@ -77,13 +78,15 @@ west flash -d build/dji_position
 
 | 用途 | 云台板 | 底盘板 |
 | --- | --- | --- |
-| 单口诊断 | UART7，PE8 TX / PE7 RX，115200 8N1；板级声明 DMA 5/7，诊断 worker 采用轮询发送 | 同左 |
-| 板间 UART | USART10，PE3 TX / PE2 RX，460800，DMA 通道 12/13 | USART1，460800，DMA 通道 3/4 |
-| CAN1 | 小 Yaw及发射电机 | 四舵向 |
+| 单口诊断 | UART7，PE8 TX / PE7 RX，921600 8N1，DMA 5/7，诊断线程异步发送 | 同左 |
+| 板间 UART | USART10，PE3 TX / PE2 RX，1 Mbps，DMA 通道 12/13 | USART1，1 Mbps，DMA 通道 3/4 |
+| 导航 / 裁判 | USART1，921600 8N1，导航接收及裁判转发 | USART10，115200 8N1，裁判接收 |
+| 声光 | WS2812 与 `buzzer0` | 同左 |
+| CAN1 | 小 Yaw 及发射电机 | 四舵向 |
 | CAN2 | Pitch | 四轮驱 |
 | CAN3 | DM 头部 IMU 独占 | 大 Yaw |
 
-云台 USART1 的 DMA 3/4 用于导航，USART10 使用 12/13；板载 SPI2 使用 DMA 1/2。配置关闭 console/shell/banner，诊断使用 `diagnostic-uart`，视觉使用 USB CDC 的 `vision-uart`。UART7 是 DAPLink 诊断候选，实际接线尚需确认；当前云台侧启用诊断，底盘侧默认关闭。各阶段只启动需要的对象，设备树中的其他设备声明不会自动使能电机。
+云台 USART1 的 DMA 3/4 用于导航，USART10 使用 12/13；板载 SPI2 使用 DMA 1/2。配置关闭 console/shell/banner，诊断使用 `diagnostic-uart`，视觉使用 USB CDC 的 `vision-uart`。UART7 是 DAPLink 诊断候选，实际接线尚需确认；两板配置均启用诊断与 SirinLink V2 支持。各阶段只启动需要的对象，设备树中的其他设备声明不会自动使能电机。
 
 固定模式选择见 [诊断配置](../../include/robotics/vehicle/diagnostics_config.hpp)，工程导航见 [独立上车入口](../../samples/bringup/README.md)。
 

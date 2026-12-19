@@ -1,23 +1,41 @@
 # 哨兵底盘应用
 
-参考 v4 的 `0x0101` 平移以云台系定义：底盘在舵轮运动学之前，使用大 Yaw 原生电机反馈角 `native_position_rad` 及同坐标系的固定前向零位做车体系转换；参考小陀螺平移降速也在转换前执行。角度必须新鲜、原生角有效且为有限数；反馈中断时平移清零，在新鲜角度及有效行走命令恢复后重新放行。该转换不依赖连续位置展开参考，因此大 Yaw 掉线恢复后无需重新建立连续位置参考。BMI088 用于将大 Yaw 目标世界角速度换算为关节相对角速度。
-大 Yaw 在板间只接受 `0x0402 mode=0/1`，不再接受 `mode=2` 线上扩展。可选 MIT 航向内环仍是本地驱动策略，不改变 v4 的速度语义。
-原生速度配置的大 Yaw 关节速度上限由 `calibration.hpp` 的 `reference_big_yaw.velocity_limit_rad_s` 提供。世界速度经底盘旋转补偿后，按执行器使用的同一关节上限饱和，避免正常补偿超限触发反复失能。云台回中由分配器的 `center_rate_max_rad_s=0.8 rad/s` 与 `big_acceleration_max_rad_s2=10.5 rad/s²` 约束；原生电机速度斜率仍为 20 rad/s²，旧 `YawCenteringController` 的 0.8 rad/s² 路径不再参与本应用。2026-11-12 本次回滚恢复 `4dc29fb` 的航向跟随器，去掉新增世界整形、按执行输出积分目标及停车停留逻辑；需与云台一同更新，诊断布局 I19=109。
-参数及双板启动、断流/重启规则见 [共享实车配置](../../config/vehicle/installed/README.md) 与 [v4 契约](../../docs/protocols/interboard-v4.md)。
+参考 v4 的 `0x0101` 平移以云台系定义。底盘在舵轮运动学之前用大 Yaw 的 `native_unwrapped_position_rad`、前向零位、方向和减速比换算到车体系。J4310 原生角每 25 rad 回绕，因此使用连续展开角。展开参考无效或过期时平移清零。电机报告 Disabled 时允许额外一个停止重试间隔，仍保留原反馈时间戳。
 
-固定的手动板间底盘执行入口。`src/main.cpp` 自行装配八个舵轮电机、CAN1 舵向、CAN2 轮驱、CAN3 大 Yaw、UART 板间端点及两个执行器，每个控制周期由一个执行线程各提交一次物理 CAN。无公共整车 `run()`、角色宏或场景宏。
+大 Yaw 只接受 `0x0402 mode=0/1`。车体 BMI088 和板间载体航向参与世界速度到关节速度的换算。跟随成功后按执行器关节速度上限限幅。当前 sentry 候选的 `big_yaw_heading.native_acceleration_rad_s2` 为 45 rad/s²。两板启动与断流规则见[共享实车配置](../../config/vehicle/installed/README.md)和 [v4 契约](../../docs/protocols/interboard-v4.md)。
+
+## 源码与主循环
+
+[main.cpp](src/main.cpp) 通过 `activeCalibration()` 构造静态 `ChassisApp`，调用 `init()` 和 `run()`。[chassis_app.hpp](src/chassis_app.hpp) 定义对象和周期数据，[chassis_app.cpp](src/chassis_app.cpp) 负责装配与控制，[chassis_telemetry.hpp](src/chassis_telemetry.hpp) 定义 `BigYawGate`、`BigYawStopTracker` 和遥测接口。
+
+默认每 **2000 µs（500 Hz）** 执行以下六步，详见[启动与主循环流程图](../../docs/applications/main-loop-flow.md)。
+
+1. `acquireSnapshots()` 后取周期时间，`syncPeerSession()` 转发裁判状态，发现对端 boot ID 变化时挂起两个执行器。
+2. `stepChassis()` 核对授权和接收方 ID，用展开角换系并执行四舵轮。
+3. `stepBigYaw()` 判断请求有效性并跟随世界航向。航向短时丢失时保留 FollowCenter、目标关节速率清零，仍受执行器门控。
+4. `commitBuses()` 对已启动的 CAN1 舵向、CAN2 轮驱、CAN3 大 Yaw 各提交一次。
+5. `publishPeerState()` 回传底盘状态、大 Yaw 反馈与九台电机在线位。
+6. `updateIndicatorsAndTelemetry()` 更新声光与停机记录，再由 `run()` 等待下一绝对节拍。
+
+`BoardIndicator` 驱动 WS2812 和无源蜂鸣器。青灯短闪、静音表示板级运行，琥珀双闪伴两短鸣先查板间链路，蓝灯慢闪伴三短鸣先查电机反馈和航向保持。详见[声光速查表](../../docs/guides/debugging.md)。
+
+## 构建与配置
 
 ```sh
 west build -b dm_mc02/stm32h723xx applications/sentry_chassis -d ../build/applications/sentry_chassis
 ```
 
-硬件使用 [chassis.overlay](../../config/vehicle/installed/chassis.overlay)，系统配置固定引用同目录 `base.conf` / `chassis.conf`。参数由 [calibration.hpp](../../include/robotics/vehicle/calibration.hpp)、[chassis_profile.hpp](../../include/robotics/vehicle/chassis_profile.hpp)、[swerve_profile.hpp](../../include/robotics/vehicle/swerve_profile.hpp) 和 [big_yaw_profile.hpp](../../include/robotics/vehicle/big_yaw_profile.hpp) 提供。不要通过角色参数或额外 conf 改成另一个上车应用；先运行 [无输出板间观察与大 Yaw 单项入口](../../samples/bringup/README.md)。
+硬件使用 [chassis.overlay](../../config/vehicle/installed/chassis.overlay)，系统配置固定引用同目录 `base.conf` / `chassis.conf`。参数由 [当前车型标定](../../docs/guides/vehicle-calibration.md)、[chassis_profile.hpp](../../include/robotics/vehicle/chassis_profile.hpp)、[swerve_profile.hpp](../../include/robotics/vehicle/swerve_profile.hpp) 和 [big_yaw_profile.hpp](../../include/robotics/vehicle/big_yaw_profile.hpp) 提供。不要通过角色参数或额外 conf 改成另一个上车应用；先运行 [无输出板间观察与大 Yaw 单项入口](../../samples/bringup/README.md)。
 
 底盘以参考 v4 的新鲜 `0x0101` 命令及 `0x0402` 请求为运行依据，不再要求独立 `0x0301` 授权。左下档由发送端转为停止命令。行走命令必须满足对端在线、接收方 boot 绑定与命令新鲜度；大 Yaw 还独立检查原始输入/命令年龄、许可和本轴反馈。对端 boot 改变时，两执行器均先跨越恢复边界；停止、失联或授权失效时撤销输出，恢复行为由执行器的当前命令与恢复代次约束。
 
 默认是受中央电流上限约束的手动机械链，不启用功率闭环，不以估算功率冒充实测，不宣称已实现裁判约束。当前轮半径、轮距、轴距和舵向零点仍需实车标定。大 Yaw 的 gear_ratio 指 Motor API 接口侧到关节侧速度比；线路目标/反馈均为关节 rad/s，见 [v4 契约](../../docs/protocols/interboard-v4.md)。
 
-当前底盘共享配置默认关闭 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS`。启用后使用共享 `diagnostic-uart` 和 [diagnostics_config.hpp](../../include/robotics/vehicle/diagnostics_config.hpp) 选择日志或 VOFA，通过 DAPLink 输出。初始化失败不退出，持续报告步骤、阻塞原因和数据年龄。共享通道顺序与布局版本见 [上车入口说明](../../samples/bringup/README.md)。启用 VOFA 后本应用输出 **49 通道**（基础 19 通道 + 30 项扩展，`I19=109`），运行诊断聚焦大 Yaw；状态灯仍综合四轮与大 Yaw 状态。
+## 诊断与 VOFA 通道
+
+[chassis.conf](../../config/vehicle/installed/chassis.conf) 已启用 `CONFIG_SKYWALKER_VEHICLE_DIAGNOSTICS=y`、`CONFIG_SKYWALKER_SIRIN_LINK=y` 和 `CONFIG_SKYWALKER_SIRIN_LINK_CATALOG_CHASSIS=y`。UART7 使用 **921600 8N1**，DAPLink 接线待确认。按固件选择日志、VOFA 或 SirinLink V2。初始化出错后仍进入主循环，失败路径保留诊断。
+
+VOFA 输出 **49 通道**（基础 19 通道 + 30 项扩展，`I19=109`）。运行诊断聚焦大 Yaw，板级声光综合四轮与大 Yaw 状态。
 
 | 通道（从 0 开始） | 含义 |
 | --- | --- |
@@ -66,17 +84,17 @@ WaitReason：0 None、1 Command、2 Transport、3 Feedback、4 Reference、5 Con
 尚未进行实板验证；每个方向、停止时限和机构组合结论需现场单独记录。
 
 舵轮只保留逐轮 cos³ 缩速，最终优化角的 0.10/0.40 rad 驱动联锁已删除；参考 2026-10-28
-标定以可切换候选保存在 calibration.hpp，默认保留旧值。见
+标定以可切换候选保存在 `profiles/sentry.hpp`，默认保留旧值。见
 [符号、单位、故障与上车验收](../../docs/dev/哨兵参考工程移植验收.md)。
 
 ## 裁判输入与板间转发
 
-底盘使用空闲的原生 USART10：PE2 RX 接裁判 TX，双方共地，115200 8N1；PE3 为 TX，单向接收可不连接。该接口不经过板载 RS485 转换。底盘 USART1 PA9/PA10 仍专用于 460800 8N1 板间链路，UART7 保留诊断。
+底盘使用空闲的原生 USART10：PE2 RX 接裁判 TX，双方共地，115200 8N1；PE3 为 TX，单向接收可不连接。该接口不经过板载 RS485 转换。底盘 USART1 PA9/PA10 仍专用于 1 Mbps（1000000 8N1）板间链路，UART7 用于 921600 8N1 诊断。
 
-控制线程轮询 `RefereeReceiver`，仅将通过 CRC8/CRC16 的完整原始 A5 帧入队，通过新增 v4 `0x0201` 分片消息传给云台，再由云台 USART1 PA9 TX 转发给导航。未知裁判命令号也保留。底盘本地裁判许可同时接入底盘执行器；本地季节解码仍沿用默认 RM2027，原始帧转发不受命令号是否受支持影响。
+`RefereeReceiver` 的帧回调将通过 CRC8/CRC16 的完整原始 A5 帧入队，通过新增 v4 `0x0201` 分片消息传给云台，再由云台 USART1 PA9 TX 以 921600 8N1 转发给导航。未知裁判命令号也保留。底盘同时读取裁判状态，将许可传入底盘执行器，当前 `require_permission=false`。本地季节解码仍沿用默认 RM2027，原始帧转发不受命令号是否受支持影响。
 
 板间单片最多携带 100 字节原始数据，一帧最多 256 字节；帧按当前双板 Boot ID 绑定，排队超过 300 ms、断线或对端重启时丢弃旧帧。控制与状态消息优先，裁判分片只使用剩余发送预算。完整链路需要两块板都烧录本仓库的新应用，旧参考底盘不会发送新增消息。
 
 所有串口 DMA 通道统一声明在全局 [dm_mc02.dts](../../boards/damiao/dm_mc02/dm_mc02.dts)，应用 overlay 只选择角色、波特率和帧格式；详见[全局资源表](../../config/vehicle/installed/README.md)。
 
-大 Yaw 全链路基线固定为 `4dc29fb`：执行器、航向跟随、回中及参数使用同一版本；不再缓存过期板间请求、不重新盖章续期。原生展开逻辑与该提交相同；当前标定前向零位是 `reference_big_yaw_forward_zero_rad=0.048638 rad`，`-2.62 rad` 仅为历史记录值。参见 [全链路回滚记录](../../docs/dev/archive/双Yaw回滚与控制分工分析.md#大-yaw-全链路统一回滚)。
+大 Yaw 请求只取端点当前值，不为过期请求重新盖章。当前候选前向零位为 `reference_big_yaw_forward_zero_rad=0.048638 rad`，仍待实测。`-2.62 rad` 和 `4dc29fb` 的回滚背景仅见[历史记录](../../docs/dev/archive/双Yaw回滚与控制分工分析.md#大-yaw-全链路统一回滚)。
