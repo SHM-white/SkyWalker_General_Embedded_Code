@@ -298,6 +298,7 @@ html[data-theme="dark"] .markdown-body :not(pre) > code { color: #9bd0ff; }
 }
 .table-scroll tbody tr:nth-child(even) { background: color-mix(in srgb, var(--stripe) 70%, transparent); }
 th, td { border-bottom-color: color-mix(in srgb, var(--line) 80%, transparent); }
+.markdown-body .table-scroll td code { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
 
 /* Code blocks: window chrome */
 .markdown-body .code-example, .source-view {
@@ -341,10 +342,10 @@ th, td { border-bottom-color: color-mix(in srgb, var(--line) 80%, transparent); 
 
 /* ---------- Mobile polish ---------- */
 @media (max-width: 760px) {
-  .sidebar { width: min(86vw, 320px); inset: 0 auto 0 0; left: 0; padding-inline: var(--space-3); }
-  .sidebar.open { box-shadow: 0 0 0 100vmax #0207108c, var(--shadow-popover); }
+  .sidebar { width: min(86vw, 320px); inset: 0 auto 0 0; left: 0; box-sizing: border-box; padding-inline: var(--space-3); }
+  .sidebar.open { transform: translateX(0); box-shadow: 0 0 0 100vmax #0207108c, var(--shadow-popover); }
   .markdown-body { border-radius: 16px; }
-  .primary-nav > a.active::before { left: -8px; }
+  .primary-nav > a.active::before { left: 0; }
   .page-heading h1 { font-size: 1.7rem; }
   .topbar { backdrop-filter: none; -webkit-backdrop-filter: none; background: var(--ui-surface); }
 }

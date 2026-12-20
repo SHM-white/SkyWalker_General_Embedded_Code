@@ -28,14 +28,14 @@ CPU 开启数据缓存（D-Cache）后，CPU 读写默认先经过缓存，而 D
 
 ```mermaid
 flowchart LR
-    subgraph Bad["普通缓存 SRAM（触发 -EFAULT）"]
+    subgraph Bad["普通缓存 SRAM（-EFAULT）"]
         CPU1["CPU (Cortex-M7)"] <--> DC["D-Cache"]
         DC <--> SRAM["普通静态 / 栈 / 堆 RAM<br/>(static / alignas(32) 仍在此区)"]
         SRAM --> Chk["uart_stm32:<br/>stm32_buf_in_nocache()"]
         Chk -->|"地址不在 .nocache"| Fail["拒绝启动 DMA<br/>返回 -EFAULT"]
     end
 
-    subgraph Good["__nocache 区域 + 双缓冲轮转（正确路径）"]
+    subgraph Good["__nocache 双缓冲（正确）"]
         CPU2["CPU 业务线程 / 回调"] <-->|"直通访问，绕过 D-Cache"| NC["static AsyncUart::DmaBuffers __nocache<br/>rx[0] (128 B) ⇄ rx[1] (128 B) / tx (256 B)"]
         NC <-->|"rx[0] 与 rx[1] 交替交接<br/>UART_RX_BUF_REQUEST / RELEASED"| DMA["STM32 DMA 控制器"]
         DMA <--> UART["UART 外设 (RX / TX)"]

@@ -80,15 +80,17 @@ html[data-theme="dark"] mark { background: #7a5c0a; color: #fff3c4; }
 .api-section[open] > summary::before { transform: rotate(90deg); }
 .api-section h2 { margin: 0; font-size: 1.05rem; }
 .api-section small { color: var(--muted); }
-.api-table { font-size: .86rem; }
+.api-table { width: 100%; font-size: .86rem; }
 .api-table td { padding: .55rem .9rem; vertical-align: top; }
+.api-table td:nth-child(2) { width: 100%; min-width: 14rem; }
 .api-ret { width: 1%; white-space: nowrap; text-align: right; color: var(--muted); }
-.api-ret code { background: none; border: 0; padding: 0; color: var(--blue); font-size: .85rem; white-space: normal; overflow-wrap: anywhere; display: inline-block; max-width: 20rem; }
-.api-decl { background: none; border: 0; padding: 0; font-size: .86rem; overflow-wrap: anywhere; color: var(--ink); }
+.api-ret code { background: none; border: 0; padding: 0; color: var(--blue); font-size: .85rem; white-space: normal; overflow-wrap: break-word; word-break: normal; display: inline-block; max-width: 18rem; min-width: min-content; }
+.api-decl { background: none; border: 0; padding: 0; font-size: .86rem; overflow-wrap: break-word; word-break: normal; color: var(--ink); }
 .api-name { font-weight: 700; color: var(--ink); }
 .api-name:hover { color: var(--teal); }
 .api-params, .api-tail { color: var(--muted); }
 .api-table .api-brief { display: block; margin-top: 3px; }
+.api-line { width: 1%; white-space: nowrap; text-align: right; }
 .api-line a { font: .75rem var(--mono); color: var(--muted); }
 .api-table tr.api-target td { background: var(--highlight) !important; box-shadow: inset 3px 0 var(--teal); }
 
@@ -124,7 +126,9 @@ html[data-theme="dark"] mark { background: #7a5c0a; color: #fff3c4; }
 @media (max-width: 760px) {
   .api-src { display: none; }
   .api-type-grid { grid-template-columns: minmax(0, 1fr); }
-  .api-ret { white-space: normal; }
+  .api-ret { white-space: normal; text-align: left; }
+  .api-ret code { max-width: 10rem; }
+  .api-table td:nth-child(2) { min-width: 0; }
   .api-table td:nth-child(3) { display: none; }
   .tree-toggle { margin-left: 0; }
   .tree-file { display: none; }

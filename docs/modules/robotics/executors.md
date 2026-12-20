@@ -59,7 +59,7 @@ flowchart LR
 ## 5. 双 Yaw 分配与 `BigYawExecutor`
 
 ### 5.1 云台侧 `DualYawMotionAllocator`
-依据运动学分解 $\omega_{\text{head}} = \omega_{\text{big}} + d_s \dot{q}_{\text{small}}$（`joint_direction` 仅在分配器内施加一次），将活跃头部世界速度意图经一阶低通（手动 `slow_tau_s = 0.1 s`、视觉 `vision_slow_tau_s = 0.24 s`）与小 Yaw 回中项（支持分段斜率 `center_high_threshold_rad` / `center_high_kp_rad_s_per_rad`）分配给大 Yaw；同时基于实测载体角速度与加速度估算小 Yaw 外向制动包络（`brake_delay_s = 0.02 s`、`brake_deceleration_rad_s2 = 10 rad/s²`）和静止锁存（`still_hold_joint_relative`），防止被动跟转反过来激起大 Yaw 震荡。
+依据运动学分解 `w_head = w_big + d_s * qdot_small`（`joint_direction` 仅在分配器内施加一次），将活跃头部世界速度意图经一阶低通（手动 `slow_tau_s = 0.1 s`、视觉 `vision_slow_tau_s = 0.24 s`）与小 Yaw 回中项（支持分段斜率 `center_high_threshold_rad` / `center_high_kp_rad_s_per_rad`）分配给大 Yaw；同时基于实测载体角速度与加速度估算小 Yaw 外向制动包络（`brake_delay_s = 0.02 s`、`brake_deceleration_rad_s2 = 10 rad/s²`）和静止锁存（`still_hold_joint_relative`），防止被动跟转反过来激起大 Yaw 震荡。
 
 > 旧版 `YawCenteringController`（`yaw_centering.hpp`）已废弃，仅保留给历史样例与合约测试，勿新增调用。
 
@@ -110,7 +110,7 @@ flowchart TD
 
 ## 7. 发射机构 `ShooterExecutor`
 
-`ShooterExecutor` 注入左/右摩擦轮（M3508 ID 1/2）与拨盘（M2006 ID 4，36:1，9 齿分度 $2\pi/9$），三台电机与小 Yaw 共享云台 CAN1，分属 `friction_group_` 与 `dial_group_` 两个批量启停组。
+`ShooterExecutor` 注入左/右摩擦轮（M3508 ID 1/2）与拨盘（M2006 ID 4，36:1，9 齿分度 `2π/9`），三台电机与小 Yaw 共享云台 CAN1，分属 `friction_group_` 与 `dial_group_` 两个批量启停组。
 
 > **关键架构事实**：拨盘**不再使用 `PositionMotor`**，而是采用单一 **`control::VelocityMotor`（`dial_velocity_control_`）** 与三态控制模式 `DialControlMode { Disabled, Coasting, FeedVelocity }`；单发与连发共用同一套速度环，请求消失后撤销电流自然滑停，避免位置环追尾或跨齿过冲。
 
@@ -140,15 +140,15 @@ stateDiagram-v2
     DialCoasting --> AllDisabled : 摩擦轮失能 / 拨盘 Fault / 急停
 
     state "拨盘已使能 (dial_group_.enable())" as DialActive {
-        DialCoasting : DialControlMode::Coasting：撤销速度环暂存电流，自然滑停待发，dial_busy = false
-        DialFeeding : DialControlMode::FeedVelocity\nVelocityMotor 定速供弹 + 前瞻热量预留\ndial_busy = true
+        state "DialCoasting · DialControlMode::Coasting<br/>撤销速度环暂存电流，自然滑停待发，dial_busy = false" as DialCoasting
+        state "DialFeeding · DialControlMode::FeedVelocity<br/>VelocityMotor 定速供弹 + 前瞻热量预留，dial_busy = true" as DialFeeding
 
         DialCoasting --> DialFeeding : (fire_request || 视觉 feed_hold_ms 内) && 热量充足
         DialFeeding --> DialCoasting : 驱动请求结束 (手操松开 / 视觉超过 feed_hold_ms) 或 热量耗尽
     }
 
     DialFeeding --> JamBlocked : 位置进展 < dial_tolerance_rad 持续 >= jam_timeout_ms
-    JamBlocked : jammed = true · DialControlMode::Disabled\nfeed.state = RunState::Blocked (error = -ETIMEDOUT)
+    state "JamBlocked · jammed = true<br/>DialControlMode::Disabled · RunState::Blocked (-ETIMEDOUT)" as JamBlocked
     JamBlocked --> AllDisabled : clear_estop && !emergency_stop (人工排除卡弹后清除)
 ```
 

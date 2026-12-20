@@ -180,7 +180,8 @@ window.SkyExplorer = ctx => {
 
   async function api(id, params, version) {
     content.innerHTML = '<div class="loading" role="status">正在加载接口索引…</div>';
-    ctx.setBreadcrumb(id ? id.split('::').pop() : '类与函数', '类与函数', '#api');
+    if (id) ctx.setBreadcrumb(id.split('::').pop(), '类与函数', '#api');
+    else ctx.setBreadcrumb('类与函数', '系统', '#overview');
     try { await loadSymbols(); } catch (error) {
       if (ctx.isCurrent(version)) content.innerHTML = ctx.heading('07 / API reference', '类与函数', '按类、命名空间和函数原型查找接口。') + failure(error);
       return;
