@@ -39,6 +39,7 @@ jobs:
           git archive --format=tar HEAD | tar -xf - -C _site
           python3 docs/architecture-browser/workspace_docs.py \
             --root _site --output _site/docs/architecture-browser/docs-index.json \
+            --symbols-output _site/docs/architecture-browser/symbols.json \
             --history-root . --history-output _site/docs/architecture-browser/history.json
           touch _site/.nojekyll
 

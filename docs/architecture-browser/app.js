@@ -146,6 +146,12 @@ function setThemePreference(mode) {
 
   const documentWarning = () => documentError ? `<div class="notice warn" role="status">${esc(documentError)} <button class="secondary-button" data-refresh-docs>重试加载</button></div>` : '';
 
+  const explorer = window.SkyExplorer({
+    esc, content, heading, sectionHeading, documentWarning, setBreadcrumb, input,
+    documents: () => documents,
+    isCurrent: version => version === renderVersion,
+  });
+
   function nav() {
     const expanded = new Set(list(savedSidebar?.expanded));
     document.getElementById('module-nav').innerHTML = categories.map(category => {
@@ -452,6 +458,11 @@ async function historyPage(version) {
     }
     content.innerHTML = heading('Search / 搜索', query ? `“${query}”的搜索结果` : '输入一个模块名或接口名。', '搜索模块说明、Markdown 接口签名、参数、配置、示例和文档标题 / 路径。可用多个关键词缩小范围。') +
       documentWarning() + `<div class="search-results">${foundModules.length ? `<h2>模块 / 接口 · ${foundModules.length}</h2><div class="module-grid">${foundModules.map(resultCard).join('')}</div>` : ''}${foundDocs.length ? `<h2>Markdown / 样例 · ${foundDocs.length}</h2><div class="panel doc-group">${foundDocs.map(doc => `<a class="doc-entry" href="${routeFile(doc.path)}"><span>${highlight(doc.title)}<small>${highlight(doc.group)} · ${highlight(doc.path)}</small></span><span>→</span></a>`).join('')}</div>` : ''}${!foundModules.length && !foundDocs.length ? empty(query ? '没有匹配结果。可尝试 CommandManager、snapshot、CAN、参考或 IMU。' : '顶部搜索框支持 / 快捷键。') : ''}</div>`;
+    const searchVersion = renderVersion;
+    explorer.symbolSection(query).then(html => {
+      const box = content.querySelector('.search-results');
+      if (html && box && searchVersion === renderVersion) box.insertAdjacentHTML('afterbegin', html);
+    });
   }
 
   function linkForMarkdown(target, path) {
@@ -864,14 +875,14 @@ async function historyPage(version) {
     reader?.observer?.disconnect();
     reader = null;
     const version = ++renderVersion;
-    const labels = {overview: '整车架构', relations: '模块关系', modules: '接口与示例', module: '模块接口', workflows: '端到端调用链', docs: 'Markdown 文档', history: '变更来历', search: '搜索'};
+    const labels = {overview: '整车架构', relations: '模块关系', modules: '接口与示例', module: '模块接口', workflows: '端到端调用链', docs: 'Markdown 文档', tree: '文档树', api: '类与函数', history: '变更来历', search: '搜索'};
     setBreadcrumb(labels[page] || '文档', '系统', '#overview');
     document.title = `${labels[page] || '架构与接口手册'} · SkyWalker`;
     activateNav(page, id);
     const previousScroll = window.scrollY;
     if (page !== 'relations' && !(page === 'workflows' && params.has('step'))) window.scrollTo({top: 0});
     if (!architecture || !modules.length) { content.innerHTML = empty('架构数据未加载，请确认通过 run.sh 打开，并保留同目录全部脚本。'); return; }
-    if (['overview', 'docs', 'search'].includes(page) || !labels[page] && !['read', 'source'].includes(page)) {
+    if (['overview', 'docs', 'search', 'tree'].includes(page) || !labels[page] && !['read', 'source'].includes(page)) {
       if (!documentMode || page === 'docs') content.innerHTML = empty('正在扫描 / 加载 Markdown 文档目录…');
       await loadDocuments();
       if (version !== renderVersion) return;
@@ -883,6 +894,8 @@ async function historyPage(version) {
       case 'module': await moduleDetail(id, params, version); return;
       case 'workflows': workflows(id, params); if (params.has('step')) requestAnimationFrame(() => window.scrollTo({top: previousScroll})); break;
       case 'docs': docsPage(); break;
+      case 'tree': await explorer.tree(params); break;
+      case 'api': await explorer.api(id, params, version); return;
       case 'history': await historyPage(version); return;
       case 'search': searchPage(params); break;
       case 'read': await readFile(id, false, params, version); return;

@@ -9,11 +9,16 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from symbols import scan_symbols  # noqa: E402
 
 
 INDEX_PATH = "/docs/architecture-browser/docs-index.json"
 HISTORY_PATH = "/docs/architecture-browser/history.json"
+SYMBOLS_PATH = "/docs/architecture-browser/symbols.json"
 # A commit qualifies only when it changed a Markdown file, the documentation
 # browser, or its Pages deployment. Pure firmware commits are not indexed.
 DOC_PATHS = (
@@ -134,15 +139,33 @@ def scan_history(root):
     return {"mode": "git", "commits": commits}
 
 
+def scan_api(root):
+    """Index header declarations and cross-link them to the Markdown manuals."""
+    texts = []
+    for path in sorted((root / "docs").rglob("*.md")):
+        relative = path.relative_to(root).as_posix()
+        if "architecture-browser" in relative or "/archive/" in relative or path.is_symlink():
+            continue
+        try:
+            texts.append((relative, path.read_text(encoding="utf-8-sig", errors="replace")[:262144]))
+        except OSError:
+            continue
+    result = scan_symbols(root, texts)
+    result["mode"] = "workspace"
+    return result
+
+
 class WorkspaceHandler(SimpleHTTPRequestHandler):
     def serve_index(self, head=False):
         requested = urlsplit(self.path).path
-        if requested not in (INDEX_PATH, HISTORY_PATH):
+        if requested not in (INDEX_PATH, HISTORY_PATH, SYMBOLS_PATH):
             return False
         try:
-            result = (scan_history(Path(self.directory)) if requested == HISTORY_PATH
-                      else scan(Path(self.directory), "workspace"))
-            body = (json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8")
+            root = Path(self.directory)
+            result = (scan_history(root) if requested == HISTORY_PATH
+                      else scan_api(root) if requested == SYMBOLS_PATH
+                      else scan(root, "workspace"))
+            body = (json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         except OSError as error:
             self.log_error("Documentation request failed: %s", error)
             self.send_error(500, "Documentation request failed")
@@ -171,9 +194,12 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--serve", type=int, metavar="PORT")
     action.add_argument("--output", type=Path, help="Write a static JSON index for the deployment tree")
+    parser.add_argument("--symbols-output", type=Path, help="Write the C/C++ header symbol index (requires --output)")
     parser.add_argument("--history-root", type=Path, help="Checkout containing .git (static deployment)")
     parser.add_argument("--history-output", type=Path, help="Write filtered commit history JSON")
     args = parser.parse_args()
+    if args.symbols_output and not args.output:
+        parser.error("--symbols-output requires --output")
     if args.history_output and not args.output:
         parser.error("--history-output requires --output")
     if args.history_root and not args.history_output:
@@ -195,6 +221,12 @@ def main():
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"Generated Markdown index: {len(result['documents'])} documents → {args.output}")
+        if args.symbols_output:
+            symbols = scan_api(root)
+            args.symbols_output.parent.mkdir(parents=True, exist_ok=True)
+            args.symbols_output.write_text(
+                json.dumps(symbols, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            print(f"Generated symbol index: {len(symbols['symbols'])} symbols → {args.symbols_output}")
         if args.history_output:
             history = scan_history((args.history_root or root).resolve())
             if history["mode"] != "git":
