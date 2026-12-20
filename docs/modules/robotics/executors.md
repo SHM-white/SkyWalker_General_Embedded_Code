@@ -140,7 +140,7 @@ stateDiagram-v2
     DialCoasting --> AllDisabled : 摩擦轮失能 / 拨盘 Fault / 急停
 
     state "拨盘已使能 (dial_group_.enable())" as DialActive {
-        DialCoasting : DialControlMode::Coasting\n撤销速度环暂存电流，自然滑停待发\ndial_busy = false
+        DialCoasting : DialControlMode::Coasting：撤销速度环暂存电流，自然滑停待发，dial_busy = false
         DialFeeding : DialControlMode::FeedVelocity\nVelocityMotor 定速供弹 + 前瞻热量预留\ndial_busy = true
 
         DialCoasting --> DialFeeding : (fire_request || 视觉 feed_hold_ms 内) && 热量充足
