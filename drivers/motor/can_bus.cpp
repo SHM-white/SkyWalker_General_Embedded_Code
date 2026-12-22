@@ -598,6 +598,10 @@ int CanBus::buildNeutral() {
         if (!entry.native_position_valid)
             return -ENOENT;
         return dm::buildPositionVelocityFrame(cfg.id, entry.native_position_rad, 0.0f, candidate_.frame);
+    case dm::ControlMode::ForcePosition:
+        if (!entry.native_position_valid)
+            return -ENOENT;
+        return dm::buildForcePositionFrame(cfg.id, {entry.native_position_rad, 0.0f, 0.0f}, candidate_.frame);
     }
     return -ENOTSUP;
 }
@@ -649,6 +653,8 @@ int CanBus::buildTarget(std::uint64_t now) {
             case CommandKind::PositionVelocity:
                 return dm::buildPositionVelocityFrame(cfg.id, command.command.primary, command.command.secondary,
                                                       candidate_.frame);
+            case CommandKind::ForcePosition:
+                return dm::buildForcePositionFrame(cfg.id, command.command.force_position, candidate_.frame);
             default:
                 return -ENOTSUP;
             }

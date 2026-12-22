@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,14 +45,28 @@ float uintToFloat(std::uint32_t value, float minimum, float maximum, unsigned in
     return static_cast<float>(value) * (maximum - minimum) / static_cast<float>(full_scale) + minimum;
 }
 
+void writeLeU16(std::uint16_t value, std::uint8_t *out) {
+    out[0] = static_cast<std::uint8_t>(value & 0xFFu);
+    out[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+}
+
+void writeLeU32(std::uint32_t value, std::uint8_t *out) {
+    out[0] = static_cast<std::uint8_t>(value & 0xFFu);
+    out[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    out[2] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    out[3] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+}
+
+std::uint32_t readLeU32(const std::uint8_t *in) {
+    return static_cast<std::uint32_t>(in[0]) | (static_cast<std::uint32_t>(in[1]) << 8) |
+           (static_cast<std::uint32_t>(in[2]) << 16) | (static_cast<std::uint32_t>(in[3]) << 24);
+}
+
 void writeLeFloat(float value, std::uint8_t *out) {
     static_assert(sizeof(float) == sizeof(std::uint32_t), "Damiao protocol requires 32-bit IEEE-754 float");
     std::uint32_t bits = 0u;
     std::memcpy(&bits, &value, sizeof(bits));
-    out[0] = static_cast<std::uint8_t>(bits & 0xFFu);
-    out[1] = static_cast<std::uint8_t>((bits >> 8) & 0xFFu);
-    out[2] = static_cast<std::uint8_t>((bits >> 16) & 0xFFu);
-    out[3] = static_cast<std::uint8_t>((bits >> 24) & 0xFFu);
+    writeLeU32(bits, out);
 }
 
 DriveStatus decodeStatus(std::uint8_t raw) {
@@ -60,6 +75,12 @@ DriveStatus decodeStatus(std::uint8_t raw) {
         return DriveStatus::Disabled;
     case 0x1u:
         return DriveStatus::Enabled;
+    case 0x3u:
+        return DriveStatus::OutputEncoderCalibrationError;
+    case 0x4u:
+        return DriveStatus::SensorOutputError;
+    case 0x5u:
+        return DriveStatus::MotorEncoderCalibrationError;
     case 0x8u:
         return DriveStatus::OverVoltage;
     case 0x9u:
@@ -110,6 +131,9 @@ int controlFrameId(ControlMode mode, std::uint16_t motor_id, std::uint16_t &out)
         break;
     case ControlMode::Velocity:
         offset = 0x200u;
+        break;
+    case ControlMode::ForcePosition:
+        offset = 0x300u;
         break;
     default:
         return -EINVAL;
@@ -214,6 +238,38 @@ int buildVelocityFrame(std::uint16_t motor_id, float velocity_rad_s, struct can_
     return 0;
 }
 
+int buildForcePositionFrame(std::uint16_t motor_id, const ForcePositionCommand &command, struct can_frame &out) {
+    if (!std::isfinite(command.position_rad) || !std::isfinite(command.max_velocity_rad_s) ||
+        !std::isfinite(command.current_limit_pu)) {
+        return -EINVAL;
+    }
+    if (command.max_velocity_rad_s < 0.0f || command.max_velocity_rad_s > 100.0f || command.current_limit_pu < 0.0f ||
+        command.current_limit_pu > 1.0f) {
+        return -ERANGE;
+    }
+
+    std::uint16_t command_id = 0u;
+    const int ret = controlFrameId(ControlMode::ForcePosition, motor_id, command_id);
+    if (ret < 0) {
+        return ret;
+    }
+
+    const std::uint16_t vel_u16 = static_cast<std::uint16_t>(
+        std::clamp<long>(std::lround(command.max_velocity_rad_s * 100.0f), 0L, 10000L));
+    const std::uint16_t cur_u16 = static_cast<std::uint16_t>(
+        std::clamp<long>(std::lround(command.current_limit_pu * 10000.0f), 0L, 10000L));
+
+    struct can_frame next{};
+    next.id = command_id;
+    next.flags = 0u;
+    next.dlc = 8u;
+    writeLeFloat(command.position_rad, &next.data[0]);
+    writeLeU16(vel_u16, &next.data[4]);
+    writeLeU16(cur_u16, &next.data[6]);
+    out = next;
+    return 0;
+}
+
 int buildSpecialFrame(ControlMode mode, std::uint16_t motor_id, SpecialCommand command, struct can_frame &out) {
     if (!validSpecialCommand(command)) {
         return -EINVAL;
@@ -233,6 +289,118 @@ int buildSpecialFrame(ControlMode mode, std::uint16_t motor_id, SpecialCommand c
         next.data[i] = 0xFFu;
     }
     next.data[7] = static_cast<std::uint8_t>(command);
+    out = next;
+    return 0;
+}
+
+int buildRegisterReadFrame(std::uint16_t motor_id, std::uint8_t reg_id, struct can_frame &out) {
+    if (motor_id == 0u || motor_id > CAN_STD_ID_MASK) {
+        return -ERANGE;
+    }
+
+    struct can_frame next{};
+    next.id = kRegisterCommandId;
+    next.flags = 0u;
+    next.dlc = 8u;
+    writeLeU16(motor_id, &next.data[0]);
+    next.data[2] = static_cast<std::uint8_t>(RegisterOp::Read);
+    next.data[3] = reg_id;
+    out = next;
+    return 0;
+}
+
+int buildRegisterWriteU32Frame(std::uint16_t motor_id, std::uint8_t reg_id, std::uint32_t value,
+                               struct can_frame &out) {
+    if (motor_id == 0u || motor_id > CAN_STD_ID_MASK) {
+        return -ERANGE;
+    }
+
+    struct can_frame next{};
+    next.id = kRegisterCommandId;
+    next.flags = 0u;
+    next.dlc = 8u;
+    writeLeU16(motor_id, &next.data[0]);
+    next.data[2] = static_cast<std::uint8_t>(RegisterOp::Write);
+    next.data[3] = reg_id;
+    writeLeU32(value, &next.data[4]);
+    out = next;
+    return 0;
+}
+
+int buildRegisterWriteFloatFrame(std::uint16_t motor_id, std::uint8_t reg_id, float value, struct can_frame &out) {
+    if (!std::isfinite(value)) {
+        return -EINVAL;
+    }
+
+    static_assert(sizeof(float) == sizeof(std::uint32_t), "Damiao protocol requires 32-bit IEEE-754 float");
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return buildRegisterWriteU32Frame(motor_id, reg_id, bits, out);
+}
+
+int buildRegisterStoreFrame(std::uint16_t motor_id, struct can_frame &out) {
+    if (motor_id == 0u || motor_id > CAN_STD_ID_MASK) {
+        return -ERANGE;
+    }
+
+    struct can_frame next{};
+    next.id = kRegisterCommandId;
+    next.flags = 0u;
+    next.dlc = 8u;
+    writeLeU16(motor_id, &next.data[0]);
+    next.data[2] = static_cast<std::uint8_t>(RegisterOp::Store);
+    next.data[3] = 0x01u;
+    out = next;
+    return 0;
+}
+
+int decodeRegisterReply(const struct can_frame &frame, std::uint16_t expected_motor_id, RegisterReply &out) {
+    if (expected_motor_id == 0u || expected_motor_id > CAN_STD_ID_MASK) {
+        return -ERANGE;
+    }
+    if ((frame.flags & (CAN_FRAME_IDE | CAN_FRAME_RTR | CAN_FRAME_FDF)) != 0u || frame.dlc < 4u) {
+        return -EBADMSG;
+    }
+
+    RegisterOp op{};
+    switch (frame.data[2]) {
+    case static_cast<std::uint8_t>(RegisterOp::Read):
+        op = RegisterOp::Read;
+        if (frame.dlc != 8u) {
+            return -EBADMSG;
+        }
+        break;
+    case static_cast<std::uint8_t>(RegisterOp::Write):
+        op = RegisterOp::Write;
+        if (frame.dlc != 8u) {
+            return -EBADMSG;
+        }
+        break;
+    case static_cast<std::uint8_t>(RegisterOp::Store):
+        op = RegisterOp::Store;
+        if (frame.dlc != 4u && frame.dlc != 8u) {
+            return -EBADMSG;
+        }
+        break;
+    default:
+        return -EBADMSG;
+    }
+
+    const std::uint16_t reply_id = static_cast<std::uint16_t>(frame.data[0] |
+                                                              (static_cast<std::uint16_t>(frame.data[1]) << 8));
+    if (reply_id != expected_motor_id) {
+        return -ENOENT;
+    }
+
+    RegisterReply next{};
+    next.motor_id = reply_id;
+    next.op = op;
+    next.reg_id = frame.data[3];
+    if (op == RegisterOp::Read || op == RegisterOp::Write) {
+        next.raw_u32 = readLeU32(&frame.data[4]);
+        static_assert(sizeof(float) == sizeof(std::uint32_t), "Damiao protocol requires 32-bit IEEE-754 float");
+        std::memcpy(&next.value_f32, &next.raw_u32, sizeof(next.value_f32));
+    }
     out = next;
     return 0;
 }

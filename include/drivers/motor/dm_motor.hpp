@@ -9,9 +9,26 @@ namespace skywalker::motor::dm {
 
 enum class Model : std::uint8_t {
     J4310_2EC_V1_1 = 0,
+    J4310P_2EC,
+    J4340P_2EC,
+    J4340P_2EC_V1_1,
+    J6248P_2EC,
+    J8009P_2EC,
+    J8009P_2EC_V1_1,
+    J10010L_2EC,
 };
 
-struct J4310Options {
+struct ModelSpec {
+    Model model = Model::J4310_2EC_V1_1;
+    float gear_ratio = 0.0f;
+    float rated_torque_nm = 0.0f;
+    float peak_torque_nm = 0.0f;
+    float max_phase_current_a = 0.0f;
+    std::uint8_t encoder_bits = 14u;
+    Limits default_limits{};
+};
+
+struct Options {
     // 电机 CAN ID，范围为 1–15。
     std::uint8_t id = 0;
     // 驱动器发送反馈使用的标准 CAN ID。
@@ -31,8 +48,10 @@ struct J4310Options {
                   .retry_interval_ms = 100};
 };
 
+using J4310Options = Options;
+
 struct Config {
-    // 达妙电机型号，当前支持 J4310-2EC-V1.1。
+    // 达妙电机型号，须为 Model 枚举中受支持的型号。
     Model model = Model::J4310_2EC_V1_1;
     // 固件中持久化的控制模式，须与电机实际设置一致。
     ControlMode mode = ControlMode::Mit;
@@ -51,9 +70,19 @@ struct Config {
                   .retry_interval_ms = 100};
 };
 
+bool isValidModel(Model model);
+int modelSpec(Model model, ModelSpec &out);
+int defaultLimits(Model model, Limits &out);
+
+Config mit(Model model, const Options &options);
+Config velocity(Model model, const Options &options);
+Config positionVelocity(Model model, const Options &options);
+Config forcePosition(Model model, const Options &options);
+
 Config j4310Mit(const J4310Options &options);
 Config j4310Velocity(const J4310Options &options);
 Config j4310PositionVelocity(const J4310Options &options);
+Config j4310ForcePosition(const J4310Options &options);
 
 struct Descriptor {
     Model model = Model::J4310_2EC_V1_1;

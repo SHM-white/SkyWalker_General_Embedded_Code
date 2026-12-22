@@ -21,6 +21,7 @@ enum Capability : std::uint32_t {
     CommandMit = 1u << 2,
     CommandVelocity = 1u << 3,
     CommandPositionVelocity = 1u << 4,
+    CommandForcePosition = 1u << 5,
     FeedbackPosition = 1u << 8,
     FeedbackVelocity = 1u << 9,
     FeedbackCurrent = 1u << 10,
@@ -118,13 +119,14 @@ struct MotorSnapshot {
     bool native_drive_status_valid = false;
 };
 
-enum class CommandKind : std::uint8_t { None, Current, Torque, Mit, Velocity, PositionVelocity };
+enum class CommandKind : std::uint8_t { None, Current, Torque, Mit, Velocity, PositionVelocity, ForcePosition };
 
 struct Command {
     CommandKind kind = CommandKind::None;
     float primary = 0.0f;
     float secondary = 0.0f;
     dm::MitCommand mit{};
+    dm::ForcePositionCommand force_position{};
 };
 
 struct StagedCommand {
@@ -160,6 +162,8 @@ public:
     [[nodiscard]] int setMit(const dm::MitCommand &command);
     [[nodiscard]] int setVelocity(float rad_s);
     [[nodiscard]] int setPositionVelocity(float rad, float max_rad_s);
+    [[nodiscard]] int setForcePosition(float rad, float max_rad_s, float current_limit_pu);
+    [[nodiscard]] int setForcePosition(const dm::ForcePositionCommand &command);
     [[nodiscard]] int reseedPosition(double known_position_rad);
 
 private:

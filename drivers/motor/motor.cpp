@@ -1,5 +1,6 @@
 #include <drivers/motor/motor.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <errno.h>
@@ -52,7 +53,7 @@ bool validDjiModel(dji::Model model) {
 
 bool validDmMode(dm::ControlMode mode) {
     return mode == dm::ControlMode::Mit || mode == dm::ControlMode::Velocity ||
-           mode == dm::ControlMode::PositionVelocity;
+           mode == dm::ControlMode::PositionVelocity || mode == dm::ControlMode::ForcePosition;
 }
 
 int checkCommand(const dji::Config &config, const Command &command) {
@@ -103,6 +104,19 @@ int checkCommand(const dm::Config &config, const Command &command) {
                        command.secondary <= limits.velocity_max_rad_s
                    ? 0
                    : -ERANGE;
+    case CommandKind::ForcePosition: {
+        if (config.mode != dm::ControlMode::ForcePosition)
+            return -ENOTSUP;
+        const dm::ForcePositionCommand &fp = command.force_position;
+        if (!std::isfinite(fp.position_rad) || !std::isfinite(fp.max_velocity_rad_s) ||
+            !std::isfinite(fp.current_limit_pu))
+            return -EINVAL;
+        return std::fabs(fp.position_rad) <= limits.position_max_rad && fp.max_velocity_rad_s >= 0.0f &&
+                       fp.max_velocity_rad_s <= std::min(limits.velocity_max_rad_s, 100.0f) &&
+                       fp.current_limit_pu >= 0.0f && fp.current_limit_pu <= 1.0f
+                   ? 0
+                   : -ERANGE;
+    }
     default:
         return -ENOTSUP;
     }
@@ -148,8 +162,19 @@ int describe(const Config &config, Descriptor &out) {
 namespace dm {
 
 namespace {
-Config makeConfig(const J4310Options &options, ControlMode mode) {
-    return {Model::J4310_2EC_V1_1,
+constexpr ModelSpec kModelSpecs[] = {
+    {Model::J4310_2EC_V1_1, 10.0f, 3.0f, 7.0f, 10.261194f, 14u, {12.5f, 30.0f, 10.0f}},
+    {Model::J4310P_2EC, 10.0f, 3.5f, 12.5f, 20.522388f, 16u, {12.5f, 30.0f, 10.0f}},
+    {Model::J4340P_2EC, 40.0f, 9.0f, 27.0f, 10.261194f, 14u, {12.5f, 8.0f, 28.0f}},
+    {Model::J4340P_2EC_V1_1, 40.0f, 12.0f, 40.0f, 20.522388f, 16u, {12.5f, 10.0f, 28.0f}},
+    {Model::J6248P_2EC, 48.0f, 30.0f, 97.0f, 41.044777f, 16u, {12.5f, 20.0f, 120.0f}},
+    {Model::J8009P_2EC, 9.0f, 20.0f, 40.0f, 41.044776f, 14u, {12.5f, 45.0f, 54.0f}},
+    {Model::J8009P_2EC_V1_1, 9.0f, 20.0f, 40.0f, 41.044776f, 16u, {12.5f, 45.0f, 54.0f}},
+    {Model::J10010L_2EC, 10.0f, 40.0f, 120.0f, 99.74f, 14u, {12.5f, 25.0f, 200.0f}},
+};
+
+Config makeConfig(Model model, const Options &options, ControlMode mode) {
+    return {model,
             mode,
             options.id,
             options.master_id,
@@ -159,20 +184,69 @@ Config makeConfig(const J4310Options &options, ControlMode mode) {
 }
 } // namespace
 
+bool isValidModel(Model model) {
+    for (const auto &spec : kModelSpecs) {
+        if (spec.model == model) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int modelSpec(Model model, ModelSpec &out) {
+    for (const auto &spec : kModelSpecs) {
+        if (spec.model == model) {
+            out = spec;
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+int defaultLimits(Model model, Limits &out) {
+    ModelSpec spec{};
+    const int ret = modelSpec(model, spec);
+    if (ret < 0) {
+        return ret;
+    }
+    out = spec.default_limits;
+    return 0;
+}
+
+Config mit(Model model, const Options &options) {
+    return makeConfig(model, options, ControlMode::Mit);
+}
+
+Config velocity(Model model, const Options &options) {
+    return makeConfig(model, options, ControlMode::Velocity);
+}
+
+Config positionVelocity(Model model, const Options &options) {
+    return makeConfig(model, options, ControlMode::PositionVelocity);
+}
+
+Config forcePosition(Model model, const Options &options) {
+    return makeConfig(model, options, ControlMode::ForcePosition);
+}
+
 Config j4310Mit(const J4310Options &options) {
-    return makeConfig(options, ControlMode::Mit);
+    return mit(Model::J4310_2EC_V1_1, options);
 }
 
 Config j4310Velocity(const J4310Options &options) {
-    return makeConfig(options, ControlMode::Velocity);
+    return velocity(Model::J4310_2EC_V1_1, options);
 }
 
 Config j4310PositionVelocity(const J4310Options &options) {
-    return makeConfig(options, ControlMode::PositionVelocity);
+    return positionVelocity(Model::J4310_2EC_V1_1, options);
+}
+
+Config j4310ForcePosition(const J4310Options &options) {
+    return forcePosition(Model::J4310_2EC_V1_1, options);
 }
 
 int describe(const Config &config, Descriptor &out) {
-    if (config.model != Model::J4310_2EC_V1_1 || !validDmMode(config.mode))
+    if (!isValidModel(config.model) || !validDmMode(config.mode))
         return -EINVAL;
     if (config.id == 0u || config.id > 15u || config.master_id > CAN_STD_ID_MASK)
         return -ERANGE;
@@ -181,9 +255,9 @@ int describe(const Config &config, Descriptor &out) {
     next.mode = config.mode;
     next.motor_id = config.id;
     next.master_id = config.master_id;
-    next.control_id = static_cast<std::uint16_t>(config.id + (config.mode == ControlMode::Mit                ? 0u
-                                                              : config.mode == ControlMode::PositionVelocity ? 0x100u
-                                                                                                             : 0x200u));
+    const int ret = controlFrameId(config.mode, config.id, next.control_id);
+    if (ret < 0)
+        return ret;
     next.limits = config.limits;
     next.torque_limit_nm = config.torque_limit_nm;
     out = next;
@@ -221,7 +295,7 @@ int Motor::validateConfig() const {
 #if !defined(CONFIG_SKYWALKER_MOTOR_DM)
                 return -ENOTSUP;
 #endif
-                if (config.model != dm::Model::J4310_2EC_V1_1 || !validDmMode(config.mode))
+                if (!dm::isValidModel(config.model) || !validDmMode(config.mode))
                     return -EINVAL;
                 const dm::Limits &limits = config.limits;
                 if (config.id == 0u || config.id > 15u || config.master_id > CAN_STD_ID_MASK ||
@@ -262,6 +336,9 @@ MotorInfo Motor::info() const {
                     break;
                 case dm::ControlMode::PositionVelocity:
                     out.capabilities |= CommandPositionVelocity;
+                    break;
+                case dm::ControlMode::ForcePosition:
+                    out.capabilities |= CommandForcePosition;
                     break;
                 }
                 out.torque_limit_nm = config.torque_limit_nm;
@@ -568,6 +645,17 @@ int Motor::setPositionVelocity(float position, float velocity) {
     command.kind = CommandKind::PositionVelocity;
     command.primary = position;
     command.secondary = velocity;
+    return stage(command);
+}
+
+int Motor::setForcePosition(float rad, float max_rad_s, float current_limit_pu) {
+    return setForcePosition({rad, max_rad_s, current_limit_pu});
+}
+
+int Motor::setForcePosition(const dm::ForcePositionCommand &fp) {
+    Command command{};
+    command.kind = CommandKind::ForcePosition;
+    command.force_position = fp;
     return stage(command);
 }
 
