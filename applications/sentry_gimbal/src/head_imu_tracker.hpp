@@ -74,8 +74,10 @@ class SpinController {
 public:
     explicit SpinController(const robotics::SpinSpeedProfile::Config &config) : spin_(config) {
     }
-    robotics::SpinSpeedProfile::Output update(const robotics::RcControlState &operator_state, bool cruise_selected,
-                                              bool body_command_ready, core::TimeUs now_us);
+    robotics::SpinSpeedProfile::Output update(const robotics::RcControlState &operator_state,
+                                              robotics::AutonomousMode effective_autonomous, bool cruise_selected,
+                                              bool body_command_ready, float cruise_spin_rate_rad_s,
+                                              bool cruise_spin_rate_override, core::TimeUs now_us);
 
 private:
     static constexpr std::uint16_t kKeyShiftMask = 1u << 4;

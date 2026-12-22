@@ -85,7 +85,9 @@ void ManualHeadTarget::clampToMeasured(const HeadImuState &head, float max_inert
 }
 
 robotics::SpinSpeedProfile::Output SpinController::update(const robotics::RcControlState &operator_state,
+                                                          robotics::AutonomousMode effective_autonomous,
                                                           bool cruise_selected, bool body_command_ready,
+                                                          float cruise_spin_rate_rad_s, bool cruise_spin_rate_override,
                                                           core::TimeUs now_us) {
     const std::uint16_t keys = operator_state.remote.keyboard.bits;
     const bool shift_down = (keys & kKeyShiftMask) != 0;
@@ -105,8 +107,10 @@ robotics::SpinSpeedProfile::Output SpinController::update(const robotics::RcCont
         spin_.reset();
     previous_owner_ = owner;
     const bool requested = owner == SpinOwner::Cruise
-                               ? operator_state.autonomous == robotics::AutonomousMode::CruiseSpin
+                               ? effective_autonomous == robotics::AutonomousMode::CruiseSpin
                                : owner == SpinOwner::Manual && (operator_state.spin_requested || keyboard_spin_latched_);
+    if (owner == SpinOwner::Cruise && cruise_spin_rate_override)
+        return spin_.updateWithRate(requested, body_command_ready, cruise_spin_rate_rad_s, now_us);
     return spin_.update(requested, owner != SpinOwner::None && body_command_ready,
                         owner == SpinOwner::Manual ? dial : 0.0f, now_us);
 }

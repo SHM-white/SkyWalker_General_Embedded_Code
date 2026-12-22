@@ -103,6 +103,16 @@ inline StartupActionAssessment assessStartupAction(const RemoteState &remote, co
             known = false;
         else if (nav.value.vx_m_s != 0 || nav.value.vy_m_s != 0 || nav.value.wz_rad_s != 0)
             motion = true;
+        if (config.enable_cruise && observed) {
+            const auto &nav_cruise = observed->navigation_cruise;
+            if (nav_cruise.stamp.valid && core::fresh(nav_cruise.stamp, now_us, config.navigation_timeout_us)) {
+                if ((nav_cruise.value.flags & ~communication::navigation::kCruiseFlagMask) != 0 ||
+                    !std::isfinite(nav_cruise.value.spin_rate_rad_s))
+                    known = false;
+                else if (isCruise(cruiseModeFromNavFlags(nav_cruise.value.flags)))
+                    result.reasons |= StartupCruiseRequest;
+            }
+        }
     }
     if (config.allow_auto) {
         const auto &vision = observed ? observed->vision : core::Measurement<communication::vision::AimCommand>{};

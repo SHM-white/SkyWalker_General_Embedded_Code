@@ -72,6 +72,9 @@ private:
         bool operator_authorized;
         bool autonomous_allowed;
         bool gimbal_allowed;
+        robotics::AutonomousMode effective_autonomous = robotics::AutonomousMode::None;
+        float cruise_spin_rate_rad_s = 0;
+        bool cruise_spin_rate_override = false;
         bool cruise_selected;
         bool have_decision;
         bool decision_matches;

@@ -14,6 +14,7 @@ struct CommandInputs {
     RemoteState remote{};
     core::Measurement<communication::vision::AimCommand> vision{};
     communication::navigation::Command navigation{};
+    communication::navigation::CruiseMeasurement navigation_cruise{};
     RefereeState referee{};
     // 外部执行线程提供已解锁/无故障状态；未启用外部门控的应用维持 true。
     bool run_allowed = true;
@@ -66,6 +67,9 @@ struct CommandDecision {
     OperatorMode operator_mode = OperatorMode::Safe;
     // 主模式为 Navigation/Auto 时的自主子模式；其余模式恒为 None。
     AutonomousMode autonomous = AutonomousMode::None;
+    // 自主巡航小陀螺指定转速（rad/s）；false 时沿用本地默认变速曲线。
+    float cruise_spin_rate_rad_s = 0;
+    bool cruise_spin_rate_override = false;
     // 本次最终云台行为；最终输出 Disabled 时回到 None。
     GimbalBehavior gimbal_behavior = GimbalBehavior::None;
     // 本次决策所属的解锁会话与行为版本，供执行线程匹配快照。

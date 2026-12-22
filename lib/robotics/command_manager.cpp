@@ -183,6 +183,7 @@ void CommandManager::run() {
             }
             else {
                 slot.cached.value = emptyValue(slot.role);
+                slot.cached.navigation_cruise = {};
                 slot.cached.diagnostics = sample.diagnostics;
                 slot.cached.diagnostics.sample_error = ret;
             }
@@ -192,6 +193,7 @@ void CommandManager::run() {
             }
             else if (slot.role == SourceRole::Navigation) {
                 next.observed.navigation = *std::get_if<communication::navigation::Command>(&slot.cached.value);
+                next.observed.navigation_cruise = slot.cached.navigation_cruise;
                 next.navigation = slot.cached.diagnostics;
             }
             else {

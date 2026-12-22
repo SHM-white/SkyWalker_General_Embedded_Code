@@ -53,6 +53,22 @@ enum class AutonomousMode : std::uint8_t { None, Navigation, Cruise, CruiseSpin 
 inline bool isCruise(AutonomousMode mode) {
     return mode == AutonomousMode::Cruise || mode == AutonomousMode::CruiseSpin;
 }
+inline AutonomousMode cruiseModeFromNavFlags(std::uint8_t flags) {
+    if ((flags & (1u << 1)) != 0)
+        return AutonomousMode::CruiseSpin;
+    if ((flags & (1u << 0)) != 0)
+        return AutonomousMode::Cruise;
+    return AutonomousMode::None;
+}
+inline AutonomousMode combineAutonomousCruise(AutonomousMode a, AutonomousMode b) {
+    if (a == AutonomousMode::CruiseSpin || b == AutonomousMode::CruiseSpin)
+        return AutonomousMode::CruiseSpin;
+    if (a == AutonomousMode::Cruise || b == AutonomousMode::Cruise)
+        return AutonomousMode::Cruise;
+    if (a == AutonomousMode::Navigation || b == AutonomousMode::Navigation)
+        return AutonomousMode::Navigation;
+    return AutonomousMode::None;
+}
 // 执行线程已经接受并授权的模式选择。valid=false 时由原始遥控映射决定模式，
 // 兼容不提供外部选择的旧调用方。
 struct OperatorSelection {

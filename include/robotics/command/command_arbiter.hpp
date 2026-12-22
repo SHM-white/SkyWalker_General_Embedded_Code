@@ -75,6 +75,7 @@ private:
     bool navigation_active_ = false;
     core::TimeUs navigation_entry_us_ = 0;
     std::uint64_t navigation_baseline_sequence_ = 0;
+    std::uint64_t navigation_cruise_baseline_sequence_ = 0;
     // 最近处理的解锁会话；变化时清理入口基线，避免跨会话复用目标。
     std::uint32_t operator_session_ = 0;
     core::TimeUs vision_friction_hold_since_us_ = 0;

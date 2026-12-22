@@ -42,6 +42,7 @@ int NavigationSource::start() {
 int NavigationSource::sample(SourceSample &out) {
     const auto value = receiver_.snapshot();
     out.value = value.protocol.command;
+    out.navigation_cruise = value.protocol.cruise;
     out.diagnostics = {};
     out.diagnostics.error = value.uart_error;
     out.diagnostics.state = static_cast<std::uint32_t>(value.state);

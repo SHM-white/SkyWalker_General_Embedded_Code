@@ -151,6 +151,7 @@ void CommandArbiter::reset() {
     have_vision_sequence_ = have_step_time_ = manual_override_ = have_override_quiet_time_ = false;
     navigation_active_ = false;
     navigation_entry_us_ = navigation_baseline_sequence_ = 0;
+    navigation_cruise_baseline_sequence_ = 0;
     operator_session_ = 0;
     resetCruisePitch();
     keyboard_vx_norm_ = keyboard_vy_norm_ = 0;
@@ -164,6 +165,7 @@ void CommandArbiter::clearEntryBaselines() {
     navigation_active_ = false;
     navigation_entry_us_ = 0;
     navigation_baseline_sequence_ = 0;
+    navigation_cruise_baseline_sequence_ = 0;
     auto_entry_us_ = 0;
     auto_baseline_sequence_ = 0;
     manual_override_ = have_override_quiet_time_ = false;
@@ -446,11 +448,12 @@ CommandDecision CommandArbiter::update(const CommandInputs &in) {
         clearEntryBaselines();
     }
     const bool navigation_mode = i.mode == OperatorMode::Navigation;
-    const bool cruise_mode = navigation_mode && config_.enable_cruise && isCruise(i.autonomous);
+    const bool rc_cruise_mode = navigation_mode && config_.enable_cruise && isCruise(i.autonomous);
+    bool cruise_mode = false;
     const bool automatic_aim = i.mode == OperatorMode::Auto || (navigation_mode && config_.allow_auto);
     if (navigation_mode) {
         // 巡航只需要本地扫描能力，不要求导航接收器存在。
-        if (!config_.allow_navigation && !cruise_mode)
+        if (!config_.allow_navigation && !rc_cruise_mode)
             return disable(NavigationUnavailable, 0);
         withdrawMouseShooter();
         n.mouse_fire = {};
@@ -459,6 +462,34 @@ CommandDecision CommandArbiter::update(const CommandInputs &in) {
             navigation_active_ = true;
             navigation_entry_us_ = now;
             navigation_baseline_sequence_ = in.navigation.stamp.sequence;
+            navigation_cruise_baseline_sequence_ = in.navigation_cruise.stamp.sequence;
+        }
+        AutonomousMode nav_autonomous = AutonomousMode::None;
+        bool nav_cruise_valid = false;
+        const auto &nav_cruise = in.navigation_cruise;
+        if (config_.allow_navigation && config_.enable_cruise) {
+            nav_cruise_valid =
+                nav_cruise.stamp.valid &&
+                core::fresh(nav_cruise.stamp, now, config_.navigation_timeout_us) &&
+                (nav_cruise.value.flags & ~communication::navigation::kCruiseFlagMask) == 0 &&
+                std::isfinite(nav_cruise.value.spin_rate_rad_s) &&
+                nav_cruise.stamp.sequence > navigation_cruise_baseline_sequence_ &&
+                nav_cruise.stamp.time_us >= navigation_entry_us_;
+            if (nav_cruise_valid)
+                nav_autonomous = cruiseModeFromNavFlags(nav_cruise.value.flags);
+        }
+        const AutonomousMode effective_autonomous =
+            config_.enable_cruise ? combineAutonomousCruise(i.autonomous, nav_autonomous) : i.autonomous;
+        n.autonomous = effective_autonomous;
+        cruise_mode = config_.enable_cruise && isCruise(effective_autonomous);
+        if (nav_cruise_valid && (nav_cruise.value.flags & communication::navigation::CruiseSpin) != 0 &&
+            nav_cruise.value.spin_rate_rad_s != 0.0f) {
+            const float limited_spin = std::clamp(nav_cruise.value.spin_rate_rad_s, -config_.max_chassis_wz_rad_s,
+                                                  config_.max_chassis_wz_rad_s);
+            if (limited_spin != nav_cruise.value.spin_rate_rad_s)
+                n.chassis_reasons |= ValueLimited;
+            n.cruise_spin_rate_rad_s = limited_spin;
+            n.cruise_spin_rate_override = true;
         }
         if (cruise_mode) {
             // 每轮从合法零速重建：导航过期后不得残留上一帧平移。

@@ -14,6 +14,7 @@ struct SourceDiagnostics {
 };
 struct SourceSample {
     SourceValue value{};
+    communication::navigation::CruiseMeasurement navigation_cruise{};
     SourceDiagnostics diagnostics{};
 };
 // Static lifetime: sources/receivers must outlive the manager, even on errors.

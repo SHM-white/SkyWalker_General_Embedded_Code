@@ -13,7 +13,7 @@
 | `AsyncUart` | Zephyr Async DMA / IRQ FIFO 自动回退 | UART / USB CDC ACM 字节流 | 带毫秒戳与代次的 64B `RxChunk` | [UART DMA 说明](../../guides/uart-dma.md) |
 | `RemoteReceiver` | 云台 `UART5`（100000 8E1，RX DMA） | DR16 18 字节遥控帧 | 非消费 `Snapshot` + 32 帧 `nextFrame()` 队列 | [DR16 样例](../../../samples/communication/dr16/README.md) |
 | `RefereeReceiver` | 底盘 `USART10`（115200 8N1，DMA） | 裁判原始帧（默认 RM2027） | `RefereeState` 快照 + 原始帧回调转发 | [裁判样例](../../../samples/communication/referee/README.md) |
-| `NavigationReceiver` | 云台 `USART1`（921600 8N1，DMA） | 上位机 9B `AA 06` 速度指令 | `Command` 快照 + 裁判帧反向转发（TX） | [双主控应用](../../applications/dual-controller.md) |
+| `NavigationReceiver` | 云台 `USART1`（921600 8N1，DMA） | 9B `AA 06` 速度帧、5B `AA 02` 模式帧 | 速度与巡航快照 + 裁判帧反向转发（TX） | [双主控应用](../../applications/dual-controller.md) |
 | `VisionReceiver` | 云台 `cdc_acm_uart0`（PA11/PA12，IRQ） | 上位机 29B AB 自瞄帧 | `AimCommand` 快照 + 43B 姿态反馈上行 | [视觉与 AB 协议](vision.md) |
 | `InterBoardEndpoint` | 云台 `USART10` ↔ 底盘 `USART1`（**1 Mbps 8N1**） | v4 十类业务帧（UART / RS485 / CAN） | 双板心跳、控制、航向、裁判分片与状态快照 | [板间三传输后端](interboard-transports.md) · [协议 v4](../../protocols/interboard-v4.md) |
 
@@ -101,7 +101,13 @@ flowchart LR
 
 `NavigationReceiver` 运行在云台 `USART1`（**921600 8N1**，栈 2048B、默认优先级 6，1 ms 周期），负责双工通信：
 
-- **下行速度命令（RX）**：固定 9 字节 `0xAA 0x06 vx_le16 vy_le16 wz_le16 xor8`，速度为有符号 `int16 / 1000`（单位 m/s 与 rad/s，+X 前、+Y 左、+wz 逆时针，位于云台坐标系）。半包超时 `partial_timeout_us = 20000`（20 ms）；遇到 `-EOVERFLOW` 或传输错误时调用 `protocol_.invalidate()` 同时作废上一命令与半包。
+- **下行速度命令（RX）** 固定 9 字节 `0xAA 0x06 vx_le16 vy_le16 wz_le16 xor8`，速度为有符号 `int16 / 1000`（单位 m/s 与 rad/s，+X 前、+Y 左、+wz 逆时针，位于云台坐标系）。
+- **下行巡航模式（RX，可选）** 固定 7 字节 `0xAA 0x04 0x01 flags spin_rate_le16 xor8`，可与速度帧交替发送。`flags` 的 `bit0` 请求巡航扫描，`bit1` 请求巡航小陀螺（含扫描），`bit2..7` 必须为零；`spin_rate` 为有符号 `int16 / 1000` rad/s（正逆时针、负顺时针，填 `0` 沿用下位机默认变速曲线）。未知命令或保留位置位的帧会被丢弃。
+
+两种下行帧的 `xor8` 均为从帧头到末个数据字节的逐字节异或结果。半包超时为 `partial_timeout_us = 20000`（20 ms）。遇到 `-EOVERFLOW` 或传输错误时，`protocol_.invalidate()` 同时作废速度、巡航命令和半包。两种命令共用 `navigation_timeout_us`，各自维护时间戳与序号，互不续期。
+
+仅在自主档且启用导航接收与巡航时，进入该档后收到的新鲜模式帧才与遥控器的两档巡航请求取逻辑或。任一方请求小陀螺时优先执行巡航小陀螺，否则任一方请求扫描时执行巡航扫描。`flags = 0`、缺帧或超时只撤销串口请求，遥控器选择仍然有效。
+
 - **上行裁判原始帧转发（TX）**：`forwardRefereeFrame(bytes, size)` 为线程上下文非阻塞接口，拷贝完整帧（≤256B）至 8 项发送队列；接收线程优先排空 RX 后再发送，排队超过 `300 ms` 的过期帧直接丢弃计数（`forward_dropped`），不阻塞控制链路。
 
 ## 视觉链路与 AB 协议

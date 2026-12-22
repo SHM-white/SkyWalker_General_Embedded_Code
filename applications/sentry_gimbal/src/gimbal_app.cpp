@@ -222,7 +222,6 @@ GimbalApp::OperatorAuthority GimbalApp::updateOperatorAuthority(const CycleSnaps
     const bool operator_authorized = operator_state.fresh || operator_state.navigation_hold;
     const bool autonomous_allowed = operator_state.navigation_active && operator_authorized && init_.setupReady();
     const bool gimbal_allowed = operator_state.run_allowed || autonomous_allowed;
-    const bool cruise_selected = autonomous_allowed && isCruise(operator_state.autonomous);
     // 已授权的模式选择在同一临界区内交给命令线程；返回的行为版本用于拒绝旧快照。
     // selection.valid=true 只表示“本应用提供选择”，不授予运行权。
     OperatorSelection selection{};
@@ -235,15 +234,26 @@ GimbalApp::OperatorAuthority GimbalApp::updateOperatorAuthority(const CycleSnaps
     const auto operator_session = static_cast<std::uint32_t>(operator_state.start_event_id);
     const auto expected_revision = commands_.setOperatorGate(gimbal_allowed, operator_session, selection);
     const bool have_decision = commands_.snapshot(frame_) == 0;
-    // 快照必须属于当前会话、当前行为版本和当前主模式；巡航两档视为同一行为，
-    // 因此右上/右下互切可以复用同一会话内的云台决策。
+    // 快照必须属于当前会话、行为版本和主模式。普通导航可由串口提升至任一巡航档。
     const auto &decision = frame_.decision;
-    const bool same_autonomous_behavior = decision.autonomous == selection.autonomous ||
-                                          (isCruise(decision.autonomous) && isCruise(selection.autonomous));
+    const bool same_autonomous_behavior =
+        decision.autonomous == selection.autonomous ||
+        (isCruise(decision.autonomous) &&
+         (isCruise(selection.autonomous) || selection.autonomous == AutonomousMode::Navigation));
     const bool decision_matches = have_decision && decision.operator_session == operator_session &&
                                   decision.operator_revision == expected_revision &&
                                   decision.operator_mode == selection.mode &&
                                   (selection.mode != OperatorMode::Navigation || same_autonomous_behavior);
+    const AutonomousMode effective_autonomous =
+        autonomous_allowed
+            ? (decision_matches ? combineAutonomousCruise(operator_state.autonomous, decision.autonomous)
+                                : operator_state.autonomous)
+            : AutonomousMode::None;
+    const bool cruise_selected = autonomous_allowed && isCruise(effective_autonomous);
+    const bool cruise_spin_rate_override = autonomous_allowed && decision_matches &&
+                                           effective_autonomous == AutonomousMode::CruiseSpin &&
+                                           decision.cruise_spin_rate_override;
+    const float cruise_spin_rate_rad_s = cruise_spin_rate_override ? decision.cruise_spin_rate_rad_s : 0.0f;
 
     return {.state = operator_state,
             .startup_reasons = startup_test.reasons,
@@ -251,6 +261,9 @@ GimbalApp::OperatorAuthority GimbalApp::updateOperatorAuthority(const CycleSnaps
             .operator_authorized = operator_authorized,
             .autonomous_allowed = autonomous_allowed,
             .gimbal_allowed = gimbal_allowed,
+            .effective_autonomous = effective_autonomous,
+            .cruise_spin_rate_rad_s = cruise_spin_rate_rad_s,
+            .cruise_spin_rate_override = cruise_spin_rate_override,
             .cruise_selected = cruise_selected,
             .have_decision = have_decision,
             .decision_matches = decision_matches,
@@ -262,7 +275,8 @@ SpinSpeedProfile::Output GimbalApp::updateSpin(const OperatorAuthority &auth, co
     const bool body_command_ready = auth.decision_matches && auth.chassis_command_fresh &&
                                     frame_.decision.command.chassis.mode == ChassisMode::BodyVelocity &&
                                     auth.chassis_permission_ok;
-    return spin_.update(auth.state, auth.cruise_selected, body_command_ready, tick.now_us);
+    return spin_.update(auth.state, auth.effective_autonomous, auth.cruise_selected, body_command_ready,
+                        auth.cruise_spin_rate_rad_s, auth.cruise_spin_rate_override, tick.now_us);
 }
 
 GimbalApp::SensorState GimbalApp::evaluateSensors(const CycleSnapshots &snap, const core::CycleTick &tick) {
@@ -636,7 +650,7 @@ GimbalApp::PublishedCycleState GimbalApp::publishInterboardAndCommit(const Resol
         auto wheel_command = frame_.decision.command.chassis;
         // Hold ordinary navigation at zero translation during remote loss. Cruise already supplies a command.
         if (auth.autonomous_allowed && auth.state.navigation_hold && auth.decision_matches &&
-            !isCruise(auth.state.autonomous) && wheel_command.mode == ChassisMode::Disabled &&
+            !isCruise(auth.effective_autonomous) && wheel_command.mode == ChassisMode::Disabled &&
             wheel_command.stamp.valid) {
             wheel_command.mode = ChassisMode::BodyVelocity;
             wheel_command.vx_m_s = wheel_command.vy_m_s = wheel_command.wz_rad_s = 0;

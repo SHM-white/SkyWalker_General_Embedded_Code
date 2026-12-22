@@ -64,12 +64,24 @@ public:
     }
     // `requested` is the operator switch and `allowed` the run permission.
     SpinSpeedProfile::Output update(bool requested, bool allowed, core::TimeUs now_us) {
-        return update(requested, allowed, 0.0f, now_us);
+        return step(requested, allowed, 0.0f, 0.0f, false, now_us);
     }
     // Same, with the optional analog dial in [-1, 1]. A deflected dial owns the
     // rate: its sign is the spin direction and its magnitude scales the curve.
     // A centred dial falls back to the switch's full curve.
     SpinSpeedProfile::Output update(bool requested, bool allowed, float intensity, core::TimeUs now_us) {
+        return step(requested, allowed, intensity, 0.0f, false, now_us);
+    }
+    // Explicit target rate override in rad/s (clamped to ±max_rate_rad_s),
+    // retaining the same acceleration/deceleration slew and stop semantics.
+    SpinSpeedProfile::Output updateWithRate(bool requested, bool allowed, float target_rate_rad_s,
+                                            core::TimeUs now_us) {
+        return step(requested, allowed, 0.0f, target_rate_rad_s, true, now_us);
+    }
+
+private:
+    Output step(bool requested, bool allowed, float intensity, float override_rate_rad_s, bool use_override,
+                core::TimeUs now_us) {
         Output out{};
         const auto previous = previous_us_;
         previous_us_ = now_us;
@@ -88,21 +100,36 @@ public:
             active_ = false;
             return out;
         }
-        const float dial = std::isfinite(intensity) ? std::clamp(intensity, -1.0f, 1.0f) : 0.0f;
-        const bool dial_active = std::fabs(dial) >= config_.dial_deadband;
-        const bool spinning = requested || dial_active;
-        if (spinning) {
-            active_ = true;
-            elapsed_s_ += dt;
-            const float curve = config_.curve.rateCurveRadS(elapsed_s_);
-            const float target = dial_active ? curve * dial : curve;
-            out.target_rad_s = std::clamp(target, -config_.max_rate_rad_s, config_.max_rate_rad_s);
+        bool spinning = false;
+        if (use_override) {
+            spinning = requested && std::isfinite(override_rate_rad_s);
+            if (spinning) {
+                active_ = true;
+                elapsed_s_ = 0;
+                out.target_rad_s = std::clamp(override_rate_rad_s, -config_.max_rate_rad_s, config_.max_rate_rad_s);
+            }
+            else {
+                elapsed_s_ = 0;
+                out.target_rad_s = 0;
+            }
         }
         else {
-            // Release: keep the current rate and let the deceleration limit take
-            // it to zero along the same path.
-            elapsed_s_ = 0;
-            out.target_rad_s = 0;
+            const float dial = std::isfinite(intensity) ? std::clamp(intensity, -1.0f, 1.0f) : 0.0f;
+            const bool dial_active = std::fabs(dial) >= config_.dial_deadband;
+            spinning = requested || dial_active;
+            if (spinning) {
+                active_ = true;
+                elapsed_s_ += dt;
+                const float curve = config_.curve.rateCurveRadS(elapsed_s_);
+                const float target = dial_active ? curve * dial : curve;
+                out.target_rad_s = std::clamp(target, -config_.max_rate_rad_s, config_.max_rate_rad_s);
+            }
+            else {
+                // Release: keep the current rate and let the deceleration limit take
+                // it to zero along the same path.
+                elapsed_s_ = 0;
+                out.target_rad_s = 0;
+            }
         }
         if (dt > 0) {
             const bool growing = std::fabs(out.target_rad_s) > std::fabs(applied_rad_s_);
@@ -120,7 +147,6 @@ public:
         return out;
     }
 
-private:
     Config config_{};
     core::TimeUs previous_us_ = 0;
     float elapsed_s_ = 0, applied_rad_s_ = 0;
