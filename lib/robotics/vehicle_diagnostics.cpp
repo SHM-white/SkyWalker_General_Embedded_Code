@@ -65,6 +65,7 @@ static_assert(!IS_ENABLED(CONFIG_DCACHE) || IS_ENABLED(CONFIG_NOCACHE_MEMORY),
 alignas(32) std::array<std::uint8_t, 512> tx_buffer __nocache;
 alignas(32) std::array<std::array<std::uint8_t, 256>, 2> rx_buffers __nocache;
 K_SEM_DEFINE(tx_done, 0, 1);
+atomic_t tx_result = 0; // 0 = pending, 1 = done, 2 = aborted
 atomic_t rx_in_use = 0;
 atomic_t rx_disabled = 0;
 bool async_tx = false;
@@ -166,7 +167,11 @@ void applyCommand(std::string_view line) {
 void diagnosticEvent(const device *dev, uart_event *event, void *) {
     switch (event->type) {
     case UART_TX_DONE:
+        atomic_set(&tx_result, 1);
+        k_sem_give(&tx_done);
+        break;
     case UART_TX_ABORTED:
+        atomic_set(&tx_result, 2);
         k_sem_give(&tx_done);
         break;
     case UART_RX_RDY: {
@@ -347,26 +352,49 @@ void outputTask(void *, void *, void *) {
         if (have_packet && output_error == 0 &&
             (packet.wire || (mode != DiagnosticOutput::Off && mode != DiagnosticOutput::SirinLink))) {
             if (async_tx) {
+                atomic_set(&tx_result, 0);
                 k_sem_reset(&tx_done);
                 std::copy_n(packet.data.begin(), packet.size, tx_buffer.begin());
                 const int started = uart_tx(diagnostic_uart, tx_buffer.data(), packet.size, SYS_FOREVER_US);
                 if (started == 0) {
-                    if (k_sem_take(&tx_done, K_MSEC(250)) != 0) {
+                    const bool timed_out = k_sem_take(&tx_done, K_MSEC(250)) != 0;
+                    if (timed_out) {
                         (void)uart_tx_abort(diagnostic_uart);
                         (void)k_sem_take(&tx_done, K_MSEC(50));
+                    }
+                    const bool aborted = timed_out || atomic_get(&tx_result) == 2;
+                    if (aborted) {
                         atomic_inc(&dropped_packets);
                     }
-                }
-                else if (started == -ENOSYS || started == -ENOTSUP) {
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+                    if (packet.wire) {
+                        if (aborted) {
+                            sirin_link.reportTxUartAbort();
+                        } else {
+                            sirin_link.reportTxCompleted();
+                        }
+                    }
+#endif
+                } else if (started == -ENOSYS || started == -ENOTSUP) {
                     async_tx = false;
-                }
-                else {
+                } else {
                     atomic_inc(&dropped_packets);
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+                    if (packet.wire) {
+                        sirin_link.reportTxUartError();
+                    }
+#endif
                 }
             }
-            else {
+            // Include the packet that first triggered the fallback to polling.
+            if (!async_tx) {
                 for (unsigned i = 0; i < packet.size; ++i)
                     uart_poll_out(diagnostic_uart, packet.data[i]);
+#if defined(CONFIG_SKYWALKER_SIRIN_LINK)
+                if (packet.wire) {
+                    sirin_link.reportTxCompleted();
+                }
+#endif
             }
         }
         if (atomic_get(&rx_disabled) != 0) {
@@ -533,6 +561,18 @@ std::uint32_t Diagnostics::linkRxErrors() const {
 }
 std::uint32_t Diagnostics::linkTxDrops() const {
     return sirin_link.txDrops();
+}
+std::uint32_t Diagnostics::linkTxQueueDrops() const {
+    return sirin_link.txQueueDrops();
+}
+std::uint32_t Diagnostics::linkUartTxErrors() const {
+    return sirin_link.uartTxErrors();
+}
+std::uint32_t Diagnostics::linkUartTxAborts() const {
+    return sirin_link.uartTxAborts();
+}
+std::uint32_t Diagnostics::linkUartTxCompleted() const {
+    return sirin_link.uartTxCompleted();
 }
 #endif
 

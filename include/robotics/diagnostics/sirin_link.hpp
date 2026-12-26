@@ -35,6 +35,15 @@ public:
     std::uint32_t rxErrors() const;
     std::uint32_t txFrames() const;
     std::uint32_t txDrops() const;
+    std::uint32_t txQueueDrops() const;
+    std::uint32_t uartTxErrors() const;
+    std::uint32_t uartTxAborts() const;
+    std::uint32_t uartTxCompleted() const;
+
+    // ISR-safe. Report one UART outcome per enqueued wire frame.
+    void reportTxCompleted();
+    void reportTxUartError();
+    void reportTxUartAbort();
 
     // Call from the SirinLink worker, such as from the apply callback.
     void clearSubscriptions();
@@ -61,7 +70,8 @@ private:
     };
 
     struct Subscription {
-        std::int64_t next_due_ms = 0;
+        std::uint64_t next_due_us = 0;
+        std::uint32_t remainder = 0; // Fractional microseconds in units of 1 / rate_hz.
         std::uint16_t index = 0;
         std::uint16_t rate_hz = 0;
         bool active = false;
@@ -97,6 +107,7 @@ private:
     Status cancelV2(const std::uint8_t *items, std::size_t count);
     void publishBits(Variable variable, std::uint8_t type, std::uint32_t bits,
                      std::uint64_t sample_time_us, bool valid);
+    static void advanceDue(Subscription &sub, std::uint64_t now_us);
     k_timeout_t nextWakeTimeout() const;
     void sendDueTelemetry();
     void sendFrame(const std::uint8_t *wire, std::size_t size);
@@ -129,6 +140,11 @@ private:
     atomic_t rx_errors_ = 0;
     atomic_t tx_frames_ = 0;
     atomic_t tx_drops_ = 0;
+    atomic_t tx_queue_drops_ = 0;
+    atomic_t tx_encode_drops_ = 0;
+    atomic_t uart_tx_errors_ = 0;
+    atomic_t uart_tx_aborts_ = 0;
+    atomic_t uart_tx_completed_ = 0;
 };
 
 } // namespace skywalker::robotics::diagnostics

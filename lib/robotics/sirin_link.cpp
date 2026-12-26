@@ -43,6 +43,10 @@ enum class ParametersStatus : std::uint8_t {
 K_THREAD_STACK_DEFINE(sirin_link_stack, 4096);
 atomic_t stack_claimed = 0;
 
+std::uint64_t nowUs() {
+    return static_cast<std::uint64_t>(k_ticks_to_us_floor64(k_uptime_ticks()));
+}
+
 std::uint16_t readLe16(const std::uint8_t *data) {
     return static_cast<std::uint16_t>(data[0] | (static_cast<std::uint16_t>(data[1]) << 8));
 }
@@ -175,6 +179,36 @@ std::uint32_t SirinLink::txFrames() const {
 
 std::uint32_t SirinLink::txDrops() const {
     return static_cast<std::uint32_t>(atomic_get(&tx_drops_));
+}
+
+std::uint32_t SirinLink::txQueueDrops() const {
+    return static_cast<std::uint32_t>(atomic_get(&tx_queue_drops_));
+}
+
+std::uint32_t SirinLink::uartTxErrors() const {
+    return static_cast<std::uint32_t>(atomic_get(&uart_tx_errors_));
+}
+
+std::uint32_t SirinLink::uartTxAborts() const {
+    return static_cast<std::uint32_t>(atomic_get(&uart_tx_aborts_));
+}
+
+std::uint32_t SirinLink::uartTxCompleted() const {
+    return static_cast<std::uint32_t>(atomic_get(&uart_tx_completed_));
+}
+
+void SirinLink::reportTxCompleted() {
+    atomic_inc(&uart_tx_completed_);
+}
+
+void SirinLink::reportTxUartError() {
+    atomic_inc(&uart_tx_errors_);
+    atomic_inc(&tx_drops_);
+}
+
+void SirinLink::reportTxUartAbort() {
+    atomic_inc(&uart_tx_aborts_);
+    atomic_inc(&tx_drops_);
 }
 
 void SirinLink::clearSubscriptions() {
@@ -319,6 +353,7 @@ void SirinLink::handleRequest(const Header &request, const std::uint8_t *payload
     std::uint8_t wire[512];
     const std::size_t wire_size = encodeFrame(header, response, response_size, wire, sizeof(wire));
     if (wire_size == 0) {
+        atomic_inc(&tx_encode_drops_);
         atomic_inc(&tx_drops_);
         return;
     }
@@ -362,13 +397,22 @@ Status SirinLink::handleSystem(const Header &request, const std::uint8_t *payloa
         writeLe32(body + 4, rxErrors());
         writeLe32(body + 8, txFrames());
         writeLe32(body + 12, txDrops());
-        body_size = 16;
+        writeLe32(body + 16, txQueueDrops());
+        writeLe32(body + 20, uartTxErrors());
+        writeLe32(body + 24, uartTxAborts());
+        writeLe32(body + 28, uartTxCompleted());
+        body_size = 32;
         return Status::Ok;
     case 0x03: // QOS_RESET
         atomic_clear(&rx_frames_);
         atomic_clear(&rx_errors_);
         atomic_clear(&tx_frames_);
         atomic_clear(&tx_drops_);
+        atomic_clear(&tx_queue_drops_);
+        atomic_clear(&tx_encode_drops_);
+        atomic_clear(&uart_tx_errors_);
+        atomic_clear(&uart_tx_aborts_);
+        atomic_clear(&uart_tx_completed_);
         return Status::Ok;
     case 0x04: // ECHO
         body_size = request.payload_size < kMaxPayload - kStatusSize ?
@@ -640,7 +684,7 @@ Status SirinLink::listV2(std::uint16_t cursor, std::uint8_t limit, std::uint8_t 
 Status SirinLink::subscribeV2(const std::uint8_t *items, std::size_t count) {
     Subscription pending[kVariableCount];
     std::memcpy(pending, subscriptions_, sizeof(pending));
-    const std::int64_t now = k_uptime_get();
+    const std::uint64_t now_us = nowUs();
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint16_t index = readLe16(items + i * 4);
         const std::uint16_t rate_hz = readLe16(items + i * 4 + 2);
@@ -648,7 +692,9 @@ Status SirinLink::subscribeV2(const std::uint8_t *items, std::size_t count) {
             rate_hz % 5 != 0 || rate_hz > catalogEntry(index).max_hz) {
             return Status::InvalidArgument;
         }
-        pending[index] = {now + 1000 / rate_hz, index, rate_hz, true};
+        const std::uint64_t step_q = 1000000ULL / rate_hz;
+        const std::uint32_t step_r = static_cast<std::uint32_t>(1000000ULL % rate_hz);
+        pending[index] = {now_us + step_q, step_r, index, rate_hz, true};
     }
 
     std::uint32_t total_rate_hz = 0;
@@ -676,22 +722,49 @@ Status SirinLink::cancelV2(const std::uint8_t *items, std::size_t count) {
     return removed ? Status::Ok : Status::NotFound;
 }
 
-k_timeout_t SirinLink::nextWakeTimeout() const {
-    std::int64_t earliest = -1;
-    for (const auto &subscription : subscriptions_) {
-        if (subscription.active && (earliest < 0 || subscription.next_due_ms < earliest)) {
-            earliest = subscription.next_due_ms;
+void SirinLink::advanceDue(Subscription &sub, std::uint64_t now_us) {
+    const std::uint64_t rate = sub.rate_hz;
+    const std::uint64_t step_q = 1000000ULL / rate;
+    const std::uint64_t step_r = 1000000ULL % rate;
+    const std::uint64_t rem = sub.remainder + step_r;
+    sub.next_due_us += step_q + rem / rate;
+    sub.remainder = static_cast<std::uint32_t>(rem % rate);
+    if (sub.next_due_us <= now_us) {
+        // Skip missed intervals without shifting the subscription's phase.
+        const std::uint64_t behind_us = now_us - sub.next_due_us;
+        const std::uint64_t skip = (behind_us * rate) / 1000000ULL + 1;
+        const std::uint64_t skip_rem = sub.remainder + skip * step_r;
+        sub.next_due_us += skip * step_q + skip_rem / rate;
+        sub.remainder = static_cast<std::uint32_t>(skip_rem % rate);
+        if (sub.next_due_us <= now_us) {
+            const std::uint64_t extra_rem = sub.remainder + step_r;
+            sub.next_due_us += step_q + extra_rem / rate;
+            sub.remainder = static_cast<std::uint32_t>(extra_rem % rate);
         }
     }
-    if (earliest < 0) {
+}
+
+k_timeout_t SirinLink::nextWakeTimeout() const {
+    bool has_active = false;
+    std::uint64_t earliest_us = 0;
+    for (const auto &subscription : subscriptions_) {
+        if (subscription.active && (!has_active || subscription.next_due_us < earliest_us)) {
+            earliest_us = subscription.next_due_us;
+            has_active = true;
+        }
+    }
+    if (!has_active) {
         return K_FOREVER;
     }
-    const std::int64_t remaining_ms = earliest - k_uptime_get();
-    return remaining_ms > 0 ? K_MSEC(remaining_ms) : K_NO_WAIT;
+    const std::uint64_t now_us = nowUs();
+    if (earliest_us <= now_us) {
+        return K_NO_WAIT;
+    }
+    return K_USEC(earliest_us - now_us);
 }
 
 void SirinLink::sendDueTelemetry() {
-    const std::int64_t now = k_uptime_get();
+    const std::uint64_t now_us = nowUs();
     for (std::size_t first = 0; first < kVariableCount; first += kDataGroupSize) {
         std::uint8_t payload[kDataMaxSize];
         std::size_t size = kDataHeaderSize;
@@ -699,15 +772,11 @@ void SirinLink::sendDueTelemetry() {
         for (std::size_t index = first; index < first + kDataGroupSize && index < kVariableCount;
              ++index) {
             Subscription &subscription = subscriptions_[index];
-            if (!subscription.active || subscription.next_due_ms > now) {
+            if (!subscription.active || subscription.next_due_us > now_us) {
                 continue;
             }
 
-            const std::int64_t period_ms = 1000 / subscription.rate_hz;
-            subscription.next_due_ms += period_ms;
-            if (subscription.next_due_ms <= now) {
-                subscription.next_due_ms = now + period_ms;
-            }
+            advanceDue(subscription, now_us);
 
             const auto key = k_spin_lock(&sample_lock_);
             const Sample sample = samples_[index];
@@ -733,7 +802,7 @@ void SirinLink::sendDueTelemetry() {
         }
 
         writeLe32(payload, catalogHash());
-        writeLe64(payload + 4, k_ticks_to_us_floor64(k_uptime_ticks()));
+        writeLe64(payload + 4, now_us);
         payload[12] = count;
         std::memset(payload + 13, 0, 3);
         const Header header{Kind::Event, 0, kSourceService, kDataV2,
@@ -741,6 +810,7 @@ void SirinLink::sendDueTelemetry() {
         std::uint8_t wire[kMaxWire];
         const std::size_t wire_size = encodeFrame(header, payload, size, wire, sizeof(wire));
         if (wire_size == 0) {
+            atomic_inc(&tx_encode_drops_);
             atomic_inc(&tx_drops_);
         } else {
             sendFrame(wire, wire_size);
@@ -752,6 +822,7 @@ void SirinLink::sendFrame(const std::uint8_t *wire, std::size_t size) {
     if (config_.send(wire, size, config_.context)) {
         atomic_inc(&tx_frames_);
     } else {
+        atomic_inc(&tx_queue_drops_);
         atomic_inc(&tx_drops_);
     }
 }

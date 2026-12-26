@@ -86,6 +86,10 @@ public:
                  std::uint64_t sample_time_us, bool valid = true);
     std::uint32_t linkRxErrors() const;
     std::uint32_t linkTxDrops() const;
+    std::uint32_t linkTxQueueDrops() const;
+    std::uint32_t linkUartTxErrors() const;
+    std::uint32_t linkUartTxAborts() const;
+    std::uint32_t linkUartTxCompleted() const;
 #endif
 
 private:
