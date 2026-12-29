@@ -51,6 +51,14 @@ int VelocityMotor::configure() {
     if (ret < 0)
         return ret;
     const auto info = motor_.info();
+    if (!std::isfinite(config_.mit_velocity_kd) || config_.mit_velocity_kd < 0.0f || config_.mit_velocity_kd > 5.0f)
+        return -EINVAL;
+    if (config_.mit_velocity_kd > 0.0f) {
+        if (config_.effort_unit != EffortUnit::NewtonMeter)
+            return -EINVAL;
+        if (!(info.capabilities & motor::CommandMit))
+            return -ENOTSUP;
+    }
     ret = validateEffort(info, config_.effort_unit, config_.loop.effort_abs_max);
     if (ret < 0)
         return ret;
@@ -90,9 +98,17 @@ VelocityMotor::Telemetry VelocityMotor::telemetry() const {
     k_spin_unlock(&telemetry_lock_, key);
     return copy;
 }
-int VelocityMotor::stageEffort(float effort, std::uint64_t generation) {
-    return config_.effort_unit == EffortUnit::Ampere ? motor_.setCurrentFrom(producer_, effort, generation)
-                                                     : motor_.setTorqueFrom(producer_, effort, generation);
+int VelocityMotor::stageEffort(float effort, float velocity_reference_rad_s, std::uint64_t generation) {
+    if (config_.effort_unit == EffortUnit::Ampere)
+        return motor_.setCurrentFrom(producer_, effort, generation);
+    if (config_.mit_velocity_kd > 0.0f) {
+        motor::dm::MitCommand mit{};
+        mit.velocity_rad_s = velocity_reference_rad_s;
+        mit.kd = config_.mit_velocity_kd;
+        mit.torque_ff_nm = effort;
+        return motor_.setMitFrom(producer_, mit, generation);
+    }
+    return motor_.setTorqueFrom(producer_, effort, generation);
 }
 int VelocityMotor::fail(int error, const motor::MotorSnapshot &s, ControlIssue issue) {
     history_valid_ = false;
@@ -142,6 +158,7 @@ int VelocityMotor::update(float target, float dt) {
         const int ret = resetFrom(snapshot);
         if (ret < 0)
             return fail(ret, snapshot, ControlIssue::InvalidMeasurement);
+        output.velocity_reference_rad_s = snapshot.feedback.velocity_rad_s;
     }
     else {
         auto next = state_;
@@ -151,7 +168,7 @@ int VelocityMotor::update(float target, float dt) {
             return fail(ret, snapshot);
         state_ = next;
     }
-    const int ret = stageEffort(output.effort_command, snapshot.enable_generation);
+    const int ret = stageEffort(output.effort_command, output.velocity_reference_rad_s, snapshot.enable_generation);
     if (ret < 0)
         return fail(ret, snapshot);
     Telemetry next{};

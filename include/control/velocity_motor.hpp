@@ -14,6 +14,9 @@ public:
     struct Config {
         control_motor_velocity_config loop{};
         EffortUnit effort_unit = EffortUnit::Unspecified;
+        // Optional DM MIT drive-side velocity damping kd (kp=0, v_des=velocity_reference, t_ff=effort).
+        // Zero keeps pure torque/current staging.
+        float mit_velocity_kd = 0.0f;
     };
 
     struct Telemetry {
@@ -48,7 +51,7 @@ private:
     int resetFrom(const motor::MotorSnapshot &snapshot);
     int fail(int error, const motor::MotorSnapshot &snapshot, ControlIssue issue = ControlIssue::OutputRejected);
     int wait(const motor::MotorSnapshot &snapshot, ControlIssue issue);
-    int stageEffort(float effort, std::uint64_t generation);
+    int stageEffort(float effort, float velocity_reference_rad_s, std::uint64_t generation);
     void publish(const Telemetry &next);
 
     motor::Motor &motor_;

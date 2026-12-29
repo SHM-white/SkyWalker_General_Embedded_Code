@@ -25,16 +25,17 @@ inline control::VelocityMotor::Config bigYawMotorConfig(const VehicleCalibration
     const auto &axis = cal.gimbal.big_yaw;
     control::VelocityMotor::Config c{};
     c.effort_unit = control::EffortUnit::NewtonMeter;
-    // HIL 拖曳工况下，kp=3.0 / ki=28.0 时力矩 RMS 为 4.09–4.44 N·m，超过连续额定力矩 3.0 N·m，峰值达 7.0 N·m。
-    // 仍推荐默认的 NativeVelocity。MitVelocity 采用 ±2.5 N·m 积分限幅，用于 A/B 对比。
-    c.loop.regulator.feedback = {.kp = 2.0f,
-                                 .ki = 18.0f,
+    // MitVelocity 采用 Hybrid MIT，驱动端 kd=1.55，MCU 端提供限幅积分和前馈补偿。
+    // 实车仍推荐默认的 NativeVelocity。
+    c.mit_velocity_kd = 1.55f;
+    c.loop.regulator.feedback = {.kp = 0.0f,
+                                 .ki = 24.0f,
                                  .kd = 0.0f,
                                  .derivative_tau_s = 0,
-                                 .integral_min = -2.5f,
-                                 .integral_max = 2.5f,
-                                 .output_min = -axis.effort_limit,
-                                 .output_max = axis.effort_limit,
+                                 .integral_min = -2.0f,
+                                 .integral_max = 2.0f,
+                                 .output_min = -2.2f,
+                                 .output_max = 2.2f,
                                  .deadband = 0,
                                  .dt_min_s = 0.0002f,
                                  .dt_max_s = 0.020f};
