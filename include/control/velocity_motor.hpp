@@ -26,6 +26,7 @@ public:
         float dt_s = 0.0f;
         float effort_command = 0.0f;
         EffortUnit effort_unit = EffortUnit::Unspecified;
+        float mit_velocity_kd = 0.0f;
         bool target_valid = false;
         std::uint64_t target_sequence = 0;
         bool output_valid = false;

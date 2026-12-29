@@ -119,6 +119,7 @@ int VelocityMotor::fail(int error, const motor::MotorSnapshot &s, ControlIssue i
     next.target_rad_s = latest_target_rad_s_;
     next.dt_s = latest_dt_s_;
     next.effort_unit = config_.effort_unit;
+    next.mit_velocity_kd = config_.mit_velocity_kd;
     next.target_valid = target_sequence_ != 0;
     next.target_sequence = target_sequence_;
     next.error = error;
@@ -178,6 +179,7 @@ int VelocityMotor::update(float target, float dt) {
     next.dt_s = dt;
     next.effort_command = output.effort_command;
     next.effort_unit = config_.effort_unit;
+    next.mit_velocity_kd = config_.mit_velocity_kd;
     next.target_valid = next.output_valid = true;
     next.target_sequence = target_sequence_;
     publish(next);
