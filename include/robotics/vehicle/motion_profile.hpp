@@ -7,7 +7,11 @@ inline constexpr bool startup_heading_alignment_confirmed = false;
 // One compile-time backend choice. The wire mode is always a world-rate intent;
 // this enum only selects which local motor backend executes it.
 enum class BigYawBackend { NativeVelocity, MitVelocity, MitHeading };
+#ifndef SKYWALKER_BIG_YAW_BACKEND_OVERRIDE
 inline constexpr auto big_yaw_backend = BigYawBackend::NativeVelocity;
+#else
+inline constexpr auto big_yaw_backend = SKYWALKER_BIG_YAW_BACKEND_OVERRIDE;
+#endif
 inline constexpr bool big_yaw_native_velocity_profile_confirmed = big_yaw_backend == BigYawBackend::NativeVelocity;
 inline constexpr bool big_yaw_mit_mode_confirmed = big_yaw_backend == BigYawBackend::MitVelocity ||
                                                    big_yaw_backend == BigYawBackend::MitHeading;

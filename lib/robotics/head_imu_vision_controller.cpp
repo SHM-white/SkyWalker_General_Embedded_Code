@@ -17,6 +17,14 @@ float brakeBudget(float distance, float decel, float max_rate) {
         return 0.0f;
     return std::min(std::sqrt(2.0f * decel * distance), max_rate);
 }
+
+float accelerationFeedforward(float motor_acc, float brake_decel, float qdot_req, float b_pos, float b_neg) {
+    // Use the joint-rate budgets in motor coordinates. A closed direction stays
+    // blocked even at rest or during a forced return from beyond the limit.
+    const float upper = (b_pos == 0.0f || qdot_req >= b_pos) ? 0.0f : brake_decel;
+    const float lower = (b_neg == 0.0f || qdot_req <= -b_neg) ? 0.0f : -brake_decel;
+    return std::clamp(motor_acc, lower, upper);
+}
 } // namespace
 
 int HeadImuVisionController::validate() const {
@@ -116,7 +124,8 @@ HeadImuVisionOutput HeadImuVisionController::update(const HeadImuVisionInputs &i
         out.yaw_input.measured_velocity_rad_s = c.yaw_direction * in.head_yaw_rate_rad_s;
         out.yaw_input.position_reference_rad = in.head_yaw_rad;
         out.yaw_input.reference_velocity_rad_s = c.yaw_direction * in.yaw_target_rate_rad_s;
-        out.yaw_input.acceleration_ff_rad_s2 = limit_clamped ? 0.0f : (c.yaw_direction * in.yaw_target_acc_rad_s2);
+        out.yaw_input.acceleration_ff_rad_s2 = accelerationFeedforward(
+            c.yaw_direction * in.yaw_target_acc_rad_s2, c.yaw_brake_decel_rad_s2, qdot_req, b_pos, b_neg);
         out.yaw_input.outer_position_error_rad = e_yaw;
         out.yaw_input.outer_output_rad_s = c.yaw_direction * outer;
         out.yaw_input.outer_saturated = outer != outer_raw;
@@ -159,8 +168,8 @@ HeadImuVisionOutput HeadImuVisionController::update(const HeadImuVisionInputs &i
         out.pitch_input.measured_velocity_rad_s = c.pitch_direction * in.head_pitch_rate_rad_s;
         out.pitch_input.position_reference_rad = in.head_pitch_rad;
         out.pitch_input.reference_velocity_rad_s = c.pitch_direction * in.pitch_target_rate_rad_s;
-        out.pitch_input.acceleration_ff_rad_s2 = limit_clamped ? 0.0f
-                                                               : (c.pitch_direction * in.pitch_target_acc_rad_s2);
+        out.pitch_input.acceleration_ff_rad_s2 = accelerationFeedforward(
+            c.pitch_direction * in.pitch_target_acc_rad_s2, c.pitch_brake_decel_rad_s2, qdot_req, b_pos, b_neg);
         out.pitch_input.outer_position_error_rad = e_pitch;
         out.pitch_input.outer_output_rad_s = c.pitch_direction * outer;
         out.pitch_input.outer_saturated = outer != outer_raw;
