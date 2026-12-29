@@ -8,6 +8,9 @@
 #include <robotics/chassis/reference_v4_motion.hpp>
 #include <robotics/messages/common.hpp>
 #include <zephyr/drivers/regulator.h>
+#include <zephyr/logging/log.h>
+
+LOG_MODULE_REGISTER(sentry_chassis);
 
 namespace skywalker::app {
 
@@ -53,6 +56,12 @@ ChassisApp::ChassisApp(const vehicle::VehicleCalibration &cal)
 
 void ChassisApp::init() {
     diagnostics_.start("sentry_chassis", "chassis", "steer=0.8A; drive=0.5A; big-yaw joint limit=installed profile");
+    constexpr auto backend = vehicle::big_yaw_native_velocity_profile_confirmed ? "NativeVelocity"
+                             : vehicle::big_yaw_heading_lock_enabled           ? "MitHeading"
+                                                                               : "MitVelocity";
+    LOG_INF("big_yaw_backend=%s mit_velocity_kd=%.2f effort_limit=%.2f", backend,
+            static_cast<double>(vehicle::bigYawMotorConfig(cal_).mit_velocity_kd),
+            static_cast<double>(cal_.gimbal.big_yaw.effort_limit));
     indicator_.start(diagnostics_);
     referee_.setFrameHandler(
         [](const std::uint8_t *bytes, std::size_t size, void *context) {
