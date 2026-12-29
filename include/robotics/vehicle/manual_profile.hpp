@@ -198,7 +198,7 @@ inline DualYawAllocatorConfig dualYawAllocatorConfig(const VehicleCalibration &c
     // 手动持续运动提取时间常数（s）：加快大 Yaw 接管持续转向。
     c.slow_tau_s = 0.08f;
     // 视觉持续运动时间常数（s）：低频持续跟靶由大 Yaw 承担，高频抖动由小 Yaw 吸收。
-    c.vision_slow_tau_s = 0.18f;
+    c.vision_slow_tau_s = 0.12f; // 大 yaw 更早跟随持续横移，仍滤除高频抖动。
     // 视觉角度误差 → 头部速率增益（1/s）：与 HeadImuVisionController 外环对齐。
     c.vision_angle_gain_s_inv = 16.5f;
     // ---- 小 Yaw 关节加减速能力（用来收紧头部加速度窗）----

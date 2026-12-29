@@ -32,7 +32,9 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
         .pitch_min_rad = 2.60f,
         .pitch_max_rad = 3.40f,
         .vision_pitch_horizontal_rad = 3.00f,
-        // AB reports local receive time only. Add measured capture/transport delay when known.
+        // The vision host currently compensates for capture and transport delay
+        // via low_speed_delay_time / high_speed_delay_time. To avoid double
+        // compensation, keep this at 0.0f unless host-side prediction is disabled.
         .vision_capture_latency_s = 0.0f,
         // CAD estimate (0.982 kg, COM (0.1026, 0.0106) m). Positive torque lifts the head.
         .pitch_gravity = {.torque_nm = 0.9937f,
