@@ -7,8 +7,11 @@
 #include <robotics/messages/common.hpp>
 #include <robotics/vehicle/startup_action.hpp>
 #include <zephyr/drivers/regulator.h>
+#include <zephyr/logging/log.h>
 
 namespace skywalker::app {
+
+LOG_MODULE_REGISTER(sentry_gimbal, LOG_LEVEL_INF);
 
 using namespace robotics;
 namespace vehicle = robotics::vehicle;
@@ -158,6 +161,9 @@ void GimbalApp::init() {
     diagnostics_.event("dual_yaw", init_.dual_yaw);
     diagnostics_.event("shooter", init_.shooter);
     diagnostics_.event("motor_rail", init_.power);
+    LOG_INF("cmd=%d link=%d carrier_imu=%d head_imu=%d yaw_bus=%d pitch_bus=%d gimbal=%d dual_yaw=%d motor_rail=%d",
+            init_.command, init_.link, init_.carrier_imu, init_.head_imu, init_.yaw_bus, init_.pitch_bus, init_.gimbal,
+            init_.dual_yaw, init_.power);
 }
 
 [[noreturn]] void GimbalApp::run() {
