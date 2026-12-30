@@ -119,7 +119,7 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig(const VehicleCal
                                               .dt_max_s = 0.020f};
     c.external_velocity.regulator.feedforward = {.k_bias = 0.0f,
                                                  .k_static = 0.035f,
-                                                 .k_velocity = 0.26f,
+                                                 .k_velocity = 0.34f,
                                                  .k_acceleration = 0.0f,
                                                  .k_gravity = 0.0f,
                                                  .velocity_epsilon = 0.08f,
@@ -131,7 +131,7 @@ inline skywalker::control::PositionMotor::Config yawMotorConfig(const VehicleCal
     c.external_velocity.soft_deadband_rad_s = 0.001f;
     c.external_velocity.requested_velocity_abs_max_rad_s = 10.0f;
     c.external_velocity.effort_abs_max = cal.gimbal.small_yaw.effort_limit;
-    c.external_acceleration_effort_gain = 0.015f;
+    c.external_acceleration_effort_gain = 0.024f;
     return c;
 }
 // The feedforward config borrows the gravity table when use_table is true, so cal
@@ -210,7 +210,7 @@ inline constexpr skywalker::control::PositionMotor::Config pitchMotorConfig(
                                               .dt_min_s = 0.0002f,
                                               .dt_max_s = 0.020f};
     c.external_velocity.reference_slew = {80.0f, 80.0f};
-    c.external_velocity.measurement_filter_tau_s = 0.006f;
+    c.external_velocity.measurement_filter_tau_s = 0.008f;
     c.external_velocity.soft_deadband_rad_s = 0.002f;
     c.external_velocity.requested_velocity_abs_max_rad_s = 6.0f;
     c.external_velocity.effort_abs_max = 5.0f;

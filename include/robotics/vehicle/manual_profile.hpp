@@ -96,7 +96,7 @@ inline HeadImuVisionController::Config sentryVisionImuConfig(const VehicleCalibr
     c.yaw_rate_ff_gain = 1.0f;
     c.yaw_max_rate_rad_s = 7.0f;
     c.pitch_angle_kp = 13.0f;
-    c.pitch_angle_deadband_rad = 0.0008f;
+    c.pitch_angle_deadband_rad = 0.0015f;
     c.pitch_rate_ff_gain = 1.0f;
     c.pitch_max_rate_rad_s = 5.5f;
     c.yaw_brake_decel_rad_s2 = 20.0f;
