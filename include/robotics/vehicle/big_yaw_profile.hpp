@@ -25,15 +25,17 @@ inline control::VelocityMotor::Config bigYawMotorConfig(const VehicleCalibration
     const auto &axis = cal.gimbal.big_yaw;
     control::VelocityMotor::Config c{};
     c.effort_unit = control::EffortUnit::NewtonMeter;
-    // MitVelocity 采用 Hybrid MIT，驱动端 kd=1.55，MCU 端提供限幅积分和前馈补偿。
+    // MitVelocity 采用 Hybrid MIT，驱动端 kd=1.90（经 12 s/run 实验 D/F 共 54 组扫参：1.25/1.55/1.90/2.35/2.80，
+    // 1.90 两次独立复现最高 mean_plate=0.587、min_plate=0.439、max_by_trq_rms=2.01 N·m 且 by_disables=0；
+    // 高于 1.90 在 belt_play 下过阻尼回退，0.582 -> 0.560 -> 0.536），MCU 端提供限幅积分和前馈补偿。
     // 实车仍推荐默认的 NativeVelocity。
     // Hybrid MIT 台架核对清单：
     // 1) 核实实物 DM-J4310 寄存器中的 PMAX/VMAX/TMAX 与 bigYawHardware() 一致（12.5 / 30 / 10）。
-    // 2) 空载验证驱动侧 kd=1.55 的阻尼缩放与符号方向，避免正反馈飞车。
+    // 2) 空载验证驱动侧 kd=1.90 的阻尼缩放与符号方向，避免正反馈飞车。
     // 3) 带载慢速阶跃时监测电机温升与 RMS 力矩，确保 RMS 力矩 < 3.0 N·m（连续额定值）。
     // 4) 以上台架确认全部完成后，才考虑将实车默认 SKYWALKER_BIG_YAW_BACKEND_MODE
     //    从 0（NativeVelocity）切换至 1（MitVelocity）。
-    c.mit_velocity_kd = 1.55f;
+    c.mit_velocity_kd = 1.90f;
     c.loop.regulator.feedback = {.kp = 0.0f,
                                  .ki = 24.0f,
                                  .kd = 0.0f,
