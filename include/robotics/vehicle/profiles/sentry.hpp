@@ -100,9 +100,9 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
     chassis.power_idle_w = 5;
     chassis.power_per_abs_amp_w = 8;
 
-    cal.manual = {.max_vx_m_s = 1.0f,
-                  .max_vy_m_s = 1.0f,
-                  .max_wz_rad_s = 6.0f,
+    cal.manual = {.max_vx_m_s = 5.0f,
+                  .max_vy_m_s = 5.0f,
+                  .max_wz_rad_s = 10.0f,
                   .max_gimbal_yaw_rate_rad_s = 3.0f,
                   .max_gimbal_pitch_rate_rad_s = 3.0f};
     cal.spin = {.rate_max_rad_s = cal.manual.max_wz_rad_s,

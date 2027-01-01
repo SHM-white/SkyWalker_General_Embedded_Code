@@ -23,9 +23,9 @@ constexpr std::int64_t kControlPeriodMs = 5;
 constexpr std::uint32_t kTelemetryPeriodCycles = 1U;
 constexpr std::int64_t kRunDurationMs = 300000;
 
-constexpr float kRequestedVelocityRadS = 5.0f;
-constexpr float kRequestedVelocityAbsMaxRadS = 50.0f;
-constexpr float kSoftwareCurrentAbsMaxA = 0.8f;
+constexpr float kRequestedVelocityRadS = 500.0f;
+constexpr float kRequestedVelocityAbsMaxRadS = 500.0f;
+constexpr float kSoftwareCurrentAbsMaxA = 2.0f;
 constexpr float kDeadbandRadS = 0.20f;
 constexpr float kVelocityFilterTauS = 0.025f;
 
@@ -34,7 +34,8 @@ float requestedVelocityForTime(std::int64_t elapsed_ms) {
         return 0.0f;
     }
     if (elapsed_ms < kRunDurationMs) {
-        return kRequestedVelocityRadS * std::sin(static_cast<float>(elapsed_ms) / 1000.0f);
+        // return kRequestedVelocityRadS * std::sin(static_cast<float>(elapsed_ms) / 1000.0f);
+        return kRequestedVelocityRadS;
     }
     return 0.0f;
 }
@@ -87,27 +88,39 @@ skywalker::control::VelocityMotor::Config makeMotorConfig() {
 
 int main() {
     const device *uart = DEVICE_DT_GET(VOFA_UART_NODE);
-    const device *can = DEVICE_DT_GET(DT_NODELABEL(can2));
+    const device *can = DEVICE_DT_GET(DT_NODELABEL(can1));
     if (!device_is_ready(can))
         return -ENODEV;
     static skywalker::motor::Motor drive{skywalker::motor::dji::m3508({
-        .id = 3,
+        .id = 2,
         .current_limit_a = 3.0f,
         // .encoder_zero_ticks = 0,
         // .current_mode_confirmed = true,
-        .gear_ratio = 19.0f,
+        .gear_ratio = 1.0f,
+        .timing =
+            {.feedback_timeout_ms = 20, .command_timeout_ms = 20, .enable_timeout_ms = 100, .retry_interval_ms = 100},
+    })};
+    static skywalker::motor::Motor drive2{skywalker::motor::dji::m3508({
+        .id = 1,
+        .current_limit_a = 3.0f,
+        // .encoder_zero_ticks = 0,
+        // .current_mode_confirmed = true,
+        .gear_ratio = 1.0f,
         .timing =
             {.feedback_timeout_ms = 20, .command_timeout_ms = 20, .enable_timeout_ms = 100, .retry_interval_ms = 100},
     })};
     static skywalker::motor::CanBus bus{can};
     static skywalker::control::VelocityMotor axis{drive, makeMotorConfig()};
+    static skywalker::control::VelocityMotor axis2{drive2, makeMotorConfig()};
     static Vofa vofa{};
     const int vofa_error = vofa_init(&vofa, uart);
-    int ret = bus.attach(drive);
+    int ret = bus.attach(drive, drive2);
     if (ret == 0)
         ret = bus.start();
     if (ret == 0)
         ret = axis.configure();
+    if (ret == 0)
+        ret = axis2.configure();
     if (ret < 0)
         return ret;
     const auto started_ms = k_uptime_get();
@@ -121,20 +134,29 @@ int main() {
         previous_ms = now;
         const bool requested = true;
         const int request_error = requested ? drive.enable() : drive.disable();
+        const int request_error2 = requested ? drive2.enable() : drive2.disable();
         if (request_error < 0)
             last_call_error = request_error;
+        if (request_error2 < 0)
+            last_call_error = request_error2;
         const float target = requestedVelocityForTime((now - started_ms) % kRunDurationMs);
         if (requested) {
             const int error = axis.update(target, dt);
+            const int error2 = axis2.update(-target, dt);
             if (error < 0)
                 last_call_error = error;
+            if (error2 < 0)
+                last_call_error = error2;
         }
         const int commit_error = bus.commit().error;
         if (commit_error < 0)
             last_call_error = commit_error;
         const auto data = axis.telemetry();
+        const auto data2 = axis2.telemetry();
         const auto &f = data.motor.feedback;
         const auto &o = data.output;
+        const auto &f2 = data2.motor.feedback;
+        const auto &o2 = data2.output;
         if (vofa_error == 0) {
             const float channels[12] = {target,
                                         o.velocity_reference_rad_s,
