@@ -16,12 +16,19 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
                          .power_model = false,
                          .shooter_constraints = true};
 
+    constexpr float max_wz_rad_s = 10.0f;
+    // Reserve counter-rotation headroom above max chassis spin, capped by DM-J4310 24V safe operating speed.
+    constexpr float big_yaw_headroom_rad_s = 5.0f;
+    constexpr float big_yaw_motor_safe_max_rad_s = 16.0f;
+    constexpr float big_yaw_velocity_limit_rad_s =
+        std::min(max_wz_rad_s + big_yaw_headroom_rad_s, big_yaw_motor_safe_max_rad_s);
+
     // Motor fields: ID, master ID, reduction, sign, effort limit, speed limit, encoder zero.
     // The pitch encoder increases nose-up, opposite to the attitude and vision convention.
     cal.gimbal = {
         .small_yaw = {7, 0, 1, 1, 3.0f, 10, 5670},
         .pitch = {1, 0x00, 1, -1, 10.0f, 10, 0},
-        .big_yaw = {6, 0x11, 1, -1, 10.0f, 10.0f, 0},
+        .big_yaw = {6, 0x11, 1, -1, 10.0f, big_yaw_velocity_limit_rad_s, 0},
         .big_yaw_forward_zero_rad = 0.048638f,
         .yaw_low_ticks = 5770,
         .yaw_high_ticks = 7340,
@@ -91,7 +98,7 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
     chassis.spin_heading_lead_s = 0.04f;
     chassis.zero_speed_epsilon_m_s = 0.01f;
     chassis.resume_speed_m_s = 0.02f;
-    chassis.max_wz_rad_s = 10.0f;
+    chassis.max_wz_rad_s = max_wz_rad_s;
     chassis.steer_speed_rad_s = 8.0f;
     chassis.drive_slew_rad_s2 = 180.0f;
     chassis.steer_slew_rad_s2 = 100.0f;
@@ -100,7 +107,7 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
 
     cal.manual = {.max_vx_m_s = 5.0f,
                   .max_vy_m_s = 5.0f,
-                  .max_wz_rad_s = 10.0f,
+                  .max_wz_rad_s = max_wz_rad_s,
                   .max_gimbal_yaw_rate_rad_s = 3.0f,
                   .max_gimbal_pitch_rate_rad_s = 3.0f};
     cal.spin = {.rate_max_rad_s = cal.manual.max_wz_rad_s,
@@ -135,5 +142,7 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
     return cal;
 }();
 static_assert(kSentryCalibration.isValid());
+static_assert(kSentryCalibration.gimbal.big_yaw.velocity_limit_rad_s > kSentryCalibration.chassis.max_wz_rad_s &&
+              kSentryCalibration.gimbal.big_yaw.velocity_limit_rad_s <= 16.0f);
 
 } // namespace skywalker::robotics::vehicle::profiles
