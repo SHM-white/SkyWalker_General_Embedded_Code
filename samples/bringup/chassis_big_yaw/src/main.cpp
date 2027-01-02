@@ -103,10 +103,10 @@ int main() {
              // 通道 18：云台相对底盘的换系角，单位：度
              .extra1 = snapshot.native_unwrapped_position_valid
                            ? static_cast<float>(
-                                 std::remainder(static_cast<double>(installed::reference_big_yaw.direction) *
+                                 std::remainder(static_cast<double>(installed::big_yaw.direction) *
                                                     (snapshot.native_unwrapped_position_rad -
-                                                     installed::reference_big_yaw_forward_zero_rad) /
-                                                    installed::reference_big_yaw.gear_ratio,
+                                                     installed::big_yaw_forward_zero_rad) /
+                                                    installed::big_yaw.gear_ratio,
                                                 6.2831853071795864769) *
                                  180.0 / 3.14159265358979323846)
                            : NAN});

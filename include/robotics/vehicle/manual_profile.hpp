@@ -135,9 +135,9 @@ inline YawCenteringController::Config manualCenteringConfig(const VehicleCalibra
 //   1) 几何、方向与电机标定：include/robotics/vehicle/calibration.hpp
 //        MotorCalibration 字段顺序 = {id, master_id, gear_ratio, direction,
 //        effort_limit, velocity_limit_rad_s, encoder_zero_ticks}
-//        small_yaw / pitch / big_yaw / reference_big_yaw 四组标定；
+//        small_yaw / pitch / big_yaw 三组标定；
 //        yaw_low_ticks/yaw_high_ticks = 小 Yaw 软件端点，yaw_center_rad = 小 Yaw 中心，
-//        reference_big_yaw_forward_zero_rad = 大 Yaw 相对底盘前向零点，
+//        big_yaw_forward_zero_rad = 大 Yaw 相对底盘前向零点，
 //        big_yaw_native_acceleration_rad_s2 = 大 Yaw 执行器目标加速度。
 //   2) 小 Yaw 电机环与机械限位：include/robotics/vehicle/gimbal_profile.hpp
 //        yawHardware()（GM6020 ID/电流/编码器零点/超时）、

@@ -161,9 +161,9 @@ ChassisApp::ChassisStepResult ChassisApp::stepChassis(const CycleInputs &inputs,
     const bool gyro_fresh = inputs.body.state == imu::State::Running && core::fresh(gyro.stamp, tick.now_us, 50000) &&
                             std::isfinite(gyro.value.z);
     const float spin_rate = gyro_fresh ? gyro.value.z : input.command.wz_rad_s;
-    const auto &axis = cal_.gimbal.reference_big_yaw;
+    const auto &axis = cal_.gimbal.big_yaw;
     input.command = referenceV4ChassisToBody(input.command, encoder_valid, encoder.native_unwrapped_position_rad,
-                                             cal_.gimbal.reference_big_yaw_forward_zero_rad, axis.direction,
+                                             cal_.gimbal.big_yaw_forward_zero_rad, axis.direction,
                                              axis.gear_ratio, cal_.chassis.spin_forward_scale,
                                              cal_.chassis.spin_lateral_scale,
                                              spin_rate * cal_.chassis.spin_heading_lead_s);

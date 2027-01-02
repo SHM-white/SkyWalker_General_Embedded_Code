@@ -240,8 +240,8 @@ int main() {
                             .enabled = big_channel_ready && allocation.enabled && peer_feedback_valid,
                             .target = big_request.target_rate_rad_s,
                             .feedback = peer_feedback_valid
-                                            ? vehicle::reference_big_yaw.direction * feedback.actual_rate_rad_s /
-                                                  vehicle::reference_big_yaw.gear_ratio
+                                            ? vehicle::big_yaw.direction * feedback.actual_rate_rad_s /
+                                                  vehicle::big_yaw.gear_ratio
                                             : std::numeric_limits<float>::quiet_NaN(),
                             .age_ms = feedback.valid ? feedback.production_age_ms : UINT32_MAX,
                             .dt_us = float(dt_us),

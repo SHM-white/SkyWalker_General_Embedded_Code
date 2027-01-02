@@ -78,8 +78,8 @@ struct PitchGravityCalibration {
 };
 
 struct GimbalCalibration {
-    MotorCalibration small_yaw, pitch, big_yaw, reference_big_yaw;
-    float reference_big_yaw_forward_zero_rad;
+    MotorCalibration small_yaw, pitch, big_yaw;
+    float big_yaw_forward_zero_rad;
     std::uint16_t yaw_low_ticks, yaw_high_ticks;
     float yaw_center_rad;
     float pitch_min_rad, pitch_max_rad;
@@ -95,8 +95,8 @@ struct GimbalCalibration {
         return (yaw_high_ticks - small_yaw.encoder_zero_ticks) * two_pi / 8192;
     }
     constexpr bool isValid() const {
-        return small_yaw.isValid() && pitch.isValid() && big_yaw.isValid() && reference_big_yaw.isValid() &&
-               finiteConstant(reference_big_yaw_forward_zero_rad) && yaw_low_ticks < yaw_high_ticks &&
+        return small_yaw.isValid() && pitch.isValid() && big_yaw.isValid() &&
+               finiteConstant(big_yaw_forward_zero_rad) && yaw_low_ticks < yaw_high_ticks &&
                yaw_high_ticks < 8192 && yawMinRad() < yaw_center_rad && yaw_center_rad < yawMaxRad() &&
                finiteConstant(pitch_min_rad) && finiteConstant(pitch_max_rad) && pitch_min_rad < pitch_max_rad &&
                pitch_min_rad <= vision_pitch_horizontal_rad && vision_pitch_horizontal_rad <= pitch_max_rad &&

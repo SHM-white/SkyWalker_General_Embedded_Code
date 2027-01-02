@@ -21,10 +21,8 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
     cal.gimbal = {
         .small_yaw = {7, 0, 1, 1, 3.0f, 10, 5670},
         .pitch = {1, 0x00, 1, -1, 10.0f, 10, 0},
-        .big_yaw = {2, 0x12, 1, 1, 10.0f, 10, 0},
-        // Reference J4310 identity and forward zero from 2026-10-28, pending hardware confirmation.
-        .reference_big_yaw = {6, 0x11, 1, -1, 10.0f, 10.0f, 0},
-        .reference_big_yaw_forward_zero_rad = 0.048638f,
+        .big_yaw = {6, 0x11, 1, -1, 10.0f, 10.0f, 0},
+        .big_yaw_forward_zero_rad = 0.048638f,
         .yaw_low_ticks = 5770,
         .yaw_high_ticks = 7340,
         // Measure the joint center independently of the encoder zero and endpoints.

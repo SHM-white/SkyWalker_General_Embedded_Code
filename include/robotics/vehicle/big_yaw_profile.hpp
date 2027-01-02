@@ -6,7 +6,7 @@
 namespace skywalker::robotics::vehicle {
 inline motor::dm::Config bigYawHardware(const VehicleCalibration &cal = kActiveCalibration) {
     // TODO(hardware): confirm MIT mode and PMAX/VMAX/TMAX stored in the drive.
-    const auto &axis = big_yaw_native_velocity_profile_confirmed ? cal.gimbal.reference_big_yaw : cal.gimbal.big_yaw;
+    const auto &axis = cal.gimbal.big_yaw;
     const motor::dm::J4310Options options{.id = axis.id,
                                           .master_id = axis.master_id,
                                           .position_max_rad = 12.5f,
@@ -71,9 +71,9 @@ inline constexpr BigYawExecutor::Config bigYawExecutionConfig(const VehicleCalib
     c.mit_mode_confirmed = big_yaw_mit_mode_confirmed;
     // 启动时大 Yaw 相对底盘的前向对齐是否已确认。
     c.heading_reference_confirmed = startup_heading_alignment_confirmed;
+    const auto &axis = cal.gimbal.big_yaw;
     // 航向锁路径的力矩上限（N·m）。
-    c.heading.torque_max_nm = cal.gimbal.big_yaw.effort_limit;
-    const auto &axis = big_yaw_native_velocity_profile_confirmed ? cal.gimbal.reference_big_yaw : cal.gimbal.big_yaw;
+    c.heading.torque_max_nm = axis.effort_limit;
     // 最终关节速率上限（rad/s）：应用侧与执行器都按它钳制。
     c.rate_abs_max_rad_s = axis.velocity_limit_rad_s;
     // 电机轴 → 关节的传动比，只在这里以及执行器里各用一次。
@@ -86,7 +86,7 @@ inline constexpr BigYawExecutor::Config bigYawExecutionConfig(const VehicleCalib
 // joint rate; BigYawExecutor applies direction and ratio exactly once.
 inline BigYawWorldHeadingFollower::Config bigYawHeadingFollowerConfig(
                                                                       const VehicleCalibration &cal = kActiveCalibration) {
-    const auto &axis = big_yaw_native_velocity_profile_confirmed ? cal.gimbal.reference_big_yaw : cal.gimbal.big_yaw;
+    const auto &axis = cal.gimbal.big_yaw;
     BigYawWorldHeadingFollower::Config c{};
     // 航向 P 增益（1/s）：把“捕获目标 - 实测航向”的误差转成额外世界速率。
     c.heading_kp = cal.big_yaw_heading.heading_kp;

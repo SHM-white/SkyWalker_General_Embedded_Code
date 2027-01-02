@@ -26,3 +26,4 @@ docs/architecture-browser/docs-index.json
 Thumbs.db
 
 *.zip
+*.log

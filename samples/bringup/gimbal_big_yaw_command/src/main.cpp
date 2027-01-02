@@ -127,8 +127,8 @@ int main() {
              .valid = heading_fresh && peer_feedback_valid,
              .enabled = allowed && peer_feedback_valid,
              .target = request.target_rate_rad_s,
-             .feedback = installed::reference_big_yaw.direction * peer.big_yaw_feedback.actual_rate_rad_s /
-                         installed::reference_big_yaw.gear_ratio,
+             .feedback = installed::big_yaw.direction * peer.big_yaw_feedback.actual_rate_rad_s /
+                         installed::big_yaw.gear_ratio,
              .age_ms = age,
              .detail = float(unsigned(request.mode)),
              .error = link_error ? link_error

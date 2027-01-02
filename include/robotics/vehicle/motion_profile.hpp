@@ -20,7 +20,7 @@ inline constexpr auto big_yaw_backend = BigYawBackend::MitHeading;
 #error "SKYWALKER_BIG_YAW_BACKEND_MODE must be 0 (NativeVelocity), 1 (MitVelocity), or 2 (MitHeading)"
 #endif
 #else
-inline constexpr auto big_yaw_backend = BigYawBackend::NativeVelocity;
+inline constexpr auto big_yaw_backend = BigYawBackend::MitVelocity;
 #endif
 inline constexpr bool big_yaw_native_velocity_profile_confirmed = big_yaw_backend == BigYawBackend::NativeVelocity;
 inline constexpr bool big_yaw_mit_mode_confirmed = big_yaw_backend == BigYawBackend::MitVelocity ||
