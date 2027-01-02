@@ -42,6 +42,10 @@ public:
         // Defaults retain the resolved target. A non-default mapping uses measured position.
         float encoder_gravity_zero_rad = 0.0f;
         float encoder_gravity_direction = 1.0f;
+        // When true, both encoder-cascade and external-velocity loops evaluate gravity
+        // feedforward directly at the measured motor encoder angle (rad), bypassing
+        // external IMU position_reference_rad and encoder_gravity_zero_rad/direction.
+        bool gravity_use_measured_position = false;
     };
 
     struct Telemetry {

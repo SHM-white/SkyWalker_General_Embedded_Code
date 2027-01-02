@@ -173,7 +173,9 @@ inline constexpr skywalker::control::PositionMotor::Config pitchMotorConfig(
     c.loop.velocity.requested_velocity_abs_max_rad_s = 6.0f;
     c.loop.velocity.effort_abs_max = 5.0f;
     c.loop.velocity_feedforward_gain = pitch_velocity_feedforward_gain;
-    // 两个速度内环共用重力补偿，编码器回退时将实测角度转换到与头部 IMU 一致的坐标系。
+    c.gravity_use_measured_position = cal.gimbal.pitch_gravity.use_table;
+    // 查表模式下，两个速度内环均直接使用电机编码器实测角度。
+    // 余弦模式使用相对水平位置的 Pitch 角度。
     c.encoder_gravity_zero_rad = cal.gimbal.vision_pitch_horizontal_rad;
     c.encoder_gravity_direction = cal.gimbal.pitch.direction;
     control_feedforward_config gravity{};
@@ -181,7 +183,7 @@ inline constexpr skywalker::control::PositionMotor::Config pitchMotorConfig(
     if (cal.gimbal.pitch_gravity.use_table) {
         gravity.gravity_model = CONTROL_GRAVITY_TABLE;
         gravity.gravity_table = cal.gimbal.pitch_gravity.table.data();
-        gravity.gravity_table_count = cal.gimbal.pitch_gravity.table.size();
+        gravity.gravity_table_count = cal.gimbal.pitch_gravity.table_count;
     }
     else {
         gravity.gravity_model = CONTROL_GRAVITY_COS;
@@ -189,33 +191,33 @@ inline constexpr skywalker::control::PositionMotor::Config pitchMotorConfig(
         gravity.gravity_angle_offset_rad = cal.gimbal.pitch_gravity.angle_offset_rad;
     }
     c.loop.velocity.regulator.feedforward = gravity;
-    c.loop.velocity.regulator.feedforward.k_static = 0.03f;
-    c.loop.velocity.regulator.feedforward.k_velocity = 0.02f;
+    c.loop.velocity.regulator.feedforward.k_static = 0.06f;
+    c.loop.velocity.regulator.feedforward.k_velocity = 0.19f;
     c.loop.velocity.regulator.feedforward.static_friction_ramp_rad_s = 0.10f;
     c.external_velocity.regulator.feedforward = gravity;
-    c.external_velocity.regulator.feedforward.k_static = 0.055f;
-    c.external_velocity.regulator.feedforward.k_velocity = 0.032f;
+    c.external_velocity.regulator.feedforward.k_static = 0.090f;
+    c.external_velocity.regulator.feedforward.k_velocity = 0.205f;
     c.external_velocity.regulator.feedforward.static_friction_ramp_rad_s = 0.05f;
     // 外置头部 IMU 陀螺速度内环。
     c.has_external_velocity = true;
-    c.external_velocity.regulator.feedback = {.kp = 1.05f,
-                                              .ki = 3.2f,
+    c.external_velocity.regulator.feedback = {.kp = 1.15f,
+                                              .ki = 1.4f,
                                               .kd = 0.0f,
                                               .derivative_tau_s = 0.0f,
-                                              .integral_min = -2.2f,
-                                              .integral_max = 2.2f,
+                                              .integral_min = -0.6f,
+                                              .integral_max = 0.6f,
                                               .output_min = -5.0f,
                                               .output_max = 5.0f,
                                               .deadband = 0.0f,
                                               .dt_min_s = 0.0002f,
                                               .dt_max_s = 0.020f};
-    c.external_velocity.reference_slew = {80.0f, 80.0f};
-    c.external_velocity.measurement_filter_tau_s = 0.008f;
+    c.external_velocity.reference_slew = {180.0f, 180.0f};
+    c.external_velocity.measurement_filter_tau_s = 0.006f;
     c.external_velocity.soft_deadband_rad_s = 0.002f;
     c.external_velocity.requested_velocity_abs_max_rad_s = 6.0f;
     c.external_velocity.effort_abs_max = 5.0f;
-    c.external_acceleration_effort_gain = 0.020f;
-    c.mit_damping_kd = 0.0f;
+    c.external_acceleration_effort_gain = 0.015f;
+    c.mit_damping_kd = 0.15f;
     return c;
 }
 skywalker::control::PositionMotor::Config pitchMotorConfig(const VehicleCalibration &&) = delete;

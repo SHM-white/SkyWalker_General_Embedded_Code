@@ -13,6 +13,8 @@ bool finiteFloat(double value) {
     return std::isfinite(value) && std::fabs(value) <= static_cast<double>(std::numeric_limits<float>::max());
 }
 float encoderGravityAngle(const PositionMotor::Config &config, double position, double resolved) {
+    if (config.gravity_use_measured_position)
+        return static_cast<float>(position);
     if (config.encoder_gravity_zero_rad != 0.0f || config.encoder_gravity_direction != 1.0f)
         return config.encoder_gravity_direction * (static_cast<float>(position) - config.encoder_gravity_zero_rad);
     return static_cast<float>(resolved);
@@ -504,6 +506,8 @@ int PositionMotor::updateExternalVelocity(const ExternalVelocityInput &ext, floa
     int ret = resolveMeasurement(snapshot, position);
     if (ret < 0)
         return fail(ret, snapshot, ControlIssue::InvalidMeasurement);
+    const float gravity_angle_rad =
+        config_.gravity_use_measured_position ? static_cast<float>(position) : ext.position_reference_rad;
     latest_target_rad_ = position;
     const bool same_gen = snapshot.enable_generation == observed_enable_generation_ &&
                           snapshot.reference_generation == observed_reference_generation_;
@@ -518,7 +522,7 @@ int PositionMotor::updateExternalVelocity(const ExternalVelocityInput &ext, floa
         if (ret < 0)
             return fail(ret, snapshot, ControlIssue::InvalidMeasurement);
         if (handover_from_encoder) {
-            const control_feedforward_reference ff_ref{ext.position_reference_rad, init_vel, 0.0f};
+            const control_feedforward_reference ff_ref{gravity_angle_rad, init_vel, 0.0f};
             float ff_out = 0.0f;
             if (control_feedforward_calculate(&config_.external_velocity.regulator.feedforward, &ff_ref, &ff_out) ==
                     0 &&
@@ -535,7 +539,7 @@ int PositionMotor::updateExternalVelocity(const ExternalVelocityInput &ext, floa
     }
     const float velocity_request = std::clamp(ext.velocity_request_rad_s, -v_max, v_max);
     const control_motor_velocity_input vel_input{velocity_request, ext.measured_velocity_rad_s,
-                                                 ext.position_reference_rad, dt, false};
+                                                 gravity_angle_rad, dt, false};
     control_motor_velocity_state next_ext = external_state_;
     const control_motor_velocity_state state_before = next_ext;
     control_motor_position_output output{};

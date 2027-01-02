@@ -31,6 +31,7 @@ inline constexpr auto gimbal_command_timeout_ms = kActiveCalibration.gimbal.comm
 inline constexpr auto pitch_gravity_torque_nm = kActiveCalibration.gimbal.pitch_gravity.torque_nm;
 inline constexpr auto pitch_gravity_angle_offset_rad = kActiveCalibration.gimbal.pitch_gravity.angle_offset_rad;
 inline constexpr auto pitch_gravity_use_table = kActiveCalibration.gimbal.pitch_gravity.use_table;
+inline constexpr auto pitch_gravity_table_count = kActiveCalibration.gimbal.pitch_gravity.table_count;
 inline constexpr auto pitch_gravity_table = kActiveCalibration.gimbal.pitch_gravity.table;
 
 inline constexpr auto wheel_gear_ratio = kActiveCalibration.chassis.wheel_gear_ratio;

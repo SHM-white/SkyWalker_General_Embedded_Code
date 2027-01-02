@@ -34,22 +34,30 @@ inline constexpr VehicleCalibration kSentryCalibration = [] {
         .yaw_high_ticks = 7340,
         // Measure the joint center independently of the encoder zero and endpoints.
         .yaw_center_rad = 0.35f,
-        .pitch_min_rad = 2.60f,
+        // Mechanical lower hard stop is around 2.645 rad; keep soft limit above it to avoid stalling.
+        .pitch_min_rad = 2.67f,
         .pitch_max_rad = 3.40f,
         .vision_pitch_horizontal_rad = 3.00f,
         // The vision host currently compensates for capture and transport delay
         // via low_speed_delay_time / high_speed_delay_time. To avoid double
         // compensation, keep this at 0.0f unless host-side prediction is disabled.
         .vision_capture_latency_s = 0.0f,
-        // CAD estimate (0.982 kg, COM (0.1026, 0.0106) m). Positive torque lifts the head.
+        // Pitch gravity lookup table keyed by motor encoder position (rad; positive torque lifts head).
+        // Fitted from 3x 2027-01-02 bench SirinLink sweeps via scripts/fit_pitch_gravity_table.py (b=0.0807 Nm/(rad/s)).
         .pitch_gravity = {.torque_nm = 0.9937f,
                           .angle_offset_rad = 0.1028f,
-                          .use_table = false,
-                          .table = {{{-0.45f, 0.846f},
-                                     {-0.20f, 0.949f},
-                                     {0.00f, 0.989f},
-                                     {0.10f, 0.994f},
-                                     {0.25f, 0.983f}}}},
+                          .use_table = true,
+                          .table_count = 10,
+                          .table = {{{2.6894f, 0.7578f},
+                                     {2.7937f, 0.8429f},
+                                     {2.8563f, 0.8449f},
+                                     {2.9170f, 0.8792f},
+                                     {3.0142f, 0.9015f},
+                                     {3.0547f, 0.9244f},
+                                     {3.1462f, 0.9167f},
+                                     {3.2347f, 0.9104f},
+                                     {3.2633f, 0.9113f},
+                                     {3.3793f, 0.9803f}}}},
         .period_us = 1000,
         .command_timeout_ms = 100,
     };

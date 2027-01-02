@@ -70,11 +70,30 @@ template <std::size_t N> constexpr bool validMotorSet(const std::array<MotorCali
     return true;
 }
 
+inline constexpr std::size_t kPitchGravityTableCapacity = 32;
+
 struct PitchGravityCalibration {
     float torque_nm;
     float angle_offset_rad;
     bool use_table;
-    std::array<control_gravity_point, 5> table;
+    std::size_t table_count;
+    std::array<control_gravity_point, kPitchGravityTableCapacity> table;
+
+    constexpr bool isValid() const {
+        if (!finiteConstant(torque_nm) || !finiteConstant(angle_offset_rad))
+            return false;
+        if (!use_table)
+            return table_count <= table.size();
+        if (table_count == 0 || table_count > table.size())
+            return false;
+        for (std::size_t i = 0; i < table_count; ++i) {
+            if (!finiteConstant(table[i].angle_rad) || !finiteConstant(table[i].torque))
+                return false;
+            if (i > 0 && table[i].angle_rad <= table[i - 1].angle_rad)
+                return false;
+        }
+        return true;
+    }
 };
 
 struct GimbalCalibration {
@@ -100,8 +119,7 @@ struct GimbalCalibration {
                yaw_high_ticks < 8192 && yawMinRad() < yaw_center_rad && yaw_center_rad < yawMaxRad() &&
                finiteConstant(pitch_min_rad) && finiteConstant(pitch_max_rad) && pitch_min_rad < pitch_max_rad &&
                pitch_min_rad <= vision_pitch_horizontal_rad && vision_pitch_horizontal_rad <= pitch_max_rad &&
-               nonnegative(vision_capture_latency_s) && finiteConstant(pitch_gravity.torque_nm) &&
-               finiteConstant(pitch_gravity.angle_offset_rad) && period_us && command_timeout_ms;
+               nonnegative(vision_capture_latency_s) && pitch_gravity.isValid() && period_us && command_timeout_ms;
     }
 };
 
